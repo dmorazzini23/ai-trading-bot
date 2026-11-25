@@ -20,7 +20,8 @@
 > **For the owner — read before deciding**
 >
 > 1. **The mechanism overlaps more with the retired reversal trial than the
->    November 25 ruling assumed.** The ruling stands and is not altered here.
+>    November 25 ruling assumed.** The ruling now stands with a condition; see
+>    "Owner ruling" below.
 >    - Johnson & So (2018), now read in full, explain the pre-announcement
 >      return as **short-term reversal under asymmetric liquidity
 >      provision**. Before an announcement, recent losers bounce back more and
@@ -296,11 +297,19 @@ counted under multiple testing.
 
 The owner ruled this hypothesis **distinct** from
 `swing_reversal_trial_20261115` and required the diagnostic below. It will
-be recorded at registration as `distinct_from_consumed.owner_ruling`. This
-draft does not alter the ruling. The literature finding in the box at the top
-is given for the owner to weigh.
+be recorded at registration as `distinct_from_consumed.owner_ruling`.
 
-### Overlap diagnostic (pre-registered, reported, not a pass criterion)
+After the literature finding in the box at the top was put to the owner, the
+owner delegated the decision on whether the ruling stands (November 25, 2026).
+Decision: the ruling **stands, with one condition**. The hypothesis is treated
+as distinct only if its result does not depend on the consumed reversal bet.
+The second part of the overlap diagnostic therefore becomes a pass condition:
+entries outside the reversal loser basket must meet the primary criterion on
+their own. If they do not, the trial fails with the label
+`overlaps_consumed_reversal`, and the budget is consumed. The owner can
+overrule this before registration.
+
+### Overlap diagnostic (pre-registered; the out-of-basket test is a pass condition)
 
 Purpose: show whether the trial was, in practice, the retired reversal bet.
 
@@ -319,13 +328,13 @@ Purpose: show whether the trial was, in practice, the retired reversal bet.
 - It uses only data already inside the trial's window. It is computed in the
   same run as the trial, after the support audit, and never read before the
   claim.
-- It cannot rescue or sink the result; the decision table is unchanged. The
-  report must say so in its first paragraph if either of these is true, and
-  the result is then labelled `overlaps_consumed_reversal` for the owner to
-  weigh before any next step:
-  - the in-basket share exceeds twice the chance share;
-  - the result is carried by in-basket entries, meaning the out-of-basket
-    mean fails the primary criterion on its own.
+- It cannot rescue a failing result. It can sink a passing one:
+  - **Pass condition.** The out-of-basket entries must meet the primary
+    criterion on their own (30-stock basket variant; the 300-stock variant is
+    reported only). If they do not, the trial fails and is labelled
+    `overlaps_consumed_reversal`.
+  - **Reported only.** If the in-basket share exceeds twice the chance share,
+    the report says so in its first paragraph for the owner to weigh.
 - Sector labels come from the same source as the universe file. Entries
   without a sector label are counted and reported, not dropped silently.
 
