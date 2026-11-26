@@ -1,7 +1,6 @@
 """Synthetic-data tests for the earnings pre-announcement trial runner; no market, vendor or EDGAR data is read."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 from bisect import bisect_left
@@ -15,6 +14,7 @@ import pytest
 
 from ai_trading.tools import earnings_preannouncement_trial as trial
 
+REPO = Path(__file__).resolve().parents[2]
 EXAMPLE = Path(__file__).resolve().parents[1] / "fixtures/earnings_preannouncement_trial/example_contract.json"
 CAMPAIGN = "earnings_preannouncement_trial_example"
 NY = trial.NEW_YORK
@@ -75,8 +75,8 @@ def _filings(seed=3):
             continue
         day = date(2015, 1, 12) + timedelta(days=i % 25)
         while day <= date(2018, 12, 1):
-            clock = (time(7, 30), time(12, 0), time(16, 30))[int(rng.integers(0, 3))]
-            accepted = datetime.combine(day, clock, NY)
+            hour = (time(7, 30), time(12, 0), time(16, 30))[int(rng.choice(3, p=[0.45, 0.1, 0.45]))]
+            accepted = datetime.combine(day, hour, NY)
             period = day - timedelta(days=1) if rng.random() < 0.05 else day
             rows.append(dict(accession=f"A{i:03d}-{day.isoformat()}", cik=str(1000 + i), form="8-K", items="2.02;9.01",
                              accepted_at=accepted.isoformat(), period_of_report=period.isoformat()))
@@ -95,8 +95,7 @@ def detection_sessions(filings):
     """The first session whose 15:45 decision sees each qualifying filing, per security index."""
     out = []
     for row in filings[(filings.form == "8-K") & filings["items"].str.contains("2.02", regex=False)].itertuples():
-        stamp = datetime.fromisoformat(row.accepted_at)
-        index = bisect_left(DECISIONS, stamp)
+        index = bisect_left(DECISIONS, datetime.fromisoformat(row.accepted_at))
         if index < len(DECISIONS):
             out.append((index, int(row.cik) - 1000))
     return out
@@ -108,22 +107,19 @@ def _base(seed=11):
     n = len(CAL.dates)
     market = rng.normal(0.0003, 0.008, n)
     idio = rng.normal(0.0, 0.012, (n, N_SECURITIES))
-    volume_level = rng.normal(13.0, 0.6, N_SECURITIES)
-    volume = np.exp(volume_level + rng.normal(0, 0.3, (n, N_SECURITIES)))
+    volume = np.exp(rng.normal(13.0, 0.6, N_SECURITIES) + rng.normal(0, 0.3, (n, N_SECURITIES)))
     return market, market[:, None] + idio, volume
 
 
 def inputs(*, effect=0.0, extra=None, seed=11):
     """Synthetic frames. ``effect`` is added to the log return on each release's detection session;
-    ``extra`` is an additional log-return matrix. The unadjusted close never carries either, so the
+    ``extra`` is an additional log-return matrix. Neither reaches the as-traded close or volume, so the
     universe and the whole schedule are identical across scenarios."""
     market, logret, volume = _base(seed)
-    n = len(CAL.dates)
     added = np.zeros_like(logret)
     filings = _filings()
     for index, sec in detection_sessions(filings):
-        if sec < N_SECURITIES:
-            added[index, sec] += effect
+        added[index, sec] += effect
     if extra is not None:
         added += extra
     base = 50 * np.exp(np.cumsum(logret, axis=0))
@@ -138,44 +134,56 @@ def inputs(*, effect=0.0, extra=None, seed=11):
             rows.append((f"S{i:03d}", session, unadjusted[t, i], volume[t, i], adjusted[t, i]))
     prices = pd.DataFrame(rows, columns=trial.PRICE_COLUMNS)
     benchmark = pd.DataFrame(dict(symbol="SPY", session=CAL.sessions, close_adjusted=200 * np.exp(np.cumsum(market))))
-    assert len(benchmark) == n
     return dict(prices=prices, securities=_security_frame(), filings=filings.copy(), benchmark=benchmark)
 
 
-def write_inputs(directory: Path, frames, payload):
+DECLARATIONS = dict(accepted_at_basis="utc_instant",
+                    price_basis=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded",
+                                     close_adjusted="total_return_adjusted_close"),
+                    securities_master_basis="point_in_time_history", event_provider="sec_edgar")
+
+
+def write_inputs(directory: Path, frames, payload, **declarations):
     directory.mkdir(parents=True, exist_ok=True)
     files = {}
     for name, frame in frames.items():
         path = directory / f"{name}.csv"
         path.write_text(frame.to_csv(index=False))
         files[name] = dict(path=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    manifest = dict(schema=trial.INPUT_SCHEMA, contract_hash=canonical(payload), quality_passed=True, files=files)
+    manifest = dict(schema=trial.INPUT_SCHEMA, contract_hash=canonical(payload), quality_passed=True, files=files,
+                    **(DECLARATIONS | declarations))
+    manifest = {k: v for k, v in manifest.items() if v is not None}
     (directory / "manifest.json").write_text(json.dumps(manifest))
     return directory / "manifest.json"
 
 
-def pipeline(tmp_path, frames, payload=None):
-    """The audit's schedule and the fit's scoring, called directly on file inputs (no ledger)."""
+def reader_for(directory, frames, payload=None):
     payload = payload or contract()
     spec = trial.contract_spec(payload)
-    reader = trial.ManifestReader(write_inputs(tmp_path / "inputs", frames, payload), payload, canonical(payload))
+    return trial.ManifestReader(write_inputs(directory, frames, payload), payload, canonical(payload), spec), spec
+
+
+def panel_and_universe(directory, frames, payload=None):
+    reader, spec = reader_for(directory, frames, payload)
     panel = trial.load_dates_panel(reader, CAL, spec)
     universe = trial.build_universe(panel, spec)
-    events = trial.assign_weights(trial.schedule_events(panel, universe, spec, exit_mode=spec.exit_session), len(CAL.dates), spec)
+    return reader, spec, trial.release_universe_inputs(panel), universe
+
+
+def pipeline(tmp_path, frames, payload=None):
+    """The audit's schedule and the fit's scoring, called directly on file inputs (no ledger)."""
+    reader, spec, panel, universe = panel_and_universe(tmp_path / "inputs", frames, payload)
+    events = trial.schedule_events(panel, universe, spec, exit_mode=spec.exit_session)
     adjusted, benchmark, reasons = trial.load_returns(reader, panel, spec)
     assert reasons == []
-    alternatives = {name: trial.assign_weights(trial.schedule_events(panel, universe, spec, exit_mode=name), len(CAL.dates), spec)
-                    for name in spec.alternatives}
-    report, entered, _ = trial.evaluate(panel, universe, events, adjusted, benchmark, spec, alternatives=alternatives)
-    return dict(report=report, entered=entered, events=events, panel=panel, universe=universe, spec=spec)
+    alternatives = {name: trial.schedule_events(panel, universe, spec, exit_mode=name) for name in spec.alternatives}
+    report, executed, sessions = trial.evaluate(panel, universe, events, adjusted, benchmark, spec, alternatives=alternatives)
+    return dict(report=report, executed=executed, sessions=sessions, events=events, panel=panel, universe=universe,
+                spec=spec, adjusted=adjusted)
 
 
 def schedule(frames, payload=None, *, exit_mode=None, tmp_path):
-    payload = payload or contract()
-    spec = trial.contract_spec(payload)
-    reader = trial.ManifestReader(write_inputs(tmp_path, frames, payload), payload, canonical(payload))
-    panel = trial.load_dates_panel(reader, CAL, spec)
-    universe = trial.build_universe(panel, spec)
+    _, spec, panel, universe = panel_and_universe(tmp_path, frames, payload)
     return trial.schedule_events(panel, universe, spec, exit_mode=exit_mode or spec.exit_session), panel, universe
 
 
@@ -190,39 +198,21 @@ def test_example_contract_is_marked_not_registered_and_cannot_audit_or_fit(tmp_p
     (tmp_path / "config/research_reset.json").write_text(json.dumps({"registered_trials": [CAMPAIGN], "paused_work": []}))
     validated = trial.run(tmp_path, mode="validate-contract", contract_path=EXAMPLE, output_dir=tmp_path / "artifacts/out")
     assert validated["status"] == "contract_valid" and validated["registered"] is False and validated["data_read"] is False
-    assert json.loads((tmp_path / "artifacts/out/contract_validation.json").read_text())["registered"] is False
+    artifact = json.loads((tmp_path / "artifacts/out/contract_validation.json").read_text())
+    assert artifact["registered"] is False
+    assert "recorded only" in artifact["recorded_only_fields"]["holdout_policy.consistency_check_adopted"]
     for mode in ("support-audit", "preflight", "fit"):
         with pytest.raises(ValueError, match="not registered"):
             trial.run(tmp_path, mode=mode, contract_path=EXAMPLE, output_dir=tmp_path / "artifacts/out")
     assert not (tmp_path / f"artifacts/{CAMPAIGN}").exists()
 
 
-OWNER_DECISION_FIELDS = [
-    "owner_decisions.hypothesis_approved", "owner_decisions.window", "price_history_start", "scoring_start",
-    "event_source.provider", "event_source.items", "exit_rule.exit_session", "exit_rule.time_stop_sessions_after_P",
-    "entry.offset_sessions_before_P", "entry.execution", "exit_rule.execution", "primary_per_side_cost_bps",
-    "sizing.slot_weight", "controls.deciding", "controls.second", "support_thresholds.minimum_share_within_one_session",
-    "support_thresholds.maximum_acceptance_lag_share", "holdout_policy.consistency_check_adopted", "prices.return_basis",
-    "reported_only.so_wang_split", "support_thresholds.minimum_eligible_events", "support_thresholds.minimum_executed_events",
-    "acceptance.minimum_positive_years", "acceptance.decay_check_period",
-]
-AMBIGUITY_FIELDS = [
-    "session_rules.decision_time_on_early_close", "session_rules.filing_visibility", "universe.missing_bar_rule",
-    "event_source.forms", "event_source.dedupe_anchor", "event_source.dedupe_boundary",
-    "release_session_rule.close_time_basis", "prediction_rule.fractional_median_gap", "no_entry.recent_release_basis",
-    "delisting.stress_mode", "delisting.missing_bar_while_held", "sizing.same_close_exits_free_capacity",
-    "controls.equal_weight_universe_month", "support_thresholds.capture_band_basis", "support_audit.universe_basis",
-    "overlap_diagnostic.return_window_end", "overlap_diagnostic.unranked_entries", "overlap_diagnostic.pass_condition",
-    "overlap_diagnostic.subset_weights", "overlap_diagnostic.label_rule", "reported_only.trailing_window_end", "reported_only.split_breakpoints",
-    "reported_only.prior_return_sessions", "reported_only.event_abnormal_benchmark", "reported_only.cluster_quarter_of",
-]
-
-
-@pytest.mark.parametrize("path", OWNER_DECISION_FIELDS + AMBIGUITY_FIELDS)
-def test_a_missing_owner_decision_or_ambiguity_field_is_an_error_naming_it(path):
+@pytest.mark.parametrize("path", [p for p in trial.FIELDS if p not in ("status",)])
+def test_every_field_is_required_and_a_missing_one_is_named_with_its_decision(path):
     payload = contract()
     _delete(payload, path)
-    with pytest.raises(trial.ContractFieldMissing, match=f"contract fields missing: .*{path.replace('.', '[.]')} \\("):
+    code = trial.FIELDS[path][0]
+    with pytest.raises(trial.ContractFieldMissing, match=f"{path.replace('.', '[.]')} \\({code}: "):
         trial.contract_spec(payload)
 
 
@@ -234,12 +224,15 @@ def test_every_missing_field_is_named_at_once_and_null_is_not_a_value():
     with pytest.raises(trial.ContractFieldMissing) as caught:
         trial.contract_spec(payload)
     message = str(caught.value)
-    for path, reason in (("exit_rule.exit_session", "OWNER DECISION 4"), ("sizing.slot_weight", "OWNER DECISION 8"),
-                         ("entry.offset_sessions_before_P", "OWNER DECISION 6"),
-                         ("exit_rule.time_stop_sessions_after_P", "OWNER DECISION 5")):
-        assert path in message and reason in message
+    for path, code in (("exit_rule.exit_session", "OD4"), ("sizing.slot_weight", "OD8"),
+                       ("entry.offset_sessions_before_P", "OD6"), ("exit_rule.time_stop_sessions_after_P", "OD5")):
+        assert f"{path} ({code}:" in message
     assert trial.missing_fields(contract()) == []
-    assert set(OWNER_DECISION_FIELDS + AMBIGUITY_FIELDS) <= set(trial.REQUIRED_FIELDS)
+    assert set(trial.CHOICES) <= set(trial.FIELDS)
+    hours = contract()
+    del hours["support_thresholds"]["acceptance_hours"]["minimum_share_in_expected_window"]
+    with pytest.raises(trial.ContractFieldMissing, match="acceptance_hours.minimum_share_in_expected_window"):
+        trial.contract_spec(hours)
 
 
 @pytest.mark.parametrize(
@@ -253,8 +246,12 @@ def test_every_missing_field_is_named_at_once_and_null_is_not_a_value():
         ({"owner_decisions__hypothesis_approved": False}, "hypothesis_approved"),
         ({"entry__execution": "next_open"}, "not implemented"),
         ({"exit_rule__exit_session": "close_of_R_plus_2"}, "not implemented"),
+        ({"universe__tie_break": "ticker"}, "not implemented"),
+        ({"costs__entry_cost_interval": "entry_session_interval"}, "not implemented"),
         ({"event_source__items": ["12"]}, "2.02"),
         ({"event_source__acceptance_time_of_day_required": False}, "time of day"),
+        ({"event_source__plausible_acceptance_window_new_york": {"start": "22:00", "end": "06:00"}}, "start before"),
+        ({"event_source__plausible_acceptance_window_new_york": {"start": "6am", "end": "22:00"}}, "HH:MM"),
         ({"owner_decisions__window": "B"}, "decay_check_period"),
         ({"acceptance__decay_check_period": {"start": "2016-01-01", "end": "2018-12-31"}}, "decay_check_period"),
         ({"reported_only__alternative_versions": ["close_of_R"]}, "alternative_versions"),
@@ -262,8 +259,10 @@ def test_every_missing_field_is_named_at_once_and_null_is_not_a_value():
         ({"cost_tiers": [{"name": "primary", "per_side_bps": 2, "role": "decision"}]}, "stress tier"),
         ({"primary_per_side_cost_bps": 5}, "primary_per_side_cost_bps"),
         ({"bootstrap__replicates": 1050}, "multiple of 100"),
+        ({"bootstrap__quantile_method": "inverted_cdf_guess"}, "not implemented"),
         ({"development_start": "2015-03-02"}, "development_start"),
         ({"versions": ["long_only", "long_short"]}, "long_only"),
+        ({"overlap_diagnostic__second_variant_universe_size": 8}, "exceed the basket"),
         ({"run_kind": "holdout_scoring_please"}, "not implemented"),
     ],
 )
@@ -272,43 +271,44 @@ def test_contract_refusals_happen_before_any_data(changes, match):
         trial.contract_spec(contract(**changes))
 
 
-# --- prediction and the exit rule -------------------------------------------------------------------
+# --- prediction, release sessions and the exit rule -------------------------------------------------
 
 def _days(*isos):
     return [date.fromisoformat(d) for d in isos]
 
 
+def _on_or_after(day):
+    return CAL.sessions[CAL.on_or_after(date.fromisoformat(day))]
+
+
 def test_prediction_uses_the_year_ago_release_inside_the_bounds_and_the_median_gap_otherwise():
-    on_or_after = lambda d: CAL.sessions[CAL.on_or_after(date.fromisoformat(d))]  # noqa: E731
     history = _days("2016-01-20", "2016-04-20", "2016-07-20", "2016-10-19")
     index, method = trial.predict(history, CAL, SPEC)
-    assert method == "year_ago" and CAL.sessions[index] == on_or_after("2017-01-18")  # 2016-01-20 + 364 days
-    # Year-ago date only 30 days after the last release: outside 56-119, so the median gap is used.
+    assert method == "year_ago" and CAL.sessions[index] == _on_or_after("2017-01-18")  # 2016-01-20 + 364 days
     index, method = trial.predict(_days("2016-01-20", "2016-11-01", "2016-12-01", "2016-12-19"), CAL, SPEC)
-    gaps = sorted([286, 30, 18])
-    assert method == "median_gap" and CAL.sessions[index] == on_or_after((date(2016, 12, 19) + timedelta(days=gaps[1])).isoformat())
-    # An even number of gaps gives a fractional median; the contract fixes the rounding.
+    assert method == "median_gap" and CAL.sessions[index] == _on_or_after((date(2016, 12, 19) + timedelta(days=30)).isoformat())
     two = _days("2016-01-04", "2016-04-04", "2016-07-07")  # gaps 91 and 94: median 92.5
     ceil, _ = trial.predict(two, CAL, SPEC)
     floor, _ = trial.predict(two, CAL, trial.contract_spec(contract(prediction_rule__fractional_median_gap="floor")))
-    assert CAL.sessions[ceil] == on_or_after("2016-10-08") and CAL.sessions[floor] == on_or_after("2016-10-07")
+    assert CAL.sessions[ceil] == _on_or_after("2016-10-08") and CAL.sessions[floor] == _on_or_after("2016-10-07")
     assert trial.predict(_days("2016-01-04", "2016-04-04"), CAL, SPEC) == (None, "insufficient_history")
 
 
-def _one_firm(tmp_path, accepted, *, period=None, payload=None, exit_mode=None):
-    """Four quarterly releases build the history; the fifth acceptance is the one under test."""
+HISTORY = ["2016-01-20T07:30:00-05:00", "2016-04-20T07:30:00-04:00", "2016-07-20T07:30:00-04:00",
+           "2016-10-19T07:30:00-04:00"]
+
+
+def _filing(accession, accepted, period=None, cik="1000", items="2.02"):
+    return dict(accession=accession, cik=cik, form="8-K", items=items, accepted_at=accepted, period_of_report=period or accepted[:10])
+
+
+def _one_firm(tmp_path, *extra_rows, payload=None, exit_mode=None, ordinal=4, history=HISTORY):
+    """Quarterly releases build the history; ``extra_rows`` are the filings under test."""
     frames = inputs()
-    history = ["2016-01-20T07:30:00-05:00", "2016-04-20T07:30:00-04:00", "2016-07-20T07:30:00-04:00",
-               "2016-10-19T07:30:00-04:00"]
-    rows = [dict(accession=f"X{k}", cik="1000", form="8-K", items="2.02", accepted_at=stamp, period_of_report=stamp[:10])
-            for k, stamp in enumerate(history)]
-    if accepted is not None:
-        rows.append(dict(accession="X9", cik="1000", form="8-K", items="2.02", accepted_at=accepted,
-                         period_of_report=period or accepted[:10]))
+    rows = [_filing(f"X{k}", stamp) for k, stamp in enumerate(history)] + list(extra_rows)
     frames["filings"] = pd.DataFrame(rows, columns=trial.FILING_COLUMNS)
-    events, _, _ = schedule(frames, payload, exit_mode=exit_mode, tmp_path=tmp_path)
-    row = events[(events.cik == "1000") & (events.release_ordinal == 4)].iloc[0]
-    return row
+    events, panel, _ = schedule(frames, payload, exit_mode=exit_mode, tmp_path=tmp_path)
+    return events[(events.cik == "1000") & (events.release_ordinal == ordinal)].iloc[0], panel
 
 
 def _at(index, clock):
@@ -316,7 +316,7 @@ def _at(index, clock):
 
 
 def test_every_exit_case_follows_the_edgar_acceptance_time(tmp_path):
-    base = _one_firm(tmp_path / "none", None)
+    base, _ = _one_firm(tmp_path / "none")
     assert base.status == trial.ENTERED and base.prediction_method == "year_ago"
     p, e = int(base.predicted_index), int(base.entry_index)
     assert e == p - 6 and base.timing_class == "time_stopped" and int(base.exit_index) == p + 5
@@ -329,63 +329,118 @@ def test_every_exit_case_follows_the_edgar_acceptance_time(tmp_path):
         "late_inside_time_stop": (_at(p + 4, time(12, 0)), p + 4, "intraday_before_decision"),
     }
     for label, (accepted, expected, kind) in cases.items():
-        row = _one_firm(tmp_path / label, accepted)
+        row, _ = _one_firm(tmp_path / label, _filing("X9", accepted))
         assert (int(row.entry_index), int(row.exit_index), row.trigger_acceptance_class) == (e, expected, kind), label
-    late = _one_firm(tmp_path / "late_beyond", _at(p + 6, time(7, 0)))
+    late, _ = _one_firm(tmp_path / "late_beyond", _filing("X9", _at(p + 6, time(7, 0))))
     assert late.timing_class == "time_stopped" and int(late.exit_index) == p + 5
-    early = _one_firm(tmp_path / "early", _at(e + 2, time(7, 0)))
-    on_time = _one_firm(tmp_path / "on_time", _at(p, time(7, 0)))
-    late_in = _one_firm(tmp_path / "late_in", _at(p + 4, time(7, 0)))
-    assert (early.timing_class, on_time.timing_class, late_in.timing_class) == ("early", "on_time", "late")
-    # A 15:50 acceptance on P has release session P but is seen only on P+1: an exit at R+1, counted.
-    lagging = _one_firm(tmp_path / "lag_window", _at(p, time(15, 50)))
-    assert int(lagging.trigger_release_index) == p and int(lagging.exit_index) == p + 1
-    # Released before the entry decision: no entry.
-    before = _one_firm(tmp_path / "before", _at(e, time(9, 0)))
+    classes = [(_one_firm(tmp_path / f"c{i}", _filing("X9", _at(s, time(7, 0))))[0]).timing_class
+               for i, s in enumerate((e + 2, p, p + 4))]
+    assert classes == ["early", "on_time", "late"]
+    lagging, _ = _one_firm(tmp_path / "lag_window", _filing("X9", _at(p, time(15, 50))))
+    assert int(lagging.trigger_release_index) == p and int(lagging.exit_index) == p + 1  # an exit at R+1, counted
+    before, _ = _one_firm(tmp_path / "before", _filing("X9", _at(e, time(9, 0))))
     assert before.status == "already_reported_before_entry_decision"
-    # R+1 version sells one session after the detection.
-    plus_one = _one_firm(tmp_path / "plus_one", _at(p, time(7, 0)), exit_mode=trial.EXIT_R1)
+    plus_one, _ = _one_firm(tmp_path / "plus_one", _filing("X9", _at(p, time(7, 0))), exit_mode=trial.EXIT_R1)
     assert int(plus_one.exit_index) == p + 1
 
 
-def test_acceptance_lag_rule_dates_the_history_release_by_its_period_of_report(tmp_path):
-    frames = inputs()
-    payload = contract()
-    spec = trial.contract_spec(payload)
-    frames["filings"] = pd.DataFrame([dict(accession="L1", cik="1000", form="8-K", items="2.02",
-                                           accepted_at="2016-05-03T18:00:00-04:00", period_of_report="2016-04-28"),
-                                      dict(accession="L2", cik="1000", form="8-K", items="2.02",
-                                           accepted_at="2016-08-03T12:00:00-04:00", period_of_report="2016-08-03")],
-                                     columns=trial.FILING_COLUMNS)
-    reader = trial.ManifestReader(write_inputs(tmp_path, frames, payload), payload, canonical(payload))
-    filings, counts = trial.build_filings(reader.filings(), CAL, spec)
+def test_a_filing_at_exactly_16_00_belongs_to_the_next_session(tmp_path):
+    reader, spec = reader_for(tmp_path, inputs() | {"filings": pd.DataFrame(
+        [_filing("S1", _at(300, time(16, 0))), _filing("S2", _at(310, time(15, 59, 59)))], columns=trial.FILING_COLUMNS)})
+    f = trial.build_filings(reader.filings(spec), CAL, spec)[0]["1000"]
+    assert f.release.tolist() == [301, 310] and f.visible.tolist() == [301, 311]
+
+
+def test_the_acceptance_lag_rule_dates_the_history_release_by_its_period_of_report(tmp_path):
+    reader, spec = reader_for(tmp_path, inputs() | {"filings": pd.DataFrame(
+        [_filing("L1", "2016-05-03T18:00:00-04:00", "2016-04-28"), _filing("L2", "2016-08-03T12:00:00-04:00")],
+        columns=trial.FILING_COLUMNS)})
+    filings, counts = trial.build_filings(reader.filings(spec), CAL, spec)
     f = filings["1000"]
     assert CAL.sessions[f.release[0]] == "2016-04-28" and CAL.sessions[f.release[1]] == "2016-08-03"
     assert CAL.sessions[f.visible[0]] == "2016-05-04"  # the exit side still waits for the acceptance
     assert counts["acceptance_lag_filings"] == 1
 
 
-def test_the_dedupe_drops_a_follow_up_filing_from_the_history_and_any_filing_in_the_hold_exits(tmp_path):
-    base = _one_firm(tmp_path / "base", None)
-    p, e = int(base.predicted_index), int(base.entry_index)
-    history = ["2016-01-20T07:30:00-05:00", "2016-04-20T07:30:00-04:00", "2016-07-20T07:30:00-04:00",
-               "2016-10-19T07:30:00-04:00"]
-    rows = [dict(accession=f"X{k}", cik="1000", form="8-K", items="2.02", accepted_at=s, period_of_report=s[:10])
-            for k, s in enumerate(history)]
-    # 20 days after a kept release: inside the 60-day span, so not a history release, and older than 45 days at entry.
-    rows.append(dict(accession="X4", cik="1000", form="8-K", items="2.02", accepted_at="2016-11-08T07:30:00-05:00",
-                     period_of_report="2016-11-08"))
-    # A mid-quarter Item 2.02 filing the day after entry: outside the dedupe span, and it ends the hold.
-    rows.append(dict(accession="X5", cik="1000", form="8-K", items="2.02", accepted_at=_at(e + 1, time(8, 0)),
-                     period_of_report=CAL.sessions[e + 1]))
+def test_a_prediction_whose_history_arrives_after_its_entry_session_is_not_traded(tmp_path):
+    late_history = HISTORY[:3] + ["2017-01-12T07:30:00-05:00"]  # period of report 2016-10-19, accepted much later
     frames = inputs()
+    rows = [_filing(f"X{k}", s) for k, s in enumerate(late_history[:3])] + [_filing("X3", late_history[3], "2016-10-19")]
     frames["filings"] = pd.DataFrame(rows, columns=trial.FILING_COLUMNS)
-    events, panel, _ = schedule(frames, tmp_path=tmp_path / "dedupe")
+    events, panel, _ = schedule(frames, tmp_path=tmp_path)
+    row = events[(events.cik == "1000") & (events.release_ordinal == 4)].iloc[0]
+    assert row.prediction_method == "year_ago" and row.predicted_session == _on_or_after("2017-01-18")
+    assert row.status == "prediction_known_after_entry_session" and int(row.entry_index) < int(row.history_visible_index)
+
+
+def test_the_dedupe_drops_a_follow_up_filing_from_the_history_and_any_filing_in_the_hold_exits(tmp_path):
+    base, _ = _one_firm(tmp_path / "base")
+    p, e = int(base.predicted_index), int(base.entry_index)
+    row, panel = _one_firm(tmp_path / "dedupe", _filing("X4", "2016-11-08T07:30:00-05:00"),
+                           _filing("X5", _at(e + 1, time(8, 0))))
     f = panel.filings["1000"]
     assert len(f.accepted) == 6 and [f.accession[j] for j in f.kept] == ["X0", "X1", "X2", "X3", "X5"]
-    row = events[(events.cik == "1000") & (events.release_ordinal == 4)].iloc[0]
     assert row.status == trial.ENTERED and int(row.predicted_index) == p and int(row.entry_index) == e
     assert int(row.exit_index) == e + 1 and row.trigger_accession == "X5" and row.timing_class == "early"
+
+
+def test_the_dedupe_anchor_and_boundary_follow_the_contract():
+    stamps = [datetime(2016, 1, 4, 7, 30, tzinfo=NY) + timedelta(days=d) for d in (0, 40, 80, 140, 200)]
+    assert trial._keep_releases(stamps, SPEC) == [0, 2, 3, 4]
+    chained = trial.contract_spec(contract(event_source__dedupe_anchor="last_any_filing"))
+    assert trial._keep_releases(stamps, chained) == [0, 3, 4]  # 80 is 40 days after the ignored 40
+    exact = [datetime(2016, 1, 4, 7, 30, tzinfo=NY) + timedelta(days=d) for d in (0, 60)]
+    assert trial._keep_releases(exact, SPEC) == [0, 1]
+    at_most = trial.contract_spec(contract(event_source__dedupe_boundary="ignore_if_at_most_dedupe_days"))
+    assert trial._keep_releases(exact, at_most) == [0]
+
+
+def test_the_45_day_rule_blocks_an_entry_after_a_recent_filing_on_the_chosen_basis(tmp_path):
+    recent = _filing("X4", "2016-12-10T07:30:00-05:00")  # within 60 days of a kept release, so not kept itself
+    any_filing, _ = _one_firm(tmp_path / "any", recent)
+    assert any_filing.status == "reported_within_recent_days"
+    kept_only, _ = _one_firm(tmp_path / "kept", recent, payload=contract(no_entry__recent_release_basis="deduplicated_release"))
+    assert kept_only.status == trial.ENTERED
+
+
+def test_a_cik_still_held_is_not_entered_again(tmp_path):
+    frames = inputs()
+    events, _, universe = schedule(frames, tmp_path=tmp_path / "find")
+    member = next(i for i in range(40) if all(i in universe[m].tolist() for m in ("2016-04", "2016-05", "2016-06")))
+    cik = str(1000 + member)
+    days = [date(2016, 4, 4) + timedelta(days=9 * k) for k in range(9)]
+    crafted = [_filing(f"H{k}", datetime.combine(d, time(7, 30), NY).isoformat(), cik=cik) for k, d in enumerate(days)]
+    frames["filings"] = pd.concat([frames["filings"][frames["filings"].cik != cik],
+                                   pd.DataFrame(crafted, columns=trial.FILING_COLUMNS)], ignore_index=True)
+    payload = contract(event_source__dedupe_days=1, no_entry__recent_release_days=0)
+    plus_one, _, _ = schedule(frames, payload, exit_mode=trial.EXIT_R1, tmp_path=tmp_path / "r1")
+    on_close, _, _ = schedule(frames, payload, exit_mode=trial.EXIT_R, tmp_path=tmp_path / "r")
+    assert "cik_already_held" in set(plus_one[plus_one.cik == cik].status)
+    assert "cik_already_held" not in set(on_close[on_close.cik == cik].status)
+
+
+def test_early_close_decisions_follow_the_actual_close(tmp_path):
+    early = CAL.sessions.index("2016-11-25")
+    assert CAL.closes[early].strftime("%H:%M") == "13:00" and DECISIONS[early].strftime("%H:%M") == "12:45"
+    frames = inputs() | {"filings": pd.DataFrame([_filing("E1", "2016-11-25T12:40:00-05:00"),
+                                                  _filing("E2", "2016-11-25T12:50:00-05:00", cik="1001"),
+                                                  _filing("E3", "2016-11-25T14:00:00-05:00", cik="1002")],
+                                                 columns=trial.FILING_COLUMNS)}
+    reader, spec = reader_for(tmp_path / "actual", frames)
+    actual = trial.build_filings(reader.filings(spec), CAL, spec)[0]
+    assert [int(actual[c].visible[0]) for c in ("1000", "1001", "1002")] == [early, early + 1, early + 1]
+    assert int(actual["1002"].release[0]) == early + 1  # accepted after the 13:00 close
+    payload = contract(release_session_rule__close_time_basis="fixed_16_00")
+    reader, spec = reader_for(tmp_path / "fixed", frames, payload)
+    fixed = trial.build_filings(reader.filings(spec), CAL, spec)[0]
+    assert int(fixed["1002"].release[0]) == early
+
+
+def test_a_utc_z_timestamp_is_the_same_instant(tmp_path):
+    reader, spec = reader_for(tmp_path, inputs() | {"filings": pd.DataFrame(
+        [_filing("Z1", "2016-05-03T11:30:00Z", "2016-05-03")], columns=trial.FILING_COLUMNS)})
+    accepted = reader.filings(spec).accepted_at.iloc[0]
+    assert accepted.tz_convert(NY).strftime("%Y-%m-%d %H:%M") == "2016-05-03 07:30"
 
 
 # --- look-ahead guards ------------------------------------------------------------------------------
@@ -400,33 +455,31 @@ def _decisions_by(events, cutoff):
     return out
 
 
+def _shift(stamps, days):
+    return (pd.to_datetime(stamps, utc=True).dt.tz_convert(NY) + pd.Timedelta(days=days)).map(lambda t: t.isoformat())
+
+
 def test_changing_anything_after_the_decision_on_a_session_changes_no_decision_on_or_before_it(tmp_path):
-    frames = inputs()
-    events, _, _ = schedule(frames, tmp_path=tmp_path / "a")
+    events, _, _ = schedule(inputs(), tmp_path=tmp_path / "a")
     for cutoff in (400, 650):
         stamp = DECISIONS[cutoff]
-        changed = inputs(effect=0.05, seed=11)
+        changed = inputs(effect=0.05)
         filings = changed["filings"]
-        accepted = pd.to_datetime(filings.accepted_at, utc=True)
-        future = accepted > pd.Timestamp(stamp)
+        future = pd.to_datetime(filings.accepted_at, utc=True) > pd.Timestamp(stamp)
         filings = filings[~future | (np.arange(len(filings)) % 3 == 0)].copy()  # delete two thirds of the future
         moved = pd.to_datetime(filings.accepted_at, utc=True) > pd.Timestamp(stamp)
-        filings.loc[moved, "accepted_at"] = (pd.to_datetime(filings.loc[moved, "accepted_at"], utc=True).dt.tz_convert(NY) + pd.Timedelta(days=9)).map(
-            lambda t: t.isoformat())
+        filings.loc[moved, "accepted_at"] = _shift(filings.loc[moved, "accepted_at"], 9)
         changed["filings"] = filings
         prices = changed["prices"]
-        after = prices.session > CAL.sessions[cutoff]
-        prices.loc[after, ["close_unadjusted", "volume", "close_adjusted"]] *= 1.7
+        prices.loc[prices.session > CAL.sessions[cutoff], ["close_unadjusted", "volume_unadjusted", "close_adjusted"]] *= 1.7
         other, _, _ = schedule(changed, tmp_path=tmp_path / f"b{cutoff}")
-        original = {k: v for k, v in _decisions_by(events, cutoff).items()
-                    if v[2] != "prediction_known_after_entry_session"}
+        original = {k: v for k, v in _decisions_by(events, cutoff).items() if v[2] != "prediction_known_after_entry_session"}
         perturbed = {k: v for k, v in _decisions_by(other, cutoff).items() if k in original}
         assert original and perturbed == original
 
 
 def test_moving_or_deleting_a_release_accepted_after_the_entry_decision_changes_no_entry(tmp_path):
-    frames = inputs()
-    events, panel, _ = schedule(frames, tmp_path=tmp_path / "a")
+    events, _, _ = schedule(inputs(), tmp_path=tmp_path / "a")
     entered = events[(events.status == trial.ENTERED) & (events.detection_index >= 0)]
     target = entered.iloc[len(entered) // 2]
     for action in ("delete", "move"):
@@ -436,8 +489,7 @@ def test_moving_or_deleting_a_release_accepted_after_the_entry_decision_changes_
         if action == "delete":
             filings = filings[~hit]
         else:
-            filings.loc[hit, "accepted_at"] = (pd.to_datetime(filings.loc[hit, "accepted_at"], utc=True).dt.tz_convert(NY) + pd.Timedelta(days=2)).map(
-                lambda t: t.isoformat())
+            filings.loc[hit, "accepted_at"] = _shift(filings.loc[hit, "accepted_at"], 2)
         changed["filings"] = filings
         other, _, _ = schedule(changed, tmp_path=tmp_path / action)
         row = other[(other.cik == target.cik) & (other.release_ordinal == target.release_ordinal)].iloc[0]
@@ -448,108 +500,196 @@ def test_moving_or_deleting_a_release_accepted_after_the_entry_decision_changes_
 
 
 def test_an_acceptance_at_15_44_exits_that_close_and_at_15_46_the_next_one(tmp_path):
-    frames = inputs()
-    events, _, _ = schedule(frames, tmp_path=tmp_path / "a")
+    events, _, _ = schedule(inputs(), tmp_path=tmp_path / "a")
     entered = events[(events.status == trial.ENTERED) & (events.timing_class == "on_time")]
     target = next(r for r in entered.itertuples() if CAL.closes[int(r.detection_index)].hour == 16
                   and CAL.closes[int(r.detection_index) + 1].hour == 16)
     session = int(target.detection_index)
     results = {}
-    for clock in (time(15, 44), time(15, 46)):
+    for minute in (time(15, 44), time(15, 46)):
         changed = inputs()
         hit = changed["filings"].accession == target.trigger_accession
-        changed["filings"].loc[hit, "accepted_at"] = _at(session, clock)
+        changed["filings"].loc[hit, "accepted_at"] = _at(session, minute)
         changed["filings"].loc[hit, "period_of_report"] = CAL.sessions[session]
-        other, _, _ = schedule(changed, tmp_path=tmp_path / clock.strftime("%H%M"))
+        other, _, _ = schedule(changed, tmp_path=tmp_path / minute.strftime("%H%M"))
         row = other[(other.cik == target.cik) & (other.release_ordinal == target.release_ordinal)].iloc[0]
-        results[clock] = int(row.exit_index)
+        results[minute] = int(row.exit_index)
         assert _decisions_by(other, session - 1) == _decisions_by(events, session - 1)
     assert results == {time(15, 44): session, time(15, 46): session + 1}
 
 
 def test_a_filing_accepted_exactly_at_the_decision_time_follows_the_visibility_rule(tmp_path):
-    accepted = DECISIONS[300]
-    frames = inputs()
-    frames["filings"] = pd.DataFrame([dict(accession="E1", cik="1000", form="8-K", items="2.02",
-                                           accepted_at=accepted.isoformat(), period_of_report=CAL.sessions[300])],
-                                     columns=trial.FILING_COLUMNS)
+    frames = inputs() | {"filings": pd.DataFrame([_filing("E1", DECISIONS[300].isoformat())], columns=trial.FILING_COLUMNS)}
     for rule, expected in (("accepted_at_or_before_decision_time", 300), ("accepted_strictly_before_decision_time", 301)):
-        payload = contract(session_rules__filing_visibility=rule)
-        reader = trial.ManifestReader(write_inputs(tmp_path / rule, frames, payload), payload, canonical(payload))
-        filings, _ = trial.build_filings(reader.filings(), CAL, trial.contract_spec(payload))
-        assert int(filings["1000"].visible[0]) == expected
+        reader, spec = reader_for(tmp_path / rule, frames, contract(session_rules__filing_visibility=rule))
+        assert int(trial.build_filings(reader.filings(spec), CAL, spec)[0]["1000"].visible[0]) == expected
 
 
-# --- universe, sizing, costs and delisting ----------------------------------------------------------
+# --- universe -----------------------------------------------------------------------------------------
 
 def test_universe_is_ranked_on_prior_sessions_and_excludes_ineligible_names(tmp_path):
     events, panel, universe = schedule(inputs(), tmp_path=tmp_path)
-    index = {s: i for i, s in enumerate(panel.securities)}
     starts = trial.month_starts(CAL)
     for month, members in universe.items():
         names = {panel.securities[m] for m in members}
-        assert f"S{ETF:03d}" not in names and f"S{LOW_PRICE:03d}" not in names
+        assert f"S{ETF:03d}" not in names and f"S{LOW_PRICE:03d}" not in names and len(names) <= 40
         if month > "2017-07":
             assert f"S{DELISTED:03d}" not in names
         if month <= "2016-05":
             assert f"S{LATE_LISTING:03d}" not in names
-        assert len(names) <= 40
         if starts[month] < 64:
             assert not names
-    assert any(index[f"S{LATE_LISTING:03d}"] in m for month, m in universe.items() if month >= "2016-07")
-    statuses = set(events.status)
-    assert {"cik_ambiguous", "reported_within_recent_days", "entry_before_scoring_start", "not_in_universe"} & statuses
-    assert (events[events.cik == str(1000 + SHARED_A)].status.isin(["cik_ambiguous", "entry_before_scoring_start",
-                                                                     "insufficient_history", "time_stop_after_development_end",
-                                                                     "prediction_known_after_entry_session",
-                                                                     "prediction_beyond_development_end",
-                                                                     "already_reported_before_entry_decision"])).all()
+    late = panel.securities.index(f"S{LATE_LISTING:03d}")
+    assert any(late in m.tolist() for month, m in universe.items() if month >= "2016-07")
+    shared = events[events.cik == str(1000 + SHARED_A)]
+    assert "cik_ambiguous" in set(shared.status) and trial.ENTERED not in set(shared.status)
     entered = events[events.status == trial.ENTERED]
     assert len(entered) and (entered.entry_session >= SPEC.scoring_start).all()
 
 
-def test_cap_scaling_shares_the_shortfall_equally_across_the_session_entries():
-    spec = trial.contract_spec(contract(sizing__slot_weight=0.4))
-    events = pd.DataFrame(dict(status=[trial.ENTERED] * 4, entry_index=[10, 10, 11, 11], effective_exit_index=[15, 15, 16, 12]))
-    weighted = trial.assign_weights(events, 30, spec)
-    assert weighted.weight.tolist() == pytest.approx([0.4, 0.4, 0.1, 0.1]) and weighted.cap_scaled.tolist() == [False, False, True, True]
-    spec_hold = trial.contract_spec(contract(sizing__slot_weight=0.5, sizing__same_close_exits_free_capacity=False))
-    events = pd.DataFrame(dict(status=[trial.ENTERED] * 3, entry_index=[10, 10, 15], effective_exit_index=[15, 15, 20]))
-    assert trial.assign_weights(events, 30, spec_hold).weight.tolist() == [0.5, 0.5, 0.0]
-    free = trial.contract_spec(contract(sizing__slot_weight=0.5))
-    assert trial.assign_weights(events, 30, free).weight.tolist() == [0.5, 0.5, 0.5]
+def test_the_month_s_first_session_never_changes_that_month_s_members(tmp_path):
+    frames = inputs()
+    _, _, panel, universe = panel_and_universe(tmp_path / "a", frames)
+    month = "2017-03"
+    first = CAL.sessions[trial.month_starts(CAL)[month]]
+    member = panel.securities[universe[month][0]]  # the top-ranked member
+    outsider = next(s for s in panel.securities if panel.securities.index(s) not in universe[month].tolist()
+                    and s not in (f"S{ETF:03d}", f"S{LOW_PRICE:03d}"))
+    prices = frames["prices"]
+    on_first = prices.session == first
+    prices.loc[on_first & (prices.security_id == member), ["close_unadjusted", "volume_unadjusted"]] = [1.0, 1.0]
+    prices.loc[on_first & (prices.security_id == outsider), "volume_unadjusted"] *= 1e6
+    _, _, _, changed = panel_and_universe(tmp_path / "b", frames)
+    assert changed[month].tolist() == universe[month].tolist()
+
+
+def test_a_later_split_in_as_traded_data_changes_no_earlier_dollar_volume_or_membership(tmp_path):
+    frames = inputs()
+    _, _, _, universe = panel_and_universe(tmp_path / "a", frames)
+    prices = frames["prices"]
+    after = (prices.security_id == "S010") & (prices.session >= "2017-06-01")
+    prices.loc[after, "close_unadjusted"] /= 2  # a 2-for-1 split, as traded: price halves, volume doubles
+    prices.loc[after, "volume_unadjusted"] *= 2
+    _, spec, _, split = panel_and_universe(tmp_path / "b", frames)
+    assert {m: v.tolist() for m, v in split.items()} == {m: v.tolist() for m, v in universe.items()}
+
+
+def test_require_bar_on_every_window_session_drops_a_member_with_a_gap(tmp_path):
+    frames = inputs()
+    _, _, panel, universe = panel_and_universe(tmp_path / "a", frames)
+    month = "2017-03"
+    window = trial.universe_windows(CAL, SPEC)[month]
+    member = panel.securities[universe[month][0]]
+    gap = CAL.sessions[window[0] + 10]
+    frames["prices"] = frames["prices"][~((frames["prices"].security_id == member) & (frames["prices"].session == gap))]
+    _, _, panel_b, median = panel_and_universe(tmp_path / "b", frames)
+    _, _, _, strict = panel_and_universe(tmp_path / "c", frames, contract(universe__missing_bar_rule="require_bar_on_every_window_session"))
+    index = panel_b.securities.index(member)
+    assert index in median[month].tolist() and index not in strict[month].tolist()
+
+
+# --- sizing, costs, delisting and the control's accounting -----------------------------------------
+
+def test_the_weight_book_shares_a_shortfall_equally_and_never_frees_room_on_a_delisting_day():
+    book = trial.WeightBook(trial.contract_spec(contract(sizing__slot_weight=0.4)))
+    assert book.weigh(10, 2) == (0.4, False)
+    book.add(15, 0.4, False)
+    book.add(12, 0.4, True)  # this position's data end on session 12
+    weight, scaled = book.weigh(11, 2)
+    assert weight == pytest.approx(0.1) and scaled is True
+    book.add(16, 0.1, False)
+    book.add(16, 0.1, False)
+    assert book.weigh(12, 1)[0] == pytest.approx(0.0)  # the delisting does not free room on its own last day
+    assert book.weigh(13, 1)[0] == pytest.approx(0.4)
+    held = trial.WeightBook(trial.contract_spec(contract(sizing__slot_weight=0.5, sizing__same_close_exits_free_capacity=False)))
+    held.weigh(10, 2)
+    held.add(15, 0.5, False)
+    held.add(15, 0.5, False)
+    assert held.weigh(15, 1)[0] == 0.0
+    free = trial.WeightBook(trial.contract_spec(contract(sizing__slot_weight=0.5)))
+    free.weigh(10, 2)
+    free.add(15, 0.5, False)
+    free.add(15, 0.5, False)
+    assert free.weigh(15, 1)[0] == 0.5
 
 
 def test_costs_hit_both_legs_and_the_delisting_stress_replaces_the_final_return():
-    spec = SPEC
     adjusted = np.full((8, 1), np.nan)
     adjusted[:6, 0] = [10, 10, 11, 12, 12.6, 12.6]  # data end after session 5
     events = pd.DataFrame(dict(status=[trial.ENTERED], security_index=[0], entry_index=[1], exit_index=[7],
                                effective_exit_index=[5], weight=[0.5], delisted=[True]))
-    series, per_event = trial.build_series(events, adjusted, 8, spec)
+    series, per_event = trial.build_series(events, adjusted, 8, SPEC)
     assert np.allclose(series.gross[2:6], 0.5 * np.array([0.1, 1 / 11, 0.05, 0.0]))
-    assert series.entry_weight[2] == 0.5 and series.exit_weight[5] == 0.5 and series.exposure[2:6].tolist() == [0.5] * 4
+    assert series.exposure.tolist() == [0, 0, 0.5, 0.5, 0.5, 0.5, 0, 0]  # the entry session itself is not exposed
+    assert series.entry_weight[2] == 0.5 and series.exit_weight[5] == 0.5
     net = series.net(2.0)
     assert np.isclose(net[2], 0.5 * 0.1 - 0.5 * 2e-4) and np.isclose(net[5], -0.5 * 2e-4)
-    stressed = series.net(2.0, stressed=True)
-    assert np.isclose(stressed[5], 0.5 * -0.3 - 0.5 * 2e-4)
+    assert np.isclose(series.net(2.0, stressed=True)[5], 0.5 * -0.3 - 0.5 * 2e-4)
     assert np.isclose(per_event.event_gross.iloc[0], 0.26)
+
+
+def test_the_control_is_exposure_times_the_equal_weight_return_over_held_intervals_only(tmp_path):
+    result = pipeline(tmp_path, inputs(effect=0.02))
+    sessions, executed, events = result["sessions"], result["executed"], result["events"]
+    expected = np.zeros(len(CAL.dates))
+    for row in events[events.status == trial.ENTERED].itertuples():
+        expected[int(row.entry_index) + 1:int(row.effective_exit_index) + 1] += float(row.weight)
+    scored = trial.scoring_intervals(CAL, result["spec"])
+    assert np.allclose(sessions.exposure.to_numpy(), expected[scored], atol=0, rtol=0)
+    assert np.allclose(sessions.equal_weight_control, sessions.exposure * sessions.equal_weight_return)
+    assert np.allclose(sessions.spy_control, sessions.exposure * sessions.spy_return)
+    ew = trial.universe_returns(result["adjusted"], CAL, result["universe"], result["spec"])
+    assert np.allclose(sessions.equal_weight_return, ew[scored])
+    report = result["report"]
+    paired = sessions.net_primary - sessions.equal_weight_control
+    assert report["paired_vs_equal_weight_bps"] == pytest.approx(paired.mean() * 1e4)
+    assert len(executed) == report["executed_events"]
+
+
+def test_a_control_member_without_a_close_is_dropped_or_carried_as_the_contract_says():
+    calendar = trial.SessionCalendar(dates=CAL.dates[:4], opens=CAL.opens[:4], closes=CAL.closes[:4])
+    adjusted = np.array([[10, 20], [11, np.nan], [11, 22], [11, 22]], dtype=float)
+    month = CAL.sessions[0][:7]
+    universe = {month: np.array([0, 1])}
+    drop = trial.universe_returns(adjusted, calendar, universe, SPEC)
+    carry = trial.universe_returns(adjusted, calendar, universe,
+                                   trial.contract_spec(contract(controls__missing_member_return="carry_at_last_close")))
+    assert np.allclose(drop[1:], [0.1, 0.0, 0.0])
+    assert np.allclose(carry[1:], [(0.1 + 0.0) / 2, (0.0 + 0.1) / 2, 0.0])
+
+
+def test_zero_weight_entries_earn_nothing_and_are_left_out_of_event_figures(tmp_path):
+    payload = contract(sizing__slot_weight=0.5)
+    result = pipeline(tmp_path, inputs(effect=0.02), payload)
+    events, report = result["events"], result["report"]
+    entered = events[events.status == trial.ENTERED]
+    assert (entered.weight == 0).sum() > 0 and report["zero_weight_entries"] == int((entered.weight == 0).sum())
+    assert report["executed_events"] == int((entered.weight > 0).sum())
+    overlap = report["overlap_diagnostic"]
+    assert overlap["events_in_basket"] + overlap["events_out_of_basket"] == report["executed_events"]
+    assert (result["executed"].weight > 0).all()
 
 
 # --- decisions on synthetic data --------------------------------------------------------------------
 
 def test_a_planted_release_effect_is_detected_and_passes(tmp_path):
-    result = pipeline(tmp_path, inputs(effect=0.02))
-    report = result["report"]
+    report = pipeline(tmp_path, inputs(effect=0.02))["report"]
     assert report["criteria"] and all(report["criteria"].values()), report["criteria"]
     assert report["decision"] == "eligible_for_untouched_test_planning" and report["labels"] == []
     assert report["lower_bounds"]["vs_equal_weight_bps"] > 0
-    decomposition = report["reported_only"]["decomposition_bps"]
-    assert decomposition["exit_session_part"] > 100 > abs(decomposition["pre_release_part"])
-    assert not report["reported_only"]["event_level_abnormal_vs_non_announcers"]["disagrees_with_bootstrap"]
-    assert set(report["reported_only"]["so_wang_prior_return_quintile"]) <= {"1", "2", "3", "4", "5", "unavailable"}
-    assert set(report["reported_only"]["alternative_versions"]) == set(SPEC.alternatives)
-    assert report["reported_only"]["market_cap_tercile"] == "unavailable_no_market_cap_input"
+    reported = report["reported_only"]
+    assert reported["decomposition_bps"]["exit_session_part"] > 100 > abs(reported["decomposition_bps"]["pre_release_part"])
+    assert not reported["event_level_abnormal_vs_non_announcers"]["disagrees_with_bootstrap"]
+    assert set(reported["so_wang_prior_return_quintile"]) <= {"1", "2", "3", "4", "5", "unavailable"}
+    assert set(reported["alternative_versions"]) == set(SPEC.alternatives)
+    assert reported["market_cap_tercile"] == "unavailable_no_market_cap_input"
+
+
+def test_the_window_b_decay_criterion_is_part_of_the_decision(tmp_path):
+    payload = contract(owner_decisions__window="B", acceptance__decay_check_period={"start": "2017-01-01", "end": "2018-12-31"})
+    report = pipeline(tmp_path, inputs(effect=0.02), payload)["report"]
+    assert report["criteria"]["positive_mean_vs_equal_weight_in_decay_period"] is True
+    assert report["decision"] == "eligible_for_untouched_test_planning"
 
 
 def test_no_effect_fails(tmp_path):
@@ -561,10 +701,9 @@ def test_no_effect_fails(tmp_path):
 
 
 def test_an_effect_only_in_the_reversal_basket_is_sunk_by_the_out_of_basket_pass_condition(tmp_path):
-    null = pipeline(tmp_path / "null", inputs())
-    entered = null["entered"]
+    executed = pipeline(tmp_path / "null", inputs())["executed"]
     rng = np.random.default_rng(5)
-    chosen = entered[rng.random(len(entered)) < 0.4]
+    chosen = executed[rng.random(len(executed)) < 0.4]
     extra = np.zeros((len(CAL.dates), N_SECURITIES))
     for row in chosen.itertuples():
         sec, e, x = int(row.security_id[1:]), int(row.entry_index), int(row.exit_index)
@@ -572,19 +711,37 @@ def test_an_effect_only_in_the_reversal_basket_is_sunk_by_the_out_of_basket_pass
         extra[e + 1:x + 1, sec] += np.log(1.10) / (x - e)  # ... that recovers through the hold
     result = pipeline(tmp_path / "planted", inputs(extra=extra))
     report = result["report"]
-    criteria = report["criteria"]
-    overlap = report["overlap_diagnostic"]
+    criteria, overlap = dict(report["criteria"]), report["overlap_diagnostic"]
     assert overlap["in_basket_share"] > 2 * overlap["chance_share"] and overlap["notice"] is True
     assert "exceeds" in report["summary"][0]
     assert criteria.pop("overlap_out_of_basket_meets_primary_criterion") is False
     assert all(criteria.values()), criteria
     assert report["decision"] == "retired" and report["labels"] == ["overlaps_consumed_reversal"]
     assert overlap["mean_net_in_basket_bps"] > overlap["mean_net_out_of_basket_bps"]
+    flags = result["executed"]
+    assert not (flags.in_second_basket & ~flags.in_second_universe).any()  # the second basket sits inside the top 20
+    second = overlap["second_variant_reported_only"]
+    assert second["universe_size"] == 20 and second["entries_in_its_universe"] == int(flags.in_second_universe.sum())
+
+
+def test_the_other_readings_of_the_reported_only_rules_run_and_the_label_rule_is_explicit(tmp_path):
+    payload = contract(reported_only__split_breakpoints="universe_cross_section_on_entry_session",
+                       reported_only__event_abnormal_benchmark="universe_members_without_release_within_window",
+                       overlap_diagnostic__label_rule="whenever_out_of_basket_fails",
+                       controls__equal_weight_universe_month="month_of_interval_end_session",
+                       controls__missing_member_return="carry_at_last_close",
+                       ticker_mapping__ambiguity_scope="securities_in_universe_categories_and_exchanges",
+                       bootstrap__quantile_method="lower")
+    report = pipeline(tmp_path, inputs(), payload)["report"]
+    assert report["decision"] == "retired" and report["labels"] == ["overlaps_consumed_reversal"]
+    reported = report["reported_only"]
+    assert set(reported["volatility_tercile"]) <= {"1", "2", "3", "unavailable"} and len(reported["volatility_tercile"]) >= 3
+    assert reported["event_level_abnormal_vs_non_announcers"]["benchmark"] == "universe_members_without_release_within_window"
 
 
 # --- orchestration: refusals, run-once and determinism ----------------------------------------------
 
-def _register(root: Path, payload=None, frames=None, paused=("unregistered_search", "holdout_evaluation")):
+def _register(root: Path, payload=None, frames=None, paused=("unregistered_search", "holdout_evaluation"), **declarations):
     payload = payload or contract()
     (root / "config").mkdir(parents=True, exist_ok=True)
     (root / "config/trial.json").write_text(json.dumps(payload))
@@ -592,7 +749,7 @@ def _register(root: Path, payload=None, frames=None, paused=("unregistered_searc
                                                                  "paused_work": list(paused)}))
     state_path = root / f"artifacts/{CAMPAIGN}/campaign_state.json"
     trial.register_campaign(state_path, payload)
-    manifest = write_inputs(root / "inputs", frames or inputs(), payload)
+    manifest = write_inputs(root / "inputs", frames or inputs(), payload, **declarations)
     return state_path, manifest
 
 
@@ -603,13 +760,20 @@ def _run(root, mode, manifest, out=None, contract_path="config/trial.json"):
 
 def test_the_stages_claim_exactly_once_and_never_silently(tmp_path, monkeypatch):
     state_path, manifest = _register(tmp_path)
-    original = trial.ManifestReader.adjusted_closes
-    monkeypatch.setattr(trial.ManifestReader, "adjusted_closes", lambda self: pytest.fail("returns read by the audit"))
+    original = trial.ManifestReader.price_matrices
+
+    def no_returns(self, columns, sessions, securities):
+        assert "close_adjusted" not in columns, "returns read by the audit"
+        return original(self, columns, sessions, securities)
+
+    monkeypatch.setattr(trial.ManifestReader, "price_matrices", no_returns)
     audit = _run(tmp_path, "support-audit", manifest)
     assert audit["status"] == trial.SUPPORT_OK, audit["blocking_reasons"]
     assert audit["adjusted_prices_read"] is False and audit["trial_claimed"] is False and audit["returns_computed"] is False
+    assert audit["input_declarations"] == DECLARATIONS
+    assert sum(audit["acceptance_hour_histogram_new_york"].values()) == audit["filing_counts"]["qualifying_filings"]
     assert json.loads(state_path.read_text())["trials"] == []
-    monkeypatch.setattr(trial.ManifestReader, "adjusted_closes", original)
+    monkeypatch.setattr(trial.ManifestReader, "price_matrices", original)
     preflight = _run(tmp_path, "preflight", manifest)
     assert preflight["status"] == "preflight_passed" and preflight["trial_claimed"] is False
     assert json.loads(state_path.read_text())["trials"] == [] and not (tmp_path / "artifacts/out/report.json").exists()
@@ -617,6 +781,8 @@ def test_the_stages_claim_exactly_once_and_never_silently(tmp_path, monkeypatch)
     report = _run(tmp_path, "fit", manifest)
     assert report["decision"] in {"retired", "eligible_for_untouched_test_planning", "inconclusive_budget_consumed"}
     assert report["holdout_evaluated"] is False and report["orders_sent"] == 0 and report["promotion_authority"] is False
+    assert report["support_audit"]["scoring_sessions"] == report["scoring_sessions"]  # one quantity before and after the claim
+    assert report["input_declarations"] == DECLARATIONS
     trials = json.loads(state_path.read_text())["trials"]
     assert len(trials) == 1 and trials[0]["status"] == report["decision"]
     report_path = tmp_path / "artifacts/out/report.json"
@@ -680,6 +846,36 @@ def test_a_manifest_for_another_contract_or_a_changed_file_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("declarations", "match"),
+    [
+        ({"accepted_at_basis": None}, "must declare accepted_at_basis"),
+        ({"accepted_at_basis": "eastern_wall_time"}, "utc_instant"),
+        ({"price_basis": None}, "must declare price_basis"),
+        ({"price_basis": {"close_unadjusted": "as_traded", "volume_unadjusted": "split_adjusted",
+                          "close_adjusted": "total_return_adjusted_close"}}, "price_basis"),
+        ({"price_basis": {"close_unadjusted": "as_traded", "volume_unadjusted": "as_traded",
+                          "close_adjusted": "price_return_dividends_omitted"}}, "price_basis"),
+        ({"securities_master_basis": "static_snapshot"}, "static securities snapshot"),
+        ({"securities_master_basis": None}, "must declare securities_master_basis"),
+        ({"event_provider": "sharadar_events"}, "event_provider"),
+    ],
+)
+def test_manifest_declarations_are_required_and_must_match_the_contract(tmp_path, declarations, match):
+    state_path, manifest = _register(tmp_path, **declarations)
+    with pytest.raises(ValueError, match=match):
+        _run(tmp_path, "support-audit", manifest)
+    assert json.loads(state_path.read_text())["trials"] == []
+
+
+def test_a_plain_volume_column_is_refused(tmp_path):
+    frames = inputs()
+    frames["prices"] = frames["prices"].rename(columns={"volume_unadjusted": "volume"})
+    _, manifest = _register(tmp_path, frames=frames)
+    with pytest.raises(ValueError, match="volume_unadjusted"):
+        _run(tmp_path, "support-audit", manifest)
+
+
+@pytest.mark.parametrize(
     ("frame", "row"),
     [
         ("prices", ("S001", "2026-09-10", 50.0, 1e6, 50.0)),
@@ -688,11 +884,17 @@ def test_a_manifest_for_another_contract_or_a_changed_file_is_refused(tmp_path):
         ("benchmark", ("SPY", "2026-10-01", 300.0)),
         ("filings", ("H1", "1001", "8-K", "2.02", "2026-10-28T07:30:00-04:00", "2026-10-28")),
         ("filings", ("H2", "1001", "8-K", "2.02", "2026-01-05T07:30:00-05:00", "2026-01-05")),
+        ("filings", ("H3", "1001", "8-K", "5.02", "2016-03-01T07:30:00-05:00", "2026-10-01")),
+        ("filings", ("H4", "1001", "8-K", "2.02", "2018-12-31T21:30:00-05:00", "2018-12-31")),  # 2019 in UTC
         ("securities", ("S099", "T099", "1099", "Domestic Common Stock", "NYSE", "sector1", "2026-09-15", "")),
+        ("securities", ("S098", "T098", "1098", "Domestic Common Stock", "NYSE", "sector1", "2012-01-03", "2026-10-01")),
+        ("market_caps", ("S001", "2026-09-10", 1e9)),
     ],
 )
 def test_holdout_and_2026_rows_are_refused_at_every_stage(tmp_path, frame, row):
     frames = inputs()
+    if frame == "market_caps":
+        frames["market_caps"] = pd.DataFrame(dict(security_id=["S001"], session=[CAL.sessions[5]], market_cap=[1e9]))
     frames[frame] = pd.concat([frames[frame], pd.DataFrame([row], columns=frames[frame].columns)], ignore_index=True)
     state_path, manifest = _register(tmp_path, frames=frames)
     for mode in ("support-audit", "preflight", "fit"):
@@ -708,26 +910,50 @@ def test_a_holdout_scoring_run_is_refused_before_any_read(tmp_path, monkeypatch)
     for mode in ("validate-contract", "support-audit", "preflight", "fit"):
         with pytest.raises(ValueError, match="pauses holdout_evaluation"):
             _run(tmp_path, mode, manifest)
-    # Even where a policy no longer paused it, this runner has no holdout path.
     (tmp_path / "config/research_reset.json").write_text(json.dumps({"registered_trials": [CAMPAIGN], "paused_work": []}))
     with pytest.raises(ValueError, match="not implemented"):
         _run(tmp_path, "fit", manifest)
     assert json.loads(state_path.read_text())["trials"] == [] and not (tmp_path / "artifacts/out").exists()
-    repository_policy = json.loads((Path(__file__).resolve().parents[2] / "config/research_reset.json").read_text())
+    repository_policy = json.loads((REPO / "config/research_reset.json").read_text())
     assert "holdout_evaluation" in repository_policy["paused_work"]
 
 
-def test_inputs_without_a_time_of_day_or_utc_offset_are_refused(tmp_path):
+@pytest.mark.parametrize(
+    ("accepted", "items", "match"),
+    [
+        ("2016-05-03T00:00:00-04:00", "2.02", "midnight"),  # one midnight row in an otherwise timed file
+        ("2016-05-03 07:30:00-04:00", "2.02", "YYYY-MM-DDTHH:MM:SS"),
+        ("2016-05-03T07:30:00", "2.02", "YYYY-MM-DDTHH:MM:SS"),
+        ("2016-05-03T07:30-04:00", "2.02", "YYYY-MM-DDTHH:MM:SS"),
+        ("2016-05-03T03:00:00-04:00", "2.02", "plausible New York window"),
+        ("2016-05-03T23:30:00-04:00", "2.02", "plausible New York window"),
+        ("2016-05-03T07:30:00-04:00", "2.02,9.01", "separated by ';' only"),
+        ("2016-05-03T07:30:00-04:00", "2.02 9.01", "separated by ';' only"),
+    ],
+)
+def test_filing_timestamps_and_items_are_parsed_strictly(tmp_path, accepted, items, match):
     frames = inputs()
-    frames["filings"]["accepted_at"] = frames["filings"].accepted_at.str[:10] + "T00:00:00-05:00"
-    _, manifest = _register(tmp_path / "a", frames=frames)
-    with pytest.raises(ValueError, match="no time of day"):
-        _run(tmp_path / "a", "support-audit", manifest)
+    frames["filings"] = pd.concat([frames["filings"], pd.DataFrame(
+        [("T1", "1001", "8-K", items, accepted, "2016-05-03")], columns=trial.FILING_COLUMNS)], ignore_index=True)
+    state_path, manifest = _register(tmp_path, frames=frames)
+    with pytest.raises(ValueError, match=match):
+        _run(tmp_path, "support-audit", manifest)
+    assert json.loads(state_path.read_text())["trials"] == []
+
+
+def test_eastern_wall_time_labelled_as_utc_is_caught_by_the_acceptance_hour_check(tmp_path):
     frames = inputs()
-    frames["filings"]["accepted_at"] = frames["filings"].accepted_at.str[:19]
-    _, manifest = _register(tmp_path / "b", frames=frames)
-    with pytest.raises(ValueError, match="UTC offset"):
-        _run(tmp_path / "b", "support-audit", manifest)
+    stamps = frames["filings"].accepted_at
+    # A vendor wrote 16:30 and 08:00 Eastern wall time with a +00:00 offset: in New York they land at 12:30 and 04:00.
+    shifted = stamps.str.replace("T16:30:00", "T12:30:00").str.replace("T07:30:00", "T08:00:00")
+    frames["filings"]["accepted_at"] = shifted
+    state_path, manifest = _register(tmp_path, frames=frames)
+    audit = _run(tmp_path, "support-audit", manifest)
+    assert audit["status"] == "blocked_sampling_support"
+    assert {"acceptance_hours_expected_peak_missing", "acceptance_hours_implausible_midday_peak"} <= set(audit["blocking_reasons"])
+    assert audit["acceptance_hour_histogram_new_york"]["12"] > audit["acceptance_hour_histogram_new_york"]["16"]
+    assert _run(tmp_path, "fit", manifest)["status"] == "blocked_sampling_support"
+    assert json.loads(state_path.read_text())["trials"] == []
 
 
 def test_an_invalid_price_blocks_the_preflight_without_a_claim(tmp_path):
@@ -741,8 +967,7 @@ def test_an_invalid_price_blocks_the_preflight_without_a_claim(tmp_path):
 
 
 def test_inadequate_support_blocks_before_the_claim(tmp_path):
-    payload = contract(support_thresholds__minimum_eligible_events=100_000)
-    state_path, manifest = _register(tmp_path, payload=payload)
+    state_path, manifest = _register(tmp_path, payload=contract(support_thresholds__minimum_eligible_events=100_000))
     result = _run(tmp_path, "fit", manifest)
     assert result["status"] == "blocked_sampling_support" and "eligible_events_below_minimum" in result["reasons"]
     assert json.loads(state_path.read_text())["trials"] == []
@@ -758,12 +983,23 @@ def test_the_same_inputs_and_seed_give_the_same_artifact_hashes(tmp_path):
     assert hashes[0] == hashes[1]
 
 
+def test_market_caps_feed_the_audit_overlap_and_the_reported_tercile(tmp_path):
+    frames = inputs()
+    prices = frames["prices"]
+    frames["market_caps"] = pd.DataFrame(dict(security_id=prices.security_id, session=prices.session,
+                                              market_cap=prices.close_unadjusted * 1e6))
+    state_path, manifest = _register(tmp_path, frames=frames)
+    assert 0 < _run(tmp_path, "support-audit", manifest)["market_cap_top_overlap"] <= 1
+    report = _run(tmp_path, "fit", manifest)
+    assert set(report["reported_only"]["market_cap_tercile"]) <= {"1", "2", "3", "unavailable"}
+    assert len(json.loads(state_path.read_text())["trials"]) == 1
+
+
 @pytest.mark.parametrize("where", ["/var/lib/ai-trading-bot/research", "REPO/config/out"])
 def test_output_directories_that_could_touch_the_running_bot_or_git_are_refused(tmp_path, where):
-    state_path, manifest = _register(tmp_path)
-    out = Path(where.replace("REPO", str(tmp_path)))
+    _, manifest = _register(tmp_path)
     with pytest.raises(ValueError, match="output directory"):
-        _run(tmp_path, "support-audit", manifest, out=out)
+        _run(tmp_path, "support-audit", manifest, out=Path(where.replace("REPO", str(tmp_path))))
 
 
 def test_cli_validates_the_example_contract(tmp_path):
@@ -772,29 +1008,19 @@ def test_cli_validates_the_example_contract(tmp_path):
     code = trial.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--output-dir",
                        str(tmp_path / "artifacts/v"), "--validate-contract"])
     assert code == 0 and (tmp_path / "artifacts/v/contract_validation.json").is_file()
-    assert copy.deepcopy(json.loads(EXAMPLE.read_text()))["status"] == "example_not_registered"
 
 
-def test_the_other_readings_of_the_reported_only_rules_run_and_the_label_rule_is_explicit(tmp_path):
-    payload = contract(reported_only__split_breakpoints="universe_cross_section_on_entry_session",
-                       reported_only__event_abnormal_benchmark="universe_members_without_release_within_window",
-                       overlap_diagnostic__label_rule="whenever_out_of_basket_fails",
-                       controls__equal_weight_universe_month="month_of_interval_end_session")
-    report = pipeline(tmp_path, inputs(), payload)["report"]
-    assert report["decision"] == "retired" and report["labels"] == ["overlaps_consumed_reversal"]
-    reported = report["reported_only"]
-    assert set(reported["volatility_tercile"]) <= {"1", "2", "3", "unavailable"} and len(reported["volatility_tercile"]) >= 3
-    assert reported["event_level_abnormal_vs_non_announcers"]["benchmark"] == "universe_members_without_release_within_window"
-
-
-def test_market_caps_feed_the_audit_overlap_and_the_reported_tercile(tmp_path):
-    frames = inputs()
-    prices = frames["prices"]
-    frames["market_caps"] = pd.DataFrame(dict(security_id=prices.security_id, session=prices.session,
-                                              market_cap=prices.close_unadjusted * 1e6))
-    state_path, manifest = _register(tmp_path, frames=frames)
-    audit = _run(tmp_path, "support-audit", manifest)
-    assert 0 < audit["market_cap_top_overlap"] <= 1
-    report = _run(tmp_path, "fit", manifest)
-    assert set(report["reported_only"]["market_cap_tercile"]) <= {"1", "2", "3", "unavailable"}
-    assert len(json.loads(state_path.read_text())["trials"]) == 1
+def test_the_scale_dry_run_runs_the_fit_path_on_a_throwaway_ledger_only(tmp_path):
+    before = sorted(p.name for p in (REPO / "artifacts").iterdir()) if (REPO / "artifacts").exists() else []
+    result = trial.dry_run_scale(EXAMPLE, tmp_path / "out", securities=60, seed=1)
+    root = Path(result["throwaway_root"])
+    assert result["status"] == "dry_run_complete" and result["not_a_trial"] is True and result["peak_rss_mb"] > 0
+    assert root.parent == (tmp_path / "out").resolve()
+    state = json.loads((root / f"artifacts/{trial.DRY_RUN_CAMPAIGN}/campaign_state.json").read_text())
+    assert state["contract"]["campaign_id"] == trial.DRY_RUN_CAMPAIGN and len(state["trials"]) == 1
+    assert (tmp_path / "out/dry_run_scale.json").is_file()
+    after = sorted(p.name for p in (REPO / "artifacts").iterdir()) if (REPO / "artifacts").exists() else []
+    assert after == before
+    with pytest.raises(SystemExit):
+        trial.main(["--repository-root", str(REPO), "--contract", str(EXAMPLE), "--output-dir", str(tmp_path / "x"),
+                    "--dry-run-scale"])

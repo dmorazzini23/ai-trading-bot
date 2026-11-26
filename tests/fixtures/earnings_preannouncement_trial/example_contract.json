@@ -5,8 +5,12 @@
   "run_kind": "development_trial",
   "runner": "ai_trading/tools/earnings_preannouncement_trial.py",
   "max_trials": 1,
-  "hypotheses": ["earnings_announcement_p6_through_release_top500_moc_long_only_v1"],
-  "versions": ["long_only"],
+  "hypotheses": [
+    "earnings_announcement_p6_through_release_top500_moc_long_only_v1"
+  ],
+  "versions": [
+    "long_only"
+  ],
   "promotion_authority": false,
   "runtime_authority": false,
   "owner_decisions": {
@@ -31,21 +35,36 @@
   },
   "universe": {
     "size": 40,
-    "categories": ["Domestic Common Stock"],
-    "exchanges": ["NYSE", "NASDAQ", "NYSE American"],
+    "categories": [
+      "Domestic Common Stock"
+    ],
+    "exchanges": [
+      "NYSE",
+      "NASDAQ",
+      "NYSE American"
+    ],
     "minimum_unadjusted_close": 10,
     "minimum_history_sessions": 63,
     "dollar_volume_window_sessions": 63,
-    "missing_bar_rule": "median_over_available_bars_in_window"
+    "missing_bar_rule": "median_over_available_bars_in_window",
+    "tie_break": "security_id_ascending"
   },
   "event_source": {
     "provider": "sec_edgar",
-    "forms": ["8-K"],
-    "items": ["2.02"],
+    "forms": [
+      "8-K"
+    ],
+    "items": [
+      "2.02"
+    ],
     "acceptance_time_of_day_required": true,
     "dedupe_days": 60,
     "dedupe_anchor": "last_kept_release",
-    "dedupe_boundary": "ignore_if_fewer_days_than_dedupe_days"
+    "dedupe_boundary": "ignore_if_fewer_days_than_dedupe_days",
+    "plausible_acceptance_window_new_york": {
+      "start": "06:00",
+      "end": "22:00"
+    }
   },
   "release_session_rule": {
     "close_time_basis": "actual_session_close",
@@ -60,35 +79,71 @@
     "minimum_gaps": 2,
     "fractional_median_gap": "ceil"
   },
-  "ticker_mapping": {"ambiguous": "not_traded"},
-  "entry": {"offset_sessions_before_P": 6, "execution": "market_on_close"},
+  "ticker_mapping": {
+    "ambiguous": "not_traded",
+    "ambiguity_scope": "all_securities_of_the_cik"
+  },
+  "entry": {
+    "offset_sessions_before_P": 6,
+    "execution": "market_on_close"
+  },
   "exit_rule": {
     "public_information_basis": "edgar_acceptance_only",
     "exit_session": "close_of_R",
     "time_stop_sessions_after_P": 5,
     "execution": "market_on_close"
   },
-  "no_entry": {"recent_release_days": 45, "recent_release_basis": "any_qualifying_filing"},
+  "no_entry": {
+    "recent_release_days": 45,
+    "recent_release_basis": "any_qualifying_filing"
+  },
   "delisting": {
     "exit": "last_available_close",
     "stress_return": -0.3,
     "stress_mode": "replace_final_interval_return",
     "missing_bar_while_held": "carry_at_last_close"
   },
-  "sizing": {"slot_weight": 0.025, "gross_cap": 1.0, "same_close_exits_free_capacity": true},
-  "prices": {"return_basis": "total_return_adjusted_close"},
+  "sizing": {
+    "slot_weight": 0.025,
+    "gross_cap": 1.0,
+    "same_close_exits_free_capacity": true,
+    "zero_weight_entries_block_reentry": false
+  },
+  "prices": {
+    "return_basis": "total_return_adjusted_close"
+  },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [
-    {"name": "primary", "per_side_bps": 2, "role": "decision"},
-    {"name": "stress", "per_side_bps": 5, "role": "required_positive_at_stress"},
-    {"name": "one", "per_side_bps": 1, "role": "reported_only"},
-    {"name": "ten", "per_side_bps": 10, "role": "reported_only"}
+    {
+      "name": "primary",
+      "per_side_bps": 2,
+      "role": "decision"
+    },
+    {
+      "name": "stress",
+      "per_side_bps": 5,
+      "role": "required_positive_at_stress"
+    },
+    {
+      "name": "one",
+      "per_side_bps": 1,
+      "role": "reported_only"
+    },
+    {
+      "name": "ten",
+      "per_side_bps": 10,
+      "role": "reported_only"
+    }
   ],
+  "costs": {
+    "entry_cost_interval": "first_held_interval"
+  },
   "controls": {
     "deciding": "exposure_matched_equal_weight_universe",
     "second": "exposure_matched_spy",
     "benchmark_symbol": "SPY",
-    "equal_weight_universe_month": "month_of_interval_start_session"
+    "equal_weight_universe_month": "month_of_interval_start_session",
+    "missing_member_return": "drop_member_that_interval"
   },
   "folds": "calendar_year_of_session",
   "bootstrap": {
@@ -96,7 +151,8 @@
     "block_sessions": 21,
     "replicates": 1000,
     "seed": 20261124,
-    "lower_quantile": 0.0125
+    "lower_quantile": 0.0125,
+    "quantile_method": "linear"
   },
   "support_thresholds": {
     "minimum_scoring_sessions": 700,
@@ -113,7 +169,20 @@
     "maximum_acceptance_lag_share": 0.2,
     "maximum_events_with_own_release_in_ranking_window": 0,
     "minimum_resolved_cik_share": 0.9,
-    "minimum_executed_events": 300
+    "minimum_executed_events": 300,
+    "eligible_event_definition": "entered_in_dates_only_schedule",
+    "acceptance_hours": {
+      "expected_window": [
+        "16:00",
+        "18:00"
+      ],
+      "minimum_share_in_expected_window": 0.25,
+      "implausible_window": [
+        "11:00",
+        "14:00"
+      ],
+      "maximum_share_in_implausible_window": 0.25
+    }
   },
   "support_audit": {
     "required_before_claim": true,
@@ -131,7 +200,8 @@
   },
   "overlap_diagnostic": {
     "basket_size": 8,
-    "second_variant_basket_size": 20,
+    "second_variant_universe_size": 20,
+    "second_variant_ranking": "this_contract_dollar_volume_rank",
     "lookback_sessions": 5,
     "minimum_group_size": 3,
     "return_window_end": "entry_session_close",
@@ -142,7 +212,10 @@
     "notice_ratio": 2
   },
   "reported_only": {
-    "alternative_versions": ["close_of_P_minus_1_or_earlier_detection", "close_of_R_plus_1"],
+    "alternative_versions": [
+      "close_of_P_minus_1_or_earlier_detection",
+      "close_of_R_plus_1"
+    ],
     "trailing_window_end": "prior_session_close",
     "split_breakpoints": "pooled_over_entries",
     "volatility_sessions": 63,
@@ -153,5 +226,7 @@
     "non_announcer_window_sessions": 1,
     "cluster_quarter_of": "entry_session"
   },
-  "holdout_policy": {"consistency_check_adopted": true}
+  "holdout_policy": {
+    "consistency_check_adopted": true
+  }
 }
