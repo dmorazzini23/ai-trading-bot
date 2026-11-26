@@ -3,8 +3,9 @@
 # Earnings announcement window trial (draft for the owner)
 
 > **Status, November 25, 2026.** This is the second draft. Nothing is
-> registered. No ledger, contract, runner or data exists for it, and nothing
-> has been scored. `config/research_reset.json` is unchanged.
+> registered. No ledger, contract or data exists for it, and nothing has been
+> scored. A runner exists and has been tested on synthetic data only.
+> `config/research_reset.json` is unchanged.
 >
 > Fields marked `OWNER DECISION:` or `PENDING DATA:` must be settled before
 > registration. Once the contract is registered, every rule below is frozen,
@@ -65,9 +66,10 @@ consumed and the real-money gate is unchanged.
 
 - Contract: `config/earnings_announcement_trial_campaign.json`, `status:
   draft_not_registered` (to become `registered`). Does not exist yet.
-- Runner: `ai_trading/tools/earnings_announcement_trial.py`. **Does not
-  exist.** It must be written and tested on synthetic data before
-  registration.
+- Runner: `ai_trading/tools/earnings_preannouncement_trial.py`. Written and
+  tested on synthetic data only (`tests/tools/test_earnings_preannouncement_trial.py`);
+  it has read no market, vendor or EDGAR data. Its contract must also set the
+  fields listed under "Contract fields the runner adds" below.
 - Ledger: `artifacts/earnings_announcement_trial_<YYYYMMDD>/campaign_state.json`
   (gitignored), created with `experiment_ledger.register_campaign` before any
   data is acquired.
@@ -674,6 +676,60 @@ exit-session cases and `time_stop: P+5`), `no_entry`, `sizing`,
 15. **Reported-only So–Wang split** (each entry's own prior 3-session return,
     by quintile). *Recommendation:* add it. It does not change the overlap
     diagnostic and helps read it.
+
+### Contract fields the runner adds (readings the draft leaves open)
+
+The runner has no defaults. Besides the decisions above, the contract must
+set each field below, where the draft is silent or can be read two ways. A
+field with one supported value asks the owner to confirm the runner's only
+implemented reading; any other value is refused.
+
+| No. | Contract field | What it decides | Supported values |
+| --- | --- | --- | --- |
+| A1 | `session_rules.decision_time_on_early_close` | Decision time on an early-close session | `lead_minutes_before_actual_close` (only) |
+| A2 | `session_rules.filing_visibility` | Whether a filing accepted exactly at a decision time is seen by it (one rule for prediction, no-entry and exit) | `accepted_at_or_before_decision_time`, `accepted_strictly_before_decision_time` |
+| A3 | `universe.missing_bar_rule` | How the 63-session median dollar volume treats a missing bar | `median_over_available_bars_in_window`, `require_bar_on_every_window_session` |
+| A4 | `universe.tie_break` | Order of names with equal median dollar volume | `security_id_ascending` (only) |
+| A5 | `event_source.forms` | Which forms count (whether 8-K/A counts) | a list, e.g. `["8-K"]` |
+| A6 | `event_source.dedupe_anchor` | What the 60-day span is measured from | `last_kept_release`, `last_any_filing` |
+| A7 | `event_source.dedupe_boundary` | Whether a filing exactly 60 days later is ignored | `ignore_if_fewer_days_than_dedupe_days`, `ignore_if_at_most_dedupe_days` |
+| A8 | `event_source.plausible_acceptance_window_new_york` | `PENDING DATA:` earliest and latest New York acceptance time accepted; any filing outside it, or at midnight, is refused | `{start, end}` as HH:MM |
+| A9 | `release_session_rule.close_time_basis` | On an early close, whether "the 16:00 close" means the actual close | `actual_session_close`, `fixed_16_00` |
+| A10 | `prediction_rule.fractional_median_gap` | Rounding of a fractional median gap | `ceil`, `floor`, `round_half_up` |
+| A11 | `ticker_mapping.ambiguity_scope` | Which of a CIK's securities count when deciding it maps to more than one | `all_securities_of_the_cik`, `securities_in_universe_categories_and_exchanges` |
+| A12 | `no_entry.recent_release_basis` | Whether the 45-day no-entry rule counts any Item 2.02 filing or kept releases only | `any_qualifying_filing`, `deduplicated_release` |
+| A13 | `delisting.stress_mode` | What the -30% stress replaces | `replace_final_interval_return` (only) |
+| A14 | `delisting.missing_bar_while_held` | A halt inside the hold | `carry_at_last_close` (only) |
+| A15 | `sizing.same_close_exits_free_capacity` | Whether positions sold in the same closing auction free room under the cap (a delisting never does) | `true`, `false` |
+| A16 | `sizing.zero_weight_entries_block_reentry` | Whether an entry the cap scaled to zero still counts as holding the CIK | `true`, `false` |
+| A17 | `costs.entry_cost_interval` | Where the entry side is booked | `first_held_interval` (only) |
+| A18 | `controls.equal_weight_universe_month` | Which month's members spread the control on a month-boundary interval | `month_of_interval_start_session`, `month_of_interval_end_session` |
+| A19 | `controls.missing_member_return` | A universe member without a close: dropped from that interval, or carried at its last close like a held position | `drop_member_that_interval`, `carry_at_last_close` |
+| A20 | `bootstrap.quantile_method` | Interpolation of the bootstrap percentile | `linear`, `lower`, `higher`, `nearest`, `midpoint` |
+| A21 | `support_thresholds.capture_band_basis` | Whether "accepted within [P−5, P+5]" is measured by R or by the detection session | `release_session_R`, `detection_session` |
+| A22 | `support_thresholds.eligible_event_definition` | What counts as an eligible event and toward a supported year (by entry-session year) | `entered_in_dates_only_schedule`, `entered_with_positive_weight` |
+| A23 | `support_thresholds.acceptance_hours` | `PENDING DATA:` acceptance-hour check in the audit: an expected window (the after-close peak) with a minimum share, and an implausible window with a maximum share | `{expected_window, minimum_share_in_expected_window, implausible_window, maximum_share_in_implausible_window}` |
+| A24 | `support_audit.universe_basis` | The "dates only" audit reads unadjusted close and volume to build the universe | `unadjusted_close_and_volume_no_returns` (only) |
+| A25 | `overlap_diagnostic.return_window_end` | Where the trailing 5-session return ends | `entry_session_close`, `prior_session_close` |
+| A26 | `overlap_diagnostic.unranked_entries` | Entries without a 5-session return | `out_of_basket` (only) |
+| A27 | `overlap_diagnostic.pass_condition` | What "meet the primary criterion on their own" means | `out_of_basket_lower_bound_vs_equal_weight_at_primary` (only) |
+| A28 | `overlap_diagnostic.subset_weights` | Weights of the out-of-basket positions | `full_run_weights` (only) |
+| A29 | `overlap_diagnostic.label_rule` | When `overlaps_consumed_reversal` is applied | `only_when_other_criteria_pass`, `whenever_out_of_basket_fails` |
+| A30 | `overlap_diagnostic.second_variant_ranking` | How the second variant's 300 names are chosen (`second_variant_universe_size: 300`) | `this_contract_dollar_volume_rank` (only) |
+| A31 | `reported_only.alternative_versions` | The versions not chosen; the first draft's exit ends earlier if a release is detected first | from `close_of_R`, `close_of_R_plus_1`, `close_of_P_minus_1_or_earlier_detection` |
+| A32 | `reported_only.trailing_window_end` | Where the trailing measures for the splits end | `entry_session_close`, `prior_session_close` |
+| A33 | `reported_only.split_breakpoints` | Split breakpoints | `pooled_over_entries`, `universe_cross_section_on_entry_session` |
+| A34 | `reported_only.prior_return_sessions` | Length of the "prior 12-month" return, in sessions | an integer |
+| A35 | `reported_only.event_abnormal_benchmark` | Who the "non-announcers" are | `universe_members_not_held_that_session`, `universe_members_without_release_within_window` |
+| A36 | `reported_only.non_announcer_window_sessions` | Sessions either side of a release that make a member an announcer | an integer |
+| A37 | `reported_only.cluster_quarter_of` | Which session's quarter clusters the event t-statistic | `entry_session`, `exit_session` |
+| A38 | `annualization` | Sessions per year for Sharpe and turnover (reported only) | an integer |
+
+The data manifest must also declare `accepted_at_basis: utc_instant`, the
+price and volume adjustment basis (`as_traded` for the unadjusted close and
+volume), `securities_master_basis: point_in_time_history` and the event
+provider. These are declarations; the owner verifies the vendor's time basis
+and adjustment basis at acquisition.
 
 ## What changed from the first draft
 
