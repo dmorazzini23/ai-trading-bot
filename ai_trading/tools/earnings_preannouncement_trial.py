@@ -69,7 +69,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any, Protocol, cast
@@ -104,6 +104,9 @@ HOLDOUT_RUN = "holdout_consistency_check"
 DRY_RUN_CAMPAIGN = "dry_run_scale_not_a_trial"
 EXIT_R, EXIT_R1, EXIT_P1 = "close_of_R", "close_of_R_plus_1", "close_of_P_minus_1_or_earlier_detection"
 CHUNK_ROWS = 250_000
+EVENT_COLUMNS = ("cik", "release_ordinal", "history_last_release", "history_visible_index", "next_release_index",
+                 "next_release_visible_index", "prediction_method", "predicted_index", "predicted_session", "entry_index",
+                 "entry_session", "security_id", "security_index", "ticker", "sector", "status")
 
 PRICE_COLUMNS = ["security_id", "session", "close_unadjusted", "volume_unadjusted", "close_adjusted"]
 SECURITY_COLUMNS = ["security_id", "ticker", "cik", "category", "exchange", "sector", "valid_from", "valid_to"]
@@ -684,8 +687,9 @@ class SessionCalendar:
     opens: tuple[datetime, ...]
     closes: tuple[datetime, ...]
 
-    @property
+    @cached_property
     def sessions(self) -> list[str]:
+        """ISO dates of the sessions, built once: the scheduler reads them for every predicted event."""
         return [d.isoformat() for d in self.dates]
 
     def decisions(self, lead_minutes: int) -> list[datetime]:
@@ -1030,7 +1034,11 @@ def schedule_events(panel: DatesPanel, universe: dict[str, np.ndarray], spec: Ea
     last_bar = panel.last_bar
     member_sets = {month: set(values.tolist()) for month, values in universe.items()}
     stop_after = spec.time_stop + (1 if exit_mode == EXIT_R1 else 0)
-    rows: list[dict[str, Any]] = []
+    columns: dict[str, list[Any]] = {key: [] for key in EVENT_COLUMNS}
+
+    def keep(values: dict[str, Any]) -> None:  # column by column: one predicted event is never a long-lived dict
+        for key in EVENT_COLUMNS:
+            columns[key].append(values.get(key))
     for cik in sorted(panel.filings):
         f = panel.filings[cik]
         kept = f.kept
@@ -1048,7 +1056,7 @@ def schedule_events(panel: DatesPanel, universe: dict[str, np.ndarray], spec: Ea
             p_index, method = predict([calendar.dates[j] for j in history], calendar, spec)
             row.update(prediction_method=method, predicted_index=-1 if p_index is None else p_index)
             if p_index is None:
-                rows.append(dict(row, status=method))
+                keep(dict(row, status=method))
                 continue
             entry = p_index - spec.entry_offset
             row.update(predicted_session=calendar.sessions[p_index], entry_index=entry,
@@ -1083,8 +1091,8 @@ def schedule_events(panel: DatesPanel, universe: dict[str, np.ndarray], spec: Ea
                         status = "reported_within_recent_days"
                     elif not panel.present[entry, sec]:
                         status = "no_bar_on_entry_session"
-            rows.append(dict(row, status=status or "candidate"))
-    frame = pd.DataFrame(rows)
+            keep(dict(row, status=status or "candidate"))
+    frame = pd.DataFrame(columns)
     if frame.empty:
         return frame
     frame = frame.sort_values(["entry_index", "cik", "release_ordinal"], kind="stable", na_position="last",
@@ -2006,6 +2014,11 @@ def _refuse_holdout_run(contract: dict[str, Any], root: Path) -> None:
     raise ValueError("holdout scoring is not implemented by this runner; it needs its own reviewed change")
 
 
+def _entered_only(events: pd.DataFrame) -> pd.DataFrame:
+    """An alternative version needs only its entries; the rest would hold memory for nothing."""
+    return events[events.status == ENTERED] if not events.empty else events
+
+
 def run(root: Path, *, mode: str, contract_path: Path, output_dir: Path, data_manifest: Path | None = None) -> dict[str, Any]:
     root = root.resolve()
     contract = json.loads((root / contract_path).resolve().read_text())
@@ -2067,7 +2080,7 @@ def run(root: Path, *, mode: str, contract_path: Path, output_dir: Path, data_ma
                          evaluation_start=contract["development_start"], evaluation_end=contract["development_end"],
                          quality_passed=True)
     # A crash after the claim intentionally prevents automatic re-evaluation.
-    alternatives = {name: schedule_events(panel, universe, spec, exit_mode=name) for name in spec.alternatives}
+    alternatives = {name: _entered_only(schedule_events(panel, universe, spec, exit_mode=name)) for name in spec.alternatives}
     report, executed, sessions = evaluate(panel, universe, events, adjusted, benchmark, spec, caps=caps,
                                           alternatives=alternatives)
     hashes = {}
