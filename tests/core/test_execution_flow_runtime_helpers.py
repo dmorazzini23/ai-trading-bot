@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -9,19 +9,6 @@ import pandas as pd
 import pytest
 
 from ai_trading.core import bot_engine, execution_flow
-
-
-def _entry_ctx(*, buying_power: object = "10000", api: object | None = None) -> SimpleNamespace:
-    if api is None:
-        api = SimpleNamespace(get_account=lambda: SimpleNamespace(buying_power=buying_power))
-    return SimpleNamespace(
-        api=api,
-        trade_logger=SimpleNamespace(log_entry=lambda *_args, **_kwargs: None),
-        market_open=time(9, 30),
-        market_close=time(16, 0),
-        stop_targets={},
-        take_profit_targets={},
-    )
 
 
 def test_latest_quote_request_retries_without_feed_when_sdk_class_rejects_feed(monkeypatch):
@@ -43,8 +30,6 @@ def test_latest_quote_request_retries_without_feed_when_sdk_class_rejects_feed(m
         {"symbol_or_symbols": ["AAPL"], "feed": "iex"},
         {"symbol_or_symbols": ["AAPL"]},
     ]
-
-
 
 
 @pytest.mark.parametrize(
@@ -317,115 +302,3 @@ def test_liquidate_positions_if_needed_throttles_recent_attempt(monkeypatch):
     execution_flow.liquidate_positions_if_needed(runtime)
 
     assert calls == []
-
-
-def test_execute_entry_returns_when_api_missing(monkeypatch):
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    ctx = _entry_ctx(api=None)
-    ctx.api = None
-
-    execution_flow.execute_entry(ctx, "AAPL", 1, "buy")
-
-    assert ctx.trade_logger is not None
-
-
-def test_execute_entry_returns_when_buying_power_exhausted(monkeypatch):
-    calls: list[str] = []
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    monkeypatch.setattr(bot_engine, "submit_order", lambda *_args, **_kwargs: calls.append("order"))
-
-    execution_flow.execute_entry(_entry_ctx(buying_power="0"), "AAPL", 1, "buy")
-
-    assert calls == []
-
-
-def test_execute_entry_rejects_invalid_quantity(monkeypatch):
-    calls: list[str] = []
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    monkeypatch.setattr(bot_engine, "submit_order", lambda *_args, **_kwargs: calls.append("order"))
-
-    execution_flow.execute_entry(_entry_ctx(), "AAPL", 0, "buy")
-
-    assert calls == []
-
-
-def test_execute_entry_returns_before_order_when_account_unavailable(monkeypatch):
-    calls: list[str] = []
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    monkeypatch.setattr(bot_engine, "submit_order", lambda *_args, **_kwargs: calls.append("order"))
-    ctx = SimpleNamespace(api=SimpleNamespace(get_account=lambda: (_ for _ in ()).throw(OSError("down"))))
-
-    execution_flow.execute_entry(ctx, "AAPL", 1, "buy")
-
-    assert calls == []
-
-
-def test_execute_entry_routes_large_order_to_pov(monkeypatch):
-    calls: list[tuple[str, int]] = []
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    monkeypatch.setattr(bot_engine, "POV_SLICE_PCT", 0.1)
-    monkeypatch.setattr(bot_engine, "SLICE_THRESHOLD", 10)
-    monkeypatch.setattr(
-        execution_flow,
-        "pov_submit",
-        lambda _ctx, symbol, qty, _side, *_args: calls.append((symbol, qty)),
-    )
-    monkeypatch.setattr(
-        bot_engine,
-        "fetch_minute_df_safe",
-        lambda _symbol: (_ for _ in ()).throw(bot_engine.DataFetchError("missing")),
-    )
-
-    execution_flow.execute_entry(_entry_ctx(), "AAPL", 11, "buy")
-
-    assert calls == [("AAPL", 11)]
-
-
-def test_execute_entry_routes_large_order_to_vwap(monkeypatch):
-    calls: list[tuple[str, int]] = []
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    monkeypatch.setattr(bot_engine, "POV_SLICE_PCT", 0)
-    monkeypatch.setattr(bot_engine, "SLICE_THRESHOLD", 10)
-    monkeypatch.setattr(
-        execution_flow,
-        "vwap_pegged_submit",
-        lambda _ctx, symbol, qty, _side: calls.append((symbol, qty)),
-    )
-    monkeypatch.setattr(
-        bot_engine,
-        "fetch_minute_df_safe",
-        lambda _symbol: pd.DataFrame(),
-    )
-
-    execution_flow.execute_entry(_entry_ctx(), "AAPL", 11, "buy")
-
-    assert calls == [("AAPL", 11)]
-
-
-def test_execute_entry_handles_indicator_preparation_failure(monkeypatch):
-    orders: list[str] = []
-    monkeypatch.setattr(bot_engine, "get_trade_logger", lambda: SimpleNamespace())
-    monkeypatch.setattr(bot_engine, "POV_SLICE_PCT", 0)
-    monkeypatch.setattr(bot_engine, "SLICE_THRESHOLD", 10)
-    monkeypatch.setattr(
-        "ai_trading.services.execution.submit_order",
-        lambda *_args, **_kwargs: orders.append("order"),
-    )
-    monkeypatch.setattr(
-        bot_engine,
-        "fetch_minute_df_safe",
-        lambda _symbol: pd.DataFrame({"close": [100.0], "atr": [1.0]}),
-    )
-    monkeypatch.setattr(
-        bot_engine,
-        "prepare_indicators",
-        lambda _raw: (_ for _ in ()).throw(ValueError("bad indicators")),
-    )
-
-    execution_flow.execute_entry(_entry_ctx(), "AAPL", 1, "buy")
-
-    assert orders == ["order"]
-
-
-
-

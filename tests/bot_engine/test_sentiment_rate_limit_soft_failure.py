@@ -9,7 +9,6 @@ def reset_sentiment_state():
 
     from ai_trading.core import bot_engine as be
 
-    be._SENTIMENT_CACHE.clear()
     be._SENTIMENT_CIRCUIT_BREAKER.update(
         {
             "failures": 0,
@@ -21,7 +20,6 @@ def reset_sentiment_state():
     )
     yield
     # Tests expect a pristine circuit breaker for other cases as well.
-    be._SENTIMENT_CACHE.clear()
     be._SENTIMENT_CIRCUIT_BREAKER.update(
         {
             "failures": 0,

@@ -13,8 +13,7 @@ is still the only source of fills.
 - Entry point: `ai_trading.alpaca_api.start_trade_updates_stream` (alpaca-py
   0.42.1 `TradingStream`, `raw_data=True`). `python -m ai_trading` starts it
   in the daemon thread `trade-updates-stream` before the main loop (skipped in
-  test mode). The legacy `bot_engine.main` path starts it through
-  `startup_runtime._run_trade_updates_stream`.
+  test mode).
 - Paper or live comes from process config: `ALPACA_TRADING_BASE_URL`
   containing `paper` means paper. With no base URL, `EXECUTION_MODE=live`
   means live, and anything else means paper.

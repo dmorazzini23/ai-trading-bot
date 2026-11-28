@@ -916,14 +916,10 @@ BOT_ENGINE_FALLBACK_EXC: tuple[type[Exception], ...] = COMMON_EXC + (
     OSError,
 )
 
-# Environment keys (defined early to support import-time fallbacks)
-SENTIMENT_API_KEY: str | None = get_env("SENTIMENT_API_KEY")
-
 # Longest intraday indicator window (200-minute SMA) expressed in minutes. The
 # fetch path must cover at least this lookback so early-session runs have
 # enough history to maintain indicator continuity.
 _LONGEST_INTRADAY_INDICATOR_MINUTES = 200
-SENTIMENT_API_URL: str = str(get_env("SENTIMENT_API_URL", "") or "")
 TESTING = str(get_env("TESTING", "")).strip().lower() in {"1", "true", "yes", "on"}
 _TEST_ENV_VARS = ("PYTEST_RUNNING", "PYTEST_CURRENT_TEST", "TESTING")
 
@@ -1096,7 +1092,6 @@ def ensure_alpaca_attached(ctx: Any) -> None:
         return
 
 from ai_trading.config.settings import (
-    sentiment_retry_max,
     sentiment_backoff_base,
 )
 from ai_trading.data.provider_monitor import (
@@ -1108,13 +1103,7 @@ from ai_trading.data.provider_monitor import (
 
 # Sentiment knobs used by tests
 SENTIMENT_FAILURE_THRESHOLD = 8  # Audit: trip circuit after 8 consecutive failures
-_SENTIMENT_FAILURES: int = 0
-_SENTIMENT_CACHE: dict[str, tuple[float, float]] = {}
-SENTIMENT_SUCCESS_TTL_SEC: int = int(get_env("SENTIMENT_SUCCESS_TTL_SEC", "900"))
-SENTIMENT_MAX_RETRIES: int = sentiment_retry_max()
 SENTIMENT_BACKOFF_BASE: float = sentiment_backoff_base()
-SENTIMENT_MAX_CALLS_PER_MIN: int = int(get_env("SENTIMENT_MAX_CALLS_PER_MIN", "0"))
-_SENTIMENT_CALL_TIMES: deque[float] = deque()
 
 from enum import Enum
 
@@ -1142,14 +1131,7 @@ __all__ = [
     "run_all_trades_worker",
     "BotState",
     "BotMode",
-    "SENTIMENT_API_KEY",
-    "SENTIMENT_API_URL",
     "SENTIMENT_FAILURE_THRESHOLD",
-    "SENTIMENT_SUCCESS_TTL_SEC",
-    "SENTIMENT_MAX_RETRIES",
-    "SENTIMENT_MAX_CALLS_PER_MIN",
-    "_SENTIMENT_CACHE",
-    "fetch_sentiment",
     "ALPACA_AVAILABLE",
     "_alpaca_available",
     "FINNHUB_AVAILABLE",
@@ -5002,159 +4984,10 @@ def _emit_pytest_capture(level: int, message: str) -> None:
     # actual initialization occurs elsewhere when Alpaca is available
 
 
-# Simple cache exposed for tests
-
-
 def _canonical_sentiment_module() -> Any:
     from ai_trading.analysis import sentiment as sentiment_module
 
     return sentiment_module
-
-
-def _sync_legacy_sentiment_state(ticker: str) -> None:
-    sentiment_module = _canonical_sentiment_module()
-    canonical_cache = getattr(sentiment_module, "_sentiment_cache", {})
-    cached = canonical_cache.get(ticker) if isinstance(canonical_cache, dict) else None
-    if cached is not None:
-        _SENTIMENT_CACHE[ticker] = cached
-    canonical_cb = getattr(sentiment_module, "_sentiment_circuit_breaker", None)
-    legacy_cb = globals().get("_SENTIMENT_CIRCUIT_BREAKER")
-    if isinstance(canonical_cb, dict) and isinstance(legacy_cb, dict):
-        for key in ("failures", "last_failure", "state", "next_retry"):
-            if key in canonical_cb:
-                legacy_cb[key] = canonical_cb[key]
-        if "opened_at" in legacy_cb and canonical_cb.get("state") != "open":
-            legacy_cb["opened_at"] = 0
-
-
-def _legacy_sentiment_session_fallback(
-    ticker: str,
-    *,
-    session: Any | None,
-) -> float | None:
-    """Minimal legacy HTTP fallback for tests and older direct callers."""
-    global _SENTIMENT_FAILURES
-    if not SENTIMENT_API_KEY or not SENTIMENT_API_URL:
-        return None
-    candidates: list[Any] = []
-    if session is not None:
-        candidates.append(session)
-    if _HTTP_SESSION not in candidates:
-        candidates.append(_HTTP_SESSION)
-    if requests not in candidates:
-        candidates.append(requests)
-    params = {"symbol": ticker, "apikey": SENTIMENT_API_KEY}
-    saw_callable = False
-    legacy_request_exception = getattr(
-        getattr(requests, "exceptions", None),
-        "RequestException",
-        RequestException,
-    )
-    for candidate in candidates:
-        get = getattr(candidate, "get", None)
-        if not callable(get):
-            continue
-        saw_callable = True
-        try:
-            resp = get(
-                SENTIMENT_API_URL,
-                params=params,
-                timeout=clamp_request_timeout(HTTP_TIMEOUT),
-            )
-            if resp.status_code in {429, 500, 502, 503, 504}:
-                return _cache_sentiment_score(ticker, 0.0)
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, Mapping):
-                return _cache_sentiment_score(ticker, 0.0)
-            raw_score = data.get("sentiment", data.get("sentiment_score", 0.0))
-            return _cache_sentiment_score(ticker, float(raw_score or 0.0))
-        except (
-            RequestException,
-            legacy_request_exception,
-            RuntimeError,
-            ValueError,
-            TypeError,
-            OSError,
-        ):
-            continue
-    if saw_callable:
-        _SENTIMENT_FAILURES += 1
-        return _cache_sentiment_score(ticker, 0.0)
-    return None
-
-
-def fetch_sentiment(
-    symbol_or_ctx,
-    symbol: str | None = None,
-    *,
-    ttl_s: int = 300,
-    session: Any | None = None,
-) -> float:
-    """Delegate legacy bot-engine sentiment calls to the canonical analyzer."""
-    ctx = symbol_or_ctx if symbol is not None else None
-    ticker = str(symbol if symbol is not None else symbol_or_ctx)
-    now = time.time()
-    cached = _SENTIMENT_CACHE.get(ticker)
-    if cached:
-        cache_ttl = SENTIMENT_SUCCESS_TTL_SEC if cached[1] != 0.0 else ttl_s
-        if now - cached[0] < cache_ttl:
-            return cached[1]
-
-    sentiment_module = _canonical_sentiment_module()
-    restore_session = False
-    previous_session = None
-    legacy_session = session if session is not None else _HTTP_SESSION
-    if legacy_session is not None:
-        previous_session = getattr(sentiment_module, "_http_session", None)
-        sentiment_module._set_sentiment_http_session_for_tests(legacy_session)
-        restore_session = True
-    canonical_request_exception = getattr(
-        sentiment_module,
-        "RequestException",
-        RequestException,
-    )
-    legacy_request_exception = getattr(
-        getattr(requests, "exceptions", None),
-        "RequestException",
-        RequestException,
-    )
-    try:
-        try:
-            score = float(sentiment_module.fetch_sentiment(ctx, ticker))
-        except (
-            RequestException,
-            canonical_request_exception,
-            legacy_request_exception,
-            RuntimeError,
-            ValueError,
-            TypeError,
-            OSError,
-        ) as exc:
-            fallback = _legacy_sentiment_session_fallback(ticker, session=session)
-            if fallback is not None:
-                return fallback
-            if isinstance(exc, RuntimeError) and (
-                str(exc).startswith("Sentiment unavailable:")
-                or bool(getattr(sentiment_module, "_sentiment_fail_closed", lambda: False)())
-            ):
-                logger.debug(
-                    "Legacy sentiment delegate failed closed for %s: %s",
-                    ticker,
-                    exc,
-                )
-                raise
-            logger.debug(
-                "Legacy sentiment delegate failed closed for %s: %s",
-                ticker,
-                exc,
-            )
-            score = 0.0
-    finally:
-        if restore_session:
-            sentiment_module._set_sentiment_http_session_for_tests(previous_session)
-    _sync_legacy_sentiment_state(ticker)
-    return _cache_sentiment_score(ticker, max(-1.0, min(1.0, score)))
 
 
 def _runtime_execution_mode() -> str:
@@ -5957,13 +5790,12 @@ import signal
 import sys
 import threading
 import time as pytime
-from argparse import ArgumentParser
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import UTC
 from datetime import datetime as dt_
 from datetime import time as dt_time
-from threading import Lock, Semaphore, Thread
+from threading import Lock, Semaphore
 from zoneinfo import ZoneInfo
 
 
@@ -9516,7 +9348,6 @@ MODEL_RF_PATH: str | None = None
 MODEL_XGB_PATH: str | None = None
 MODEL_LGB_PATH: str | None = None
 
-REGIME_MODEL_PATH = abspath_safe("regime_model.pkl")
 # (We keep a separate meta-model for signal-weight learning, if you use Bayesian/Ridge, etc.)
 META_MODEL_PATH = abspath_safe("meta_model.joblib")
 
@@ -9738,33 +9569,12 @@ TRAILING_FACTOR = 1.0
 SECONDARY_TRAIL_FACTOR = 1.0
 
 
-def get_take_profit_factor() -> float:
-    """Return TradingConfig-backed take-profit factor for ATR stop calculations."""
-
-    try:
-        cfg = _trading_config_from_env(allow_missing_drawdown=True)
-    except RuntimeError as exc:
-        raise ValueError(str(exc)) from exc
-    val = getattr(cfg, "take_profit_factor", None)
-    if val in (None, ""):
-        mode_name = _resolve_runtime_trading_mode()
-        mode_defaults = {
-            "conservative": 1.5,
-            "balanced": 1.8,
-            "aggressive": 2.5,
-        }
-        val = mode_defaults.get(mode_name, 1.8)
-    if not isinstance(val, (int, float)) or val <= 0:
-        raise RuntimeError("TAKE_PROFIT_FACTOR must be a positive number")
-    return float(val)
-
 SCALING_FACTOR = 1.0
 ORDER_TYPE = "market"
 LIMIT_ORDER_SLIPPAGE = 0.001
 # Resolved during runtime build to avoid premature network calls.
 # Initialized from TradingConfig so env overrides match runtime resolution.
 MAX_POSITION_SIZE = 8000.0
-SLICE_THRESHOLD = 50
 POV_SLICE_PCT = 0.05
 DAILY_LOSS_LIMIT = 0.05
 # Additional risk/sizing knobs aligned with Settings
@@ -9789,7 +9599,6 @@ RF_ESTIMATORS = 300
 # AI-AGENT-REF: Initialize trading parameters from centralized configuration
 RF_MAX_DEPTH = 3
 RF_MIN_SAMPLES_LEAF = 5
-ATR_LENGTH = 10
 CONF_THRESHOLD = float(get_conf_threshold())
 
 
@@ -10244,8 +10053,6 @@ REGIME_SYMBOLS = ["SPY"]
 # ─── THREAD-SAFETY LOCKS & CIRCUIT BREAKER ─────────────────────────────────────
 cache_lock = Lock()
 targets_lock = Lock()
-vol_lock = Lock()
-sentiment_lock = Lock()
 slippage_lock = Lock()
 meta_lock = Lock()
 run_lock = Lock()
@@ -10342,14 +10149,6 @@ def _paper_sampling_runtime_active() -> bool:
 
 
 # Loss streak kill-switch (managed via BotState)
-
-# Volatility stats (for SPY ATR mean/std)
-_VOL_STATS: dict[str, float | date | None] = {
-    "mean": None,
-    "std": None,
-    "last_update": None,
-    "last": None,
-}
 
 # Slippage logs (in-memory for quick access)
 _slippage_log: list[tuple[str, float, float, datetime]] = (
@@ -10494,42 +10293,6 @@ def asset_class_for(symbol: str) -> str:
 
 # Default lookback for daily bar requests (~1.5 years to cover 252 trading days)
 DEFAULT_DAILY_LOOKBACK_DAYS = 400
-
-
-def is_high_vol_thr_spy() -> bool:
-    """Return True if SPY ATR > mean + 2*std."""
-    with vol_lock:
-        mean_raw = _VOL_STATS["mean"]
-        std_raw = _VOL_STATS["std"]
-    if not isinstance(mean_raw, (int, float)) or not isinstance(std_raw, (int, float)):
-        return False
-    mean = float(mean_raw)
-    std = float(std_raw)
-    if std <= 0.0:
-        return False
-
-    with cache_lock:
-        entry = data_fetcher._daily_cache.get(REGIME_SYMBOLS[0])
-        spy_df = entry[1] if entry else None
-    if spy_df is None or len(spy_df) < ATR_LENGTH:
-        return False
-
-    atr_series = ta.atr(
-        spy_df["high"], spy_df["low"], spy_df["close"], length=ATR_LENGTH
-    )
-    if atr_series.empty:
-        return False
-
-    current_atr = float(atr_series.iloc[-1])
-    return (current_atr - mean) / std >= 2
-
-
-def is_high_vol_regime() -> bool:
-    """
-    Wrapper for is_high_vol_thr_spy to be used inside update_trailing_stop and execute_entry.
-    Returns True if SPY is in a high-volatility regime (ATR > mean + 2*std).
-    """
-    return is_high_vol_thr_spy()
 
 
 _last_fh_prefetch_date: date | None = None
@@ -15271,136 +15034,6 @@ def _entry_requires_account_snapshot(ctx: Any) -> bool:
 # ─── K. SIZING & EXECUTION HELPERS ─────────────────────────────────────────────
 
 
-def scaled_atr_stop(
-    entry_price: float,
-    atr: float,
-    now: datetime,
-    market_open: datetime,
-    market_close: datetime,
-    max_factor: float = 2.0,
-    min_factor: float = 0.5,
-) -> tuple[float, float]:
-    """Calculate scaled ATR stop-loss and take-profit with comprehensive validation."""
-    try:
-        # AI-AGENT-REF: Add comprehensive input validation for stop-loss calculation
-
-        # Validate entry price
-        if not isinstance(entry_price, int | float) or entry_price <= 0:
-            logger.error("Invalid entry price for ATR stop: %s", entry_price)
-            return (
-                entry_price * 0.95,
-                entry_price * 1.05,
-            )  # Return conservative defaults
-
-        # Validate ATR
-        if not isinstance(atr, int | float) or atr < 0:
-            logger.error("Invalid ATR for stop calculation: %s", atr)
-            return entry_price * 0.95, entry_price * 1.05
-
-        if atr == 0:
-            logger.warning("ATR is zero, using 1% stop/take levels")
-            return entry_price * 0.99, entry_price * 1.01
-
-        # Validate datetime inputs
-        if not all(isinstance(dt, datetime) for dt in [now, market_open, market_close]):
-            logger.error("Invalid datetime inputs for ATR stop calculation")
-            return entry_price * 0.95, entry_price * 1.05
-
-        # Validate market times make sense
-        if market_close <= market_open:
-            logger.error(
-                "Invalid market times: close=%s <= open=%s", market_close, market_open
-            )
-            return entry_price * 0.95, entry_price * 1.05
-
-        # Validate factors
-        if not isinstance(max_factor, int | float) or max_factor <= 0:
-            logger.warning("Invalid max_factor %s, using default 2.0", max_factor)
-            max_factor = 2.0
-
-        if not isinstance(min_factor, int | float) or min_factor < 0:
-            logger.warning("Invalid min_factor %s, using default 0.5", min_factor)
-            min_factor = 0.5
-
-        if min_factor > max_factor:
-            logger.warning(
-                "min_factor %s > max_factor %s, swapping", min_factor, max_factor
-            )
-            min_factor, max_factor = max_factor, min_factor
-
-        # Calculate time-based scaling factor
-        total = (market_close - market_open).total_seconds()
-        elapsed = (now - market_open).total_seconds()
-
-        # Handle edge cases
-        if total <= 0:
-            logger.warning("Invalid market session duration: %s seconds", total)
-            α = 0.5  # Use middle factor
-        else:
-            α = max(0, min(1, 1 - elapsed / total))
-
-        factor = min_factor + α * (max_factor - min_factor)
-
-        # Validate factor is reasonable
-        if factor <= 0 or factor > 10:  # Sanity check - no more than 10x ATR
-            logger.warning("Calculated factor %s out of bounds, capping", factor)
-            factor = max(0.1, min(factor, 10.0))
-
-        stop = entry_price - factor * atr
-        take = entry_price + factor * atr
-
-        # Validate calculated levels are reasonable
-        if stop < 0:
-            logger.warning("Calculated stop price %s is negative, adjusting", stop)
-            stop = entry_price * 0.5  # Minimum 50% stop
-
-        if take <= entry_price:
-            logger.warning(
-                "Calculated take profit %s <= entry price %s, adjusting",
-                take,
-                entry_price,
-            )
-            take = entry_price * 1.1  # Minimum 10% profit target
-
-        # Ensure stop is below entry and take is above entry
-        if stop >= entry_price:
-            logger.warning(
-                "Stop price %s >= entry price %s, adjusting", stop, entry_price
-            )
-            stop = entry_price * 0.95
-
-        if take <= entry_price:
-            logger.warning(
-                "Take profit %s <= entry price %s, adjusting", take, entry_price
-            )
-            take = entry_price * 1.05
-
-        logger.debug(
-            "ATR stop calculation: entry=%s, atr=%s, factor=%s, stop=%s, take=%s",
-            entry_price,
-            atr,
-            factor,
-            stop,
-            take,
-        )
-
-        return stop, take
-
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.error("Error in ATR stop calculation: %s", e)
-        # Return conservative defaults on error
-        return entry_price * 0.95, entry_price * 1.05
-
-
 def submit_order(
     ctx: BotContext,
     symbol: str,
@@ -15513,11 +15146,6 @@ def pov_submit(
 ) -> bool:
     from ai_trading.core.execution_flow import pov_submit as _impl
     return _impl(ctx, symbol, total_qty, side, cfg)
-
-
-def execute_entry(ctx: BotContext, symbol: str, qty: int, side: str) -> None:
-    from ai_trading.core.execution_flow import execute_entry as _impl
-    return _impl(ctx, symbol, qty, side)
 
 
 def exit_all_positions(ctx: BotContext) -> None:
@@ -16656,10 +16284,6 @@ def detect_regime(df: pd.DataFrame) -> str:
     return "chop"
 
 
-# Initialize regime model lazily
-regime_model = None
-
-
 def _safe_env_int(key: str, default: int) -> int:
     try:
         value = int(get_env(key, str(default), cast=int))
@@ -16955,63 +16579,6 @@ def update_bot_mode(state: BotState) -> None:
         OSError,
     ) as e:  # AI-AGENT-REF: narrow exception
         logger.exception(f"update_bot_mode failed: {e}")
-
-
-def adaptive_risk_scaling(ctx: BotContext) -> None:
-    """Adjust risk parameters based on volatility, rewards and drawdown."""
-    try:
-        vol_raw = _VOL_STATS.get("mean", 0.0)
-        spy_atr_raw = _VOL_STATS.get("last", 0.0)
-        vol = float(vol_raw) if isinstance(vol_raw, (int, float)) else 0.0
-        spy_atr = float(spy_atr_raw) if isinstance(spy_atr_raw, (int, float)) else 0.0
-        avg_r = _average_reward(30)
-        dd = _current_drawdown()
-        try:
-            equity = float(ctx.api.get_account().equity)
-        except (
-            FileNotFoundError,
-            PermissionError,
-            IsADirectoryError,
-            JSONDecodeError,
-            ValueError,
-            KeyError,
-            TypeError,
-            OSError,
-        ):  # AI-AGENT-REF: narrow exception
-            equity = 0.0
-        update_if_present(ctx, equity)
-        params["get_capital_cap()"] = ctx.params["get_capital_cap()"]
-        frac = params.get("KELLY_FRACTION", 0.6)
-        if spy_atr and vol and spy_atr > vol * 1.5:
-            frac *= 0.5
-        if avg_r < -0.02:
-            frac *= 0.7
-        if dd > 0.1:
-            frac *= 0.5
-        ctx.kelly_fraction = round(max(0.2, min(frac, 1.0)), 2)
-        params["get_capital_cap()"] = round(
-            max(0.02, min(0.1, params.get("get_capital_cap()", 0.25) * (1 - dd))), 3
-        )
-        logger.info(
-            "RISK_SCALED",
-            extra={
-                "kelly_fraction": ctx.kelly_fraction,
-                "dd": dd,
-                "atr": spy_atr,
-                "avg_reward": avg_r,
-            },
-        )
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(f"adaptive_risk_scaling failed: {e}")
 
 
 def check_disaster_halt() -> None:
@@ -27358,230 +26925,6 @@ def run_all_trades_worker(state: BotState, runtime) -> None:
     run_all_trades_worker_cycle(state=state, runtime=runtime)
 
 
-def main() -> None:
-    bootstrap_runtime_defaults()
-    logger.info("Main trading bot starting")
-
-    # AI-AGENT-REF: Initialize runtime config and validate credentials
-    try:
-        init_runtime_config()
-    except RuntimeError as e:
-        logger.critical("Runtime configuration failed: %s", e)
-        sys.exit(2)
-
-    # AI-AGENT-REF: Validate Alpaca credentials via existing Settings API
-    cfg = get_settings()
-    api_key = getattr(cfg, "alpaca_api_key", None)
-    api_secret = get_alpaca_secret_key_plain()
-    if not api_key or not api_secret:
-        logger.critical("Alpaca credentials missing – aborting startup")
-        logger.critical(
-            "Please set ALPACA_API_KEY and ALPACA_SECRET_KEY"
-        )
-        sys.exit(2)
-
-    # Log masked config for verification (only once per process)
-    logger_once.info(
-        "Config: ALPACA_API_KEY=***MASKED***", extra={"present": bool(api_key)}
-    )
-    logger_once.info(
-        "Config: ALPACA_SECRET_KEY=***MASKED***", extra={"present": bool(api_secret)}
-    )
-    logger_once.info(f"Config: ALPACA_TRADING_BASE_URL={cfg.alpaca_base_url}")
-    logger_once.info(f"Config: TRADING_MODE={cfg.trading_mode}")
-
-    _reload_env()
-
-    # Initialize Alpaca client before starting the main loop
-    if not _initialize_alpaca_clients() or trading_client is None:
-        logger.critical(
-            "Alpaca client initialization failed; terminating startup"
-        )
-        sys.exit(1)
-
-    # AI-AGENT-REF: Ensure only one bot instance is running
-    try:
-        from ai_trading.process_manager import (
-            ProcessManager,
-        )  # AI-AGENT-REF: normalized import
-
-        pm = ProcessManager()
-        pm.ensure_single_instance()
-        logger.info("Single instance lock acquired successfully")
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-        RuntimeError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.error("Failed to acquire single instance lock", exc_info=e)
-        raise RuntimeError("Single-instance lock acquisition failed") from e
-
-    # AI-AGENT-REF: Add comprehensive health check on startup
-    try:
-        from health_check import log_health_summary
-
-        log_health_summary()
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.warning("Health check failed on startup: %s", e)
-
-    def _handle_term(signum, frame):
-        logger.info("PROCESS_TERMINATION", extra={"signal": signum})
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, _handle_term)
-    signal.signal(signal.SIGINT, _handle_term)
-
-    parser = ArgumentParser()
-    parser.add_argument(
-        "--mode",
-        choices=["aggressive", "balanced", "conservative"],
-        default=TRADING_MODE_ENV or "balanced",
-    )
-    args = parser.parse_args()
-    if args.mode != state.mode_obj.mode:
-        state.mode_obj = BotMode(args.mode)
-        params.update(state.mode_obj.get_config())
-
-    # Initialize context and data fetcher early in the startup sequence
-    lbc = get_ctx()
-    try:
-        lbc._ensure_initialized()
-        ctx = lbc._context
-        ensure_data_fetcher(ctx)
-    except DataFetchError as exc:
-        logger.critical(
-            "DATA_FETCHER_INIT_FAILED", extra={"detail": str(exc)}
-        )
-        sys.exit(1)
-
-    # AI-AGENT-REF: Initialize trade log before any symbol processing
-    try:
-        get_trade_logger()
-    except PermissionError as exc:
-        logger.critical(
-            "TRADE_LOG_INIT_FAILED", extra={"detail": str(exc)}
-        )
-        sys.exit(1)
-
-    try:
-        from ai_trading.core.startup_runtime import (
-            configure_main_runtime_jobs,
-            run_main_startup_runtime,
-        )
-
-        logger.info(">>> BOT __main__ ENTERED – starting up")
-
-        # --- Market hours check ---
-
-        # pd.Timestamp.utcnow() already returns a timezone-aware UTC timestamp,
-        # so calling tz_localize("UTC") would raise an error. Simply use the
-        # timestamp directly to avoid "Cannot localize tz-aware Timestamp".
-        now_utc = pd.Timestamp.now(tz="UTC")
-        if is_holiday(now_utc):
-            logger.warning(
-                f"No NYSE market schedule for {now_utc.date()}; skipping market open/close check."
-            )
-            market_open = False
-        else:
-            cal = get_market_calendar()
-            try:
-                market_open = cal.open_at_time(get_market_schedule(), now_utc)
-            except (AttributeError, ValueError) as e:
-                logger.warning(
-                    f"Invalid schedule time {now_utc}: {e}; assuming market closed"
-                )
-                market_open = False
-
-        sleep_minutes = 60
-        if not market_open:
-            logger.info("Market is closed. Sleeping for %d minutes.", sleep_minutes)
-            time.sleep(sleep_minutes * 60)
-            # Return control to outer loop instead of exiting
-            return
-
-        logger.info("Market is open. Starting trade cycle.")
-
-        # Start Prometheus metrics server on an available port
-        start_metrics_server(9200)
-
-        if RUN_HEALTH:
-            Thread(target=start_healthcheck, daemon=True).start()
-
-        # Daily jobs
-        schedule.every().day.at("00:30").do(
-            lambda: Thread(target=daily_summary, daemon=True).start()
-        )
-        schedule.every().day.at("00:05").do(
-            lambda: Thread(target=daily_reset, args=(state,), daemon=True).start()
-        )
-        schedule.every().day.at("10:00").do(
-            lambda: Thread(
-                target=run_meta_learning_weight_optimizer, daemon=True
-            ).start()
-        )
-        schedule.every().day.at("02:00").do(
-            lambda: Thread(
-                target=run_bayesian_meta_learning_optimizer, daemon=True
-            ).start()
-        )
-
-        # Retraining after market close (~16:05 US/Eastern)
-        close_time = (
-            dt_.now(UTC)
-            .astimezone(ZoneInfo("America/New_York"))
-            .replace(hour=16, minute=5, second=0, microsecond=0)
-            .astimezone(UTC)
-            .strftime("%H:%M")
-        )
-        schedule.every().day.at(close_time).do(
-            lambda: Thread(target=on_market_close, daemon=True).start()
-        )
-
-        # ai_trading/core/bot_engine.py:9768 - Convert import guard to settings-gated import
-
-        settings = get_settings()
-        if not settings.disable_daily_retrain:
-            if settings.enable_sklearn:  # Meta-learning requires sklearn
-                pass
-            else:
-                globals()["retrain_meta_learner"] = None
-                logger.info("Daily retraining disabled: sklearn not enabled")
-        else:
-            logger.info("Daily retraining disabled via DISABLE_DAILY_RETRAIN")
-
-        logger.info("BOT_LAUNCHED")
-        run_main_startup_runtime(ctx)
-        configure_main_runtime_jobs(ctx)
-
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(f"Fatal error in main: {e}")
-        raise
-
-
 @profile
 def prepare_indicators_simple(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
@@ -28651,43 +27994,3 @@ def generate_signals(df):
 def health_check(df: pd.DataFrame, resolution: str) -> bool:
     """Delegate to :func:`utils.health_check` for convenience."""  # AI-AGENT-REF
     return _health_check(df, resolution)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as exc:  # AI-AGENT-REF: narrow exception
-        logger.exception("Fatal error in main: %s", exc)
-        raise
-
-    import time
-
-    import schedule as schedule_lib
-
-    while True:
-        try:
-            schedule_lib.run_pending()
-        except (
-            FileNotFoundError,
-            PermissionError,
-            IsADirectoryError,
-            JSONDecodeError,
-            ValueError,
-            KeyError,
-            TypeError,
-            OSError,
-        ) as exc:  # AI-AGENT-REF: narrow exception
-            logger.exception("Scheduler loop error: %s", exc)
-        time.sleep(CFG.scheduler_sleep_seconds)
-def _cache_sentiment_score(symbol: str, score: float) -> float:
-    _SENTIMENT_CACHE[symbol] = (time.time(), score)
-    return score

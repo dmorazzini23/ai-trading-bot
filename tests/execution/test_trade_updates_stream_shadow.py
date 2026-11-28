@@ -312,14 +312,6 @@ def test_paper_live_derivation(
     assert tus.observe_trade_updates_stream_state()["paper"] is expected
 
 
-def test_startup_runtime_no_longer_hardcodes_paper() -> None:
-    from ai_trading.core import startup_runtime
-
-    source = inspect.getsource(startup_runtime._run_trade_updates_stream)
-    assert "paper=True" not in source
-    assert "paper=None" in source
-
-
 def test_write_failure_never_raises_and_logs_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
