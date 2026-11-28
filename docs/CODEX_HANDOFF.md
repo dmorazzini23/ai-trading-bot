@@ -1,6 +1,55 @@
 # Current handoff
 
-## November 28: never-written regime field and second ring of dead signal code removed and deployed (`541e4b1bf`) (start here)
+## November 28 (evening): legacy `bot_engine.main()` path and callerless code removed and deployed (`9cf38e878`) (start here)
+
+- **Running bot:** `9cf38e878` since 17:55:02 UTC November 28 (Saturday,
+  market closed, flat at deploy), no restarts, health `healthy`, no errors in
+  the first four minutes. Config hash unchanged (`043df350…`). Full suite on
+  this commit: 6,861 passed, 2 skipped.
+- **Deployed (`93ae9fb70`, 2,417 lines with tests):** the legacy
+  `bot_engine.main()` entry point and `__main__` block (nothing documented,
+  packaged or tested ran it; the service starts through `ai_trading.main`),
+  with `run_main_startup_runtime`, `configure_main_runtime_jobs`,
+  `initial_rebalance_runtime`, `schedule_run_all_trades_runtime` and helpers
+  in `startup_runtime.py`; `adaptive_risk_scaling`; `bot_engine.fetch_sentiment`
+  and its private caches and constants (the canonical
+  `ai_trading/analysis/sentiment.py` stays); `is_high_vol_regime`,
+  `is_high_vol_thr_spy`, `_VOL_STATS`; `execute_entry` and its wrapper,
+  `get_take_profit_factor`, `scaled_atr_stop`, `SLICE_THRESHOLD`;
+  `regime_model`, `REGIME_MODEL_PATH`. The shadow trade-updates stream helpers
+  used by `ai_trading/main.py` stay.
+- **Review:** independent review confirmed the production removal and found
+  three tests in `tests/test_integration_robust.py` that only patched the
+  removed `main`; deleted in `9cf38e878`.
+- **Rollback:** stop, `git checkout --detach 541e4b1bf`, restore
+  `runtime/release_spec.541e4b1bf.bak.json`, start.
+- **Not yet exercised:** none of `768800ff5`, `541e4b1bf` or `9cf38e878` has
+  traded a session. The first is Monday November 30 (14:30 UTC).
+- **Now without a caller outside tests, left in place:** in bot_engine
+  `update_bot_mode`, `check_disaster_halt`, `daily_summary`, `daily_reset`,
+  `run_meta_learning_weight_optimizer`, `run_bayesian_meta_learning_optimizer`,
+  `start_metrics_server`, `start_healthcheck`, `init_runtime_config`,
+  `validate_open_orders`, `audit_positions`, `_update_risk_engine_exposure`,
+  `_emit_periodic_metrics`, `in_trading_hours`, `maybe_rebalance`, the
+  `pov_submit`/`vwap_pegged_submit` wrappers; in execution_flow `pov_submit`,
+  `vwap_pegged_submit`; `run_reference_reconciliation_once`. Verify each
+  before removing. `docs/OPERATIONS.md` (around line 606) still describes mode
+  switching through `update_bot_mode` as if it runs; `.env.example` still
+  lists `SENTIMENT_MAX_CALLS_PER_MIN` and `SENTIMENT_SUCCESS_TTL_SEC`, which
+  nothing reads.
+- **`PRETRADE_RISK_METRIC_UNAVAILABLE` explained:** every netting order is
+  pre-trade checked twice. The first check (`netting_submit_prelude.py`) has
+  no account drawdown or daily-loss values, skips those three limits and logs
+  the warning once per process. The second (`submit_runtime.py`,
+  `_account_risk_metrics`) computes them and applies the limits. Read from
+  code; not yet proven by a test. A fix with an end-to-end test is in progress
+  on `claude/pretrade-risk-prelude` (not merged).
+- **Exit order labels:** the November 27 exits carry
+  `evidence_partition: rule_paper_sampling` on their decision records. TCA and
+  fill rows carry no label for any order. Exits with no labelled proposal
+  (end-of-day flatten, stop, backstop) were not checked.
+
+## November 28: never-written regime field and second ring of dead signal code removed and deployed (`541e4b1bf`)
 
 - **Running bot:** `541e4b1bf` since 03:23:16 UTC November 28 (Saturday,
   market closed, flat at deploy), no restarts, health `healthy`, no errors in
@@ -33,13 +82,10 @@
   `runtime/release_spec.768800ff5.bak.json`, start.
 - **Not yet exercised:** neither this commit nor `768800ff5` has traded a
   session. The first is Monday November 30 (14:30 UTC).
-- **Open, not investigated:** `PRETRADE_RISK_METRIC_UNAVAILABLE` (drawdown,
+- **Open at the time (see the evening section):** `PRETRADE_RISK_METRIC_UNAVAILABLE` (drawdown,
   `gate_not_enforced_for_order`) logged once on November 25 and once on
   November 27. Exit orders were not matched to a `rule_paper_sampling` label
   in the November 27 review.
-- **Still without a caller, left in place:** `bot_engine.fetch_sentiment`,
-  `is_high_vol_regime`, `_VOL_STATS` (never written), `execution_flow.execute_entry`,
-  the legacy `bot_engine.main()` scheduler path.
 - **In progress (not merged):** `claude/earnings-trial-runner` (runner, draft
   contract, and the decision sheet with the owner's November 26 approvals;
   nothing registered; waits on Sharadar data).
