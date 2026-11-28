@@ -373,6 +373,6 @@ def test_missing_risk_metric_is_reported(monkeypatch: pytest.MonkeyPatch, caplog
     unavailable = [
         getattr(r, "metric", None)
         for r in caplog.records
-        if r.getMessage() == "PRETRADE_RISK_METRIC_UNAVAILABLE"
+        if r.getMessage().startswith("PRETRADE_RISK_METRIC_UNAVAILABLE")
     ]
     assert unavailable.count("daily_loss_abs") == 1

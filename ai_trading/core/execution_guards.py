@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
+from zoneinfo import ZoneInfo
 
 from ai_trading.config.management import get_env
+from ai_trading.exception_family import AI_TRADING_FALLBACK_EXCEPTIONS
 from ai_trading.policy.compiler import (
     ExecutionApproval,
     ExecutionCandidate,
@@ -183,3 +186,58 @@ def build_pretrade_validation_cfg(
         price_collar_pct=effective_collar_pct,
     )
     return pretrade_cfg, effective_collar_pct, collar_mult
+
+
+_SESSION_TZ = ZoneInfo("America/New_York")
+
+
+def _positive_float(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def account_risk_metrics(be: Any, ctx: Any, *, now: datetime) -> dict[str, float | None]:
+    """Return the account's daily loss and intraday drawdown for pre-trade budgets.
+
+    Daily loss is measured against the broker's prior-close equity. The intraday
+    peak starts at that close and rises with each equity reading taken here, so
+    the drawdown is never smaller than the daily loss. The peak lives on
+    ``be.state``; a repeated reading only re-applies the same maximum.
+    """
+    metrics: dict[str, float | None] = {
+        "daily_loss_pct": None,
+        "daily_loss_abs": None,
+        "intraday_drawdown": None,
+    }
+    api = getattr(ctx, "api", None)
+    if not callable(getattr(api, "get_account", None)):
+        return metrics
+    try:
+        account = be.safe_alpaca_get_account(ctx)
+    except AI_TRADING_FALLBACK_EXCEPTIONS as exc:
+        be.logger.warning(
+            "PRETRADE_ACCOUNT_RISK_UNAVAILABLE",
+            extra={"cause": exc.__class__.__name__, "detail": str(exc)},
+        )
+        return metrics
+    equity = _positive_float(getattr(account, "equity", None))
+    if equity is None:
+        return metrics
+    last_equity = _positive_float(getattr(account, "last_equity", None))
+    if last_equity is not None:
+        loss = max(last_equity - equity, 0.0)
+        metrics["daily_loss_abs"] = loss
+        metrics["daily_loss_pct"] = loss / last_equity
+    session_day = now.astimezone(_SESSION_TZ).date()
+    peak_day, peak = getattr(be.state, "_pretrade_equity_peak", None) or (None, 0.0)
+    if peak_day != session_day:
+        peak = last_equity if last_equity is not None else equity
+    peak = max(float(peak), equity)
+    setattr(be.state, "_pretrade_equity_peak", (session_day, peak))
+    metrics["intraday_drawdown"] = (peak - equity) / peak
+    return metrics

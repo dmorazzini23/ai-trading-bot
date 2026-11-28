@@ -2,13 +2,18 @@
 from __future__ import annotations
 from ai_trading.exception_family import AI_TRADING_FALLBACK_EXCEPTIONS
 
+import importlib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Callable
 
 from ai_trading.config.management import get_env
 from ai_trading.core.evidence_lineage import normalize_evidence_timestamp
-from ai_trading.core.execution_guards import build_portfolio_optimizer_positions, build_pretrade_validation_cfg
+from ai_trading.core.execution_guards import (
+    account_risk_metrics,
+    build_portfolio_optimizer_positions,
+    build_pretrade_validation_cfg,
+)
 from ai_trading.core.execution_intent import ExecutionIntentContext, build_execution_intent_context
 from ai_trading.core.netting_exit_pricing import (
     PROTECTIVE_EXIT_MAX_TOUCH_DEVIATION_PCT,
@@ -398,6 +403,19 @@ def prepare_netting_submit_prelude(
                 f"URGENT_EXIT_LIMIT_PRICE | symbol={symbol}",
                 extra={"symbol": symbol, "side": side, "qty": abs(int(delta_shares)), **pricing_evidence},
             )
+    # The account's loss and drawdown, read once for this order; the submit
+    # check reuses this reading (the intent carries it there).
+    account_risk = account_risk_metrics(
+        importlib.import_module("ai_trading.core.bot_engine"),
+        runtime,
+        now=datetime.now(UTC),
+    )
+    intent = replace(
+        intent,
+        daily_loss_pct=account_risk["daily_loss_pct"],
+        daily_loss_abs=account_risk["daily_loss_abs"],
+        intraday_drawdown=account_risk["intraday_drawdown"],
+    )
     final_intent_context = replace(final_intent_context, pretrade_intent=intent)
     allowed, pretrade_reason, pretrade_details = safe_validate_pretrade_func(
         intent,
