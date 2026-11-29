@@ -529,11 +529,16 @@ notional, risk, and OMS checks pass. The replacement uses a deterministic child
 client-order ID, remains a DAY limit, and never crosses the spread. It is
 posted only after the broker reports the cancel final, for the unfilled
 remainder only, and never for a parent that filled during the cancel. A
+re-posted bid passes the same halt, safe-mode, circuit-breaker, kill-switch,
+drawdown-breaker and account-limit checks as a first entry, after the cancel;
+a halt or limit cancels the resting bid without re-posting it
+(`PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED`, with the `gate`). A
 diagnostic entry gives its daily slot back when it ends with nothing filled:
 the submit fails, or the broker later reports it cancelled, expired or
 rejected with zero fill and no replacement follows
-(`PAPER_SAMPLING_SLOT_RELEASED`). A replacement chain holds one slot, any fill
-in the chain keeps it, and an order the broker no longer finds keeps it. With
+(`PAPER_SAMPLING_SLOT_RELEASED`). A replacement chain holds one slot and any
+fill in the chain keeps it. An order the broker no longer finds keeps it too,
+except a replacement whose submit outcome is unknown, described below. With
 order-event persistence enabled, no replacement is sent when writing its
 `paper_sampling_passive_reprice_planned` row failed
 (`PAPER_SAMPLING_PASSIVE_REPRICE_PLAN_NOT_DURABLE`); with
