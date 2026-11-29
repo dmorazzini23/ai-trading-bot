@@ -64,6 +64,42 @@ def test_run_cycle_skips_when_market_closed(monkeypatch):
     assert provider_status_updates[-1]["data_status"] == "warming_up"
 
 
+def test_run_cycle_checks_eod_positions_when_market_closed(monkeypatch):
+    """Cycles stop at the close, so the closed-market path runs the EOD check."""
+
+    from ai_trading.core import execution_flow
+
+    monkeypatch.setattr(main, "_is_market_open_base", lambda: False)
+    monkeypatch.setenv("ALLOW_AFTER_HOURS", "0")
+    monkeypatch.setattr(main.runtime_state, "update_broker_status", lambda **_kw: None)
+    monkeypatch.setattr(main.runtime_state, "update_data_provider_state", lambda **_kw: None)
+
+    class _StubExecutionEngine:
+        def synchronize_broker_state(self):
+            return types.SimpleNamespace(open_orders=[], positions=[])
+
+    runtime_obj = types.SimpleNamespace(execution_engine=_StubExecutionEngine())
+    stub_bot_engine = cast(Any, types.ModuleType("ai_trading.core.bot_engine"))
+    stub_bot_engine.BotState = type("_StubBotState", (), {})
+    stub_bot_engine.get_ctx = lambda: types.SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "ai_trading.core.bot_engine", stub_bot_engine)
+    stub_runtime = cast(Any, types.ModuleType("ai_trading.core.runtime"))
+    stub_runtime.build_runtime = lambda _cfg: runtime_obj
+    stub_runtime.enhance_runtime_with_context = lambda runtime, _ctx: runtime
+    monkeypatch.setitem(sys.modules, "ai_trading.core.runtime", stub_runtime)
+    monkeypatch.setattr(
+        main,
+        "_resolve_cached_context",
+        lambda _cfg, state_cls, runtime_builder: (state_cls(), runtime_builder(_cfg), "test-hash"),
+    )
+    checked: list[Any] = []
+    monkeypatch.setattr(execution_flow, "check_eod_positions_after_close", checked.append)
+
+    main.run_cycle()
+
+    assert checked == [runtime_obj]
+
+
 def test_run_cycle_reports_cached_broker_snapshot_degraded(monkeypatch):
     monkeypatch.setattr(main, "_is_market_open_base", lambda: False)
     monkeypatch.setenv("ALLOW_AFTER_HOURS", "0")

@@ -5,7 +5,8 @@ from ai_trading.exception_family import AI_TRADING_FALLBACK_EXCEPTIONS
 
 from json import JSONDecodeError
 import hashlib
-from typing import Any, Mapping, cast
+import math
+from typing import Any, Mapping, NamedTuple, cast
 import time as pytime
 from threading import Thread
 import csv
@@ -815,6 +816,26 @@ def _cancel_eod_conflicting_orders(api: Any, symbol: str, orders: list[Any]) -> 
 _EOD_EXIT_NOT_ACCEPTED_STATUSES = frozenset(
     {"skipped", "rejected", "canceled", "cancelled", "failed", "expired"}
 )
+# The EOD flatten runs at most once per this many seconds (one attempt).
+_EOD_FLATTEN_ATTEMPT_SECONDS = 60.0
+# Broker order statuses after which the order can fill no further.
+_EOD_BROKER_TERMINAL_STATUSES = frozenset(
+    {"filled", "rejected", "canceled", "cancelled", "expired", "done_for_day"}
+)
+# Intent states that record a submit which ended without a fill. They count
+# only when the broker also has no order under that client_order_id.
+_EOD_INTENT_TERMINAL_NON_FILL = frozenset(
+    {"REJECTED", "CANCELED", "CANCELLED", "EXPIRED", "DONE_FOR_DAY", "FAILED"}
+)
+_EOD_BROKER_REFRESH_EXCEPTIONS: tuple[type[Exception], ...] = (APIError, *AI_TRADING_FALLBACK_EXCEPTIONS)
+
+
+def _eod_result_status(result: Any) -> tuple[str, Any]:
+    if isinstance(result, Mapping):
+        status, reason = result.get("status"), result.get("reason")
+    else:
+        status, reason = getattr(result, "status", None), getattr(result, "reason", None)
+    return str(getattr(status, "value", status) or "").strip().lower(), reason
 
 
 def _eod_exit_skip_reason(result: Any) -> str | None:
@@ -822,14 +843,358 @@ def _eod_exit_skip_reason(result: Any) -> str | None:
 
     if result is None:
         return "no_order_submitted"
-    if isinstance(result, Mapping):
-        status, reason = result.get("status"), result.get("reason")
-    else:
-        status, reason = getattr(result, "status", None), getattr(result, "reason", None)
-    status_text = str(getattr(status, "value", status) or "").strip().lower()
+    status_text, reason = _eod_result_status(result)
     if status_text in _EOD_EXIT_NOT_ACCEPTED_STATUSES:
         return str(reason or status_text)
     return None
+
+
+def _eod_intent_store(ctx: Any) -> Any | None:
+    for owner in (getattr(ctx, "exec_engine", None), getattr(ctx, "execution_engine", None)):
+        store = getattr(getattr(owner, "order_manager", None), "_intent_store", None)
+        if store is not None:
+            return store
+    return None
+
+
+def _eod_broker_order_not_found(exc: BaseException) -> bool:
+    """Return True only for the broker client's own not-found signal.
+
+    alpaca-py 0.42.1 raises ``APIError`` with the HTTP status on
+    ``status_code`` and the JSON body's ``code`` (40410000 for an unknown
+    order). Error text, or any other exception type, is not evidence.
+    """
+
+    if not isinstance(exc, APIError):
+        return False
+    if getattr(exc, "status_code", None) == 404:
+        return True
+    try:
+        code = exc.code  # alpaca-py parses the response body as JSON here
+    except (ValueError, KeyError, TypeError):
+        return False
+    return str(code) == "40410000"
+
+
+def _eod_order_state(api: Any, store: Any | None, client_order_id: str) -> tuple[str, str]:
+    """Classify one EOD attempt id as ``absent``, ``open_or_unknown`` or ``terminal``.
+
+    Returns ``(kind, last_status)``. Only positive evidence is ``terminal``: the
+    broker's order under this id has a status that can fill no further, or the
+    broker has no such order and the intent store recorded a terminal non-fill.
+    A failed or unavailable lookup is ``open_or_unknown``, never ``terminal``.
+    """
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    intent_status = ""
+    if store is not None:
+        try:
+            intent = store.get_intent(client_order_id)
+        except (SQLAlchemyError, OSError, RuntimeError) as exc:
+            logger.warning(
+                "EOD_EXIT_ATTEMPT_STATE_UNAVAILABLE",
+                extra={"client_order_id": client_order_id, "source": "intent_store", "error": str(exc)},
+            )
+            return "open_or_unknown", "intent_store_unavailable"
+        if intent is None:
+            # Every submit creates and claims its intent first: none means none.
+            return "absent", "none"
+        intent_status = str(getattr(intent, "status", "") or "").strip().upper()
+    lookup = getattr(api, "get_order_by_client_id", None)
+    if not callable(lookup):
+        return "open_or_unknown", intent_status.lower() or "unknown"
+    try:
+        order = lookup(client_order_id)
+    except (APIError, RuntimeError, ConnectionError, TimeoutError, OSError, TypeError, ValueError) as exc:
+        if not _eod_broker_order_not_found(exc):
+            logger.warning(
+                "EOD_EXIT_ATTEMPT_STATE_UNAVAILABLE",
+                extra={"client_order_id": client_order_id, "source": "broker", "error": str(exc)},
+            )
+            return "open_or_unknown", "broker_lookup_failed"
+        if store is None:
+            return "absent", "not_found"
+        if intent_status in _EOD_INTENT_TERMINAL_NON_FILL:
+            return "terminal", intent_status.lower()
+        return "open_or_unknown", f"{intent_status.lower()}_not_found_at_broker"
+    returned_id = order.get("client_order_id") if isinstance(order, Mapping) else getattr(order, "client_order_id", None)
+    if str(returned_id or "") != client_order_id:
+        logger.warning(
+            "EOD_EXIT_ATTEMPT_STATE_UNAVAILABLE",
+            extra={"client_order_id": client_order_id, "source": "broker", "error": "client_order_id_mismatch"},
+        )
+        return "open_or_unknown", "broker_identity_mismatch"
+    status = _broker_order_status(order)
+    if status in _EOD_BROKER_TERMINAL_STATUSES:
+        return "terminal", status
+    return "open_or_unknown", status or "unknown"
+
+
+def _eod_attempt(ctx: Any, base_id: str, max_attempts: int) -> tuple[int, str | None, str, str | None]:
+    """Return ``(attempt, client_order_id, last_status, previous_id)`` for this EOD attempt.
+
+    Attempt 1 is ``base_id``; attempt n is ``{base_id}-{n}``. The walk reads only
+    durable state (intent store, broker orders), so a restart resumes at the same
+    id. It stops at the first id that is absent (send it) or still open/unknown
+    (reuse it: the intent claim or broker idempotency refuses a second order).
+    ``client_order_id`` is ``None`` once ``max_attempts`` ids have all ended.
+    """
+
+    store = _eod_intent_store(ctx)
+    previous_id: str | None = None
+    last_status = "none"
+    for attempt in range(1, max_attempts + 1):
+        client_order_id = base_id if attempt == 1 else f"{base_id}-{attempt}"
+        kind, status = _eod_order_state(ctx.api, store, client_order_id)
+        if kind != "terminal":
+            return attempt, client_order_id, (status if kind != "absent" else last_status), previous_id
+        previous_id, last_status = client_order_id, status
+    return max_attempts + 1, None, last_status, previous_id
+
+
+def _eod_refreshed_position(ctx: Any, symbol: str, side: str) -> tuple[int, int] | None:
+    """Return ``(signed position qty, open closing-side qty)`` from fresh broker reads.
+
+    Read-only: it never calls ``synchronize_broker_state``, whose exposure
+    normalization can submit covers. The engine's open-order cache (which the
+    engine's own closing-quantity clip reads) is refreshed from the same reads.
+    ``None`` when a read failed.
+    """
+
+    symbol_key = symbol.upper()
+    engine = getattr(ctx, "exec_engine", None) or getattr(ctx, "execution_engine", None)
+    refresh = getattr(engine, "refresh_broker_snapshot_read_only", None)
+    try:
+        if callable(refresh):
+            snapshot = refresh()
+            if snapshot is None:
+                logger.warning("EOD_EXIT_POSITION_REFRESH_FAILED", extra={"symbol": symbol, "error": "broker_state_unknown"})
+                return None
+            positions = list(getattr(snapshot, "positions", ()) or ())
+            by_symbol = snapshot.open_sell_by_symbol if side == "sell" else snapshot.open_buy_by_symbol
+            open_closing = float(by_symbol.get(symbol_key, 0.0) or 0.0)
+        else:
+            from ai_trading.core.alpaca_client import list_open_orders
+            from ai_trading.execution.live_trading import _extract_open_order_remaining_qty
+
+            positions = _list_positions_compat(ctx.api)
+            open_closing = 0.0
+            for order in list_open_orders(ctx.api, symbols=[symbol_key]) or []:
+                order_side = str(getattr(getattr(order, "side", None), "value", getattr(order, "side", "")) or "")
+                if (
+                    str(getattr(order, "symbol", "") or "").upper() == symbol_key
+                    and order_side.strip().lower().startswith(side)
+                ):
+                    open_closing += _extract_open_order_remaining_qty(order)
+    except _EOD_BROKER_REFRESH_EXCEPTIONS as exc:
+        logger.warning("EOD_EXIT_POSITION_REFRESH_FAILED", extra={"symbol": symbol, "error": str(exc)})
+        return None
+    signed = sum(
+        _signed_position_qty(pos)
+        for pos in positions
+        if str(getattr(pos, "symbol", "") or "").upper() == symbol_key
+    )
+    return signed, int(math.ceil(max(open_closing, 0.0) - 1e-9))
+
+
+def _eod_window() -> tuple[int, float | None]:
+    """Return ``(max_attempts, seconds_to_close)`` for the current EOD window.
+
+    Outside an open window (or without its bounds) only the first attempt id is
+    used and nothing alerts: retries and alerts belong to a known window.
+    """
+
+    in_window, window = _should_trigger_eod_flatten()
+    lead_seconds = window.get("lead_seconds")
+    session_close = window.get("session_close")
+    if not in_window or lead_seconds is None or not session_close:
+        return 1, None
+    # One attempt fits per throttle interval inside the window.
+    max_attempts = max(1, -(-int(lead_seconds) // int(_EOD_FLATTEN_ATTEMPT_SECONDS)))
+    close_at = datetime.fromisoformat(str(session_close))
+    return max_attempts, (close_at - datetime.now(UTC)).total_seconds()
+
+
+def _eod_exit_paper_sampling_labels(ctx: Any) -> dict[str, Any]:
+    from ai_trading.config.management import get_trading_config
+    from ai_trading.runtime.paper_sampling import (
+        RULE_PAPER_SAMPLING_EVIDENCE,
+        rule_paper_sampling_allowed,
+    )
+
+    try:
+        allowed = rule_paper_sampling_allowed(getattr(ctx, "cfg", None) or get_trading_config())
+    except AI_TRADING_FALLBACK_EXCEPTIONS as exc:
+        logger.warning("EOD_EXIT_EVIDENCE_PARTITION_UNAVAILABLE", extra={"error": str(exc)})
+        return {}
+    return dict(RULE_PAPER_SAMPLING_EVIDENCE) if allowed else {}
+
+
+def _eod_alert_open_positions(
+    ctx: Any,
+    *,
+    stage: str,
+    session_date: str,
+    entries: list[dict[str, Any]],
+    seconds_to_close: float | None = None,
+) -> None:
+    """Emit ONE alert listing every newly open symbol, once per symbol and stage.
+
+    The journal alert poller folds repeats of one message within its cooldown,
+    so symbols are listed together rather than alerted one by one, and each
+    stage (``window``, ``after_close``) has its own message.
+    """
+
+    alerted = getattr(ctx, "_eod_flatten_alerted", None)
+    if not isinstance(alerted, set):
+        alerted = set()
+        setattr(ctx, "_eod_flatten_alerted", alerted)
+    fresh = [entry for entry in entries if (stage, session_date, entry["symbol"]) not in alerted]
+    if not fresh:
+        return
+    alerted.update((stage, session_date, entry["symbol"]) for entry in fresh)
+    from ai_trading.monitoring.alerts import emit_runtime_alert
+
+    emit_runtime_alert(
+        f"ALERT_EOD_FLATTEN_INCOMPLETE | stage={stage}",
+        severity="error",
+        details={
+            "stage": stage,
+            "session_date": session_date,
+            "seconds_to_close": round(seconds_to_close, 1) if seconds_to_close is not None else None,
+            "symbols": [f"{entry['symbol']}:{entry['qty']}" for entry in fresh],
+            "positions": fresh,
+        },
+    )
+
+
+class _EodExitOutcome(NamedTuple):
+    sent: bool  # execute_order accepted an exit order on this attempt
+    filled: bool
+    qty: int
+    client_order_id: str | None
+    last_status: str
+    reason: str | None  # why no order was sent; None when one was
+    alert_now: bool = False  # alert whatever the time left in the window
+    position_qty: int | None = None  # signed broker quantity, when it was re-read
+
+
+def _eod_exit_position(
+    ctx: Any,
+    execute_order: Any,
+    pos: Any,
+    *,
+    session_date: str,
+    max_attempts: int,
+    evidence_labels: Mapping[str, Any],
+) -> _EodExitOutcome:
+    signed_qty = _signed_position_qty(pos)
+    qty = abs(signed_qty)
+    side = "sell" if signed_qty > 0 else "buy"
+    # Keep broker idempotency stable across cycles and restarts. A timeout is
+    # ambiguous, not evidence that no order was accepted: only an earlier
+    # attempt seen to end moves on to the next attempt id.
+    attempt, client_order_id, last_status, previous_id = _eod_attempt(
+        ctx, f"eod-{session_date}-{pos.symbol}-{side}", max_attempts
+    )
+    if client_order_id is None:
+        logger.warning(
+            "EOD_EXIT_SKIPPED",
+            extra={"symbol": pos.symbol, "qty": qty, "client_order_id": previous_id,
+                   "reason": "eod_attempts_exhausted", "attempt": attempt,
+                   "last_order_status": last_status},
+        )
+        return _EodExitOutcome(False, False, qty, previous_id, last_status, "eod_attempts_exhausted", alert_now=True)
+    if attempt > 1:
+        # Read the position after the earlier order was seen to end, so its
+        # fills are counted and only the remainder is sent.
+        fresh = _eod_refreshed_position(ctx, pos.symbol, side)
+        if fresh is None:
+            logger.warning(
+                "EOD_EXIT_SKIPPED",
+                extra={"symbol": pos.symbol, "qty": qty, "client_order_id": client_order_id,
+                       "reason": "position_refresh_failed", "attempt": attempt},
+            )
+            return _EodExitOutcome(False, False, qty, client_order_id, last_status, "position_refresh_failed")
+        refreshed, open_closing = fresh
+        if refreshed == 0:
+            logger.info(
+                "EOD_EXIT_RETRY_NOT_NEEDED",
+                extra={"symbol": pos.symbol, "previous_client_order_id": previous_id,
+                       "last_order_status": last_status, "position_qty": refreshed},
+            )
+            return _EodExitOutcome(False, False, 0, client_order_id, last_status, "position_flat", position_qty=0)
+        if (refreshed > 0) != (signed_qty > 0):
+            # The position crossed through zero: never guess an order for it.
+            logger.error(
+                "EOD_EXIT_POSITION_FLIPPED",
+                extra={"symbol": pos.symbol, "position_qty_before": signed_qty, "position_qty": refreshed,
+                       "previous_client_order_id": previous_id, "last_order_status": last_status},
+            )
+            return _EodExitOutcome(
+                False, False, abs(refreshed), client_order_id, last_status, "position_flipped",
+                alert_now=True, position_qty=refreshed,
+            )
+        # Open closing-side orders (for example an engine cover) already hold shares.
+        qty = abs(refreshed) - open_closing
+        if qty <= 0:
+            logger.warning(
+                "EOD_EXIT_SKIPPED",
+                extra={"symbol": pos.symbol, "qty": abs(refreshed), "client_order_id": client_order_id,
+                       "reason": "closing_orders_open", "open_closing_qty": open_closing, "attempt": attempt},
+            )
+            return _EodExitOutcome(
+                False, False, abs(refreshed), client_order_id, last_status, "closing_orders_open",
+                position_qty=refreshed,
+            )
+        logger.warning(
+            "EOD_EXIT_RETRY",
+            extra={"symbol": pos.symbol, "qty": qty, "client_order_id": client_order_id,
+                   "previous_client_order_id": previous_id, "last_order_status": last_status,
+                   "attempt": attempt},
+        )
+    exit_metadata = _exit_order_metadata(
+        ctx,
+        pos.symbol,
+        "eod_exit",
+        position=pos,
+    )
+    exit_metadata.update(evidence_labels)
+    decision_time = datetime.now(UTC)
+    exit_metadata["decision_ts"] = decision_time.isoformat()
+    exit_metadata["decision_ts_basis"] = "runtime_eod_flatten_trigger"
+    exit_metadata["decision_trace_id"] = hashlib.sha256(
+        f"eod-exit|{client_order_id}".encode("utf-8")
+    ).hexdigest()[:24]
+    try:
+        result = execute_order(
+            pos.symbol,
+            side,
+            qty,
+            order_type="market",
+            closing_position=True,
+            reduce_only=True,
+            client_order_id=client_order_id,
+            metadata=exit_metadata,
+        )
+    except (APIError, ConnectionError, TimeoutError, OSError) as exc:
+        logger.error(
+            "EOD_EXIT_SUBMISSION_UNCONFIRMED",
+            extra={"symbol": pos.symbol, "client_order_id": client_order_id,
+                   "error": str(exc), "requires_broker_reconciliation": True},
+        )
+        return _EodExitOutcome(False, False, qty, client_order_id, last_status, "submission_unconfirmed")
+    skip_reason = _eod_exit_skip_reason(result)
+    if skip_reason is not None:
+        logger.warning(
+            "EOD_EXIT_SKIPPED",
+            extra={"symbol": pos.symbol, "qty": qty,
+                   "client_order_id": client_order_id, "reason": skip_reason},
+        )
+        return _EodExitOutcome(False, False, qty, client_order_id, last_status, skip_reason)
+    status = _eod_result_status(result)[0]
+    return _EodExitOutcome(True, status == "filled", qty, client_order_id, status or last_status, None)
 
 
 def exit_all_positions(ctx: Any) -> None:
@@ -839,6 +1204,12 @@ def exit_all_positions(ctx: Any) -> None:
         - {""}
     )
     conflicts = _eod_conflicting_open_orders(ctx.api, held) if held else {}
+    max_attempts, seconds_to_close = _eod_window() if held else (1, None)
+    # Under two attempt intervals left: this attempt may be the last one.
+    window_ending = seconds_to_close is not None and seconds_to_close < 2 * _EOD_FLATTEN_ATTEMPT_SECONDS
+    evidence_labels = _eod_exit_paper_sampling_labels(ctx) if held else {}
+    session_date = datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    alert_entries: list[dict[str, Any]] = []
     for pos in raw_positions:
         signed_qty = _signed_position_qty(pos)
         qty = abs(signed_qty)
@@ -851,6 +1222,10 @@ def exit_all_positions(ctx: Any) -> None:
                 "EOD_EXIT_DEFERRED_PENDING_CANCEL",
                 extra={"symbol": pos.symbol, "qty": qty, "pending_orders": len(pending)},
             )
+            if window_ending:
+                alert_entries.append({"symbol": pos.symbol, "qty": qty, "client_order_id": None,
+                                      "last_order_status": "pending_cancel",
+                                      "reason": "conflicting_orders_pending_cancel"})
             continue
         if qty:
             execute_order = getattr(ctx, "execute_order", None)
@@ -861,49 +1236,24 @@ def exit_all_positions(ctx: Any) -> None:
                 execution_engine = getattr(ctx, "execution_engine", None)
                 execute_order = getattr(execution_engine, "execute_order", None)
             if callable(execute_order):
-                side = "sell" if signed_qty > 0 else "buy"
-                exit_metadata = _exit_order_metadata(
-                    ctx,
-                    pos.symbol,
-                    "eod_exit",
-                    position=pos,
+                outcome = _eod_exit_position(
+                    ctx, execute_order, pos, session_date=session_date,
+                    max_attempts=max_attempts, evidence_labels=evidence_labels,
                 )
-                decision_time = datetime.now(UTC)
-                exit_metadata["decision_ts"] = decision_time.isoformat()
-                exit_metadata["decision_ts_basis"] = "runtime_eod_flatten_trigger"
-                # Keep broker idempotency stable across cycles and restarts. A
-                # timeout is ambiguous, not evidence that no order was accepted.
-                session_date = decision_time.astimezone(ZoneInfo("America/New_York")).date().isoformat()
-                client_order_id = f"eod-{session_date}-{pos.symbol}-{side}"
-                exit_metadata["decision_trace_id"] = hashlib.sha256(
-                    f"eod-exit|{client_order_id}".encode("utf-8")
-                ).hexdigest()[:24]
-                try:
-                    result = execute_order(
-                        pos.symbol,
-                        side,
-                        qty,
-                        order_type="market",
-                        closing_position=True,
-                        reduce_only=True,
-                        client_order_id=client_order_id,
-                        metadata=exit_metadata,
-                    )
-                except (APIError, ConnectionError, TimeoutError, OSError) as exc:
-                    logger.error(
-                        "EOD_EXIT_SUBMISSION_UNCONFIRMED",
-                        extra={"symbol": pos.symbol, "client_order_id": client_order_id,
-                               "error": str(exc), "requires_broker_reconciliation": True},
-                    )
+                if outcome.reason != "position_flat" and (
+                    outcome.alert_now or (window_ending and not outcome.filled)
+                ):
+                    entry: dict[str, Any] = {
+                        "symbol": pos.symbol, "qty": outcome.qty, "client_order_id": outcome.client_order_id,
+                        "last_order_status": outcome.last_status,
+                        "reason": outcome.reason or "close_order_not_filled_at_window_end",
+                    }
+                    if outcome.position_qty is not None:
+                        entry.update(position_qty_before=signed_qty, position_qty=outcome.position_qty)
+                    alert_entries.append(entry)
+                if not outcome.sent:
                     continue
-                skip_reason = _eod_exit_skip_reason(result)
-                if skip_reason is not None:
-                    logger.warning(
-                        "EOD_EXIT_SKIPPED",
-                        extra={"symbol": pos.symbol, "qty": qty,
-                               "client_order_id": client_order_id, "reason": skip_reason},
-                    )
-                    continue
+                qty = outcome.qty
             else:
                 send_exit_order(
                     ctx,
@@ -914,6 +1264,10 @@ def exit_all_positions(ctx: Any) -> None:
                     raw_positions=raw_positions,
                 )
             logger.info("EOD_EXIT", extra={"symbol": pos.symbol, "qty": qty})
+    _eod_alert_open_positions(
+        ctx, stage="window", session_date=session_date, entries=alert_entries,
+        seconds_to_close=seconds_to_close,
+    )
 
 
 def _should_trigger_eod_flatten(now_et: datetime | None = None) -> tuple[bool, dict[str, Any]]:
@@ -962,6 +1316,52 @@ def _should_trigger_eod_flatten(now_et: datetime | None = None) -> tuple[bool, d
     }
 
 
+def check_eod_positions_after_close(runtime: Any) -> None:
+    """Alert once per session and process when positions are still open after the close.
+
+    Sends no order. Runs on the first EOD check after a trading session's close
+    on the same ET date; a restart that evening checks (and may alert) once more.
+    A day the market was closed all day never checks: its close is only the
+    16:00 fallback.
+    """
+
+    from ai_trading.utils.market_calendar import is_trading_day
+
+    in_window, context = _should_trigger_eod_flatten()
+    if in_window or context.get("reason") != "after_close":
+        return
+    session_day = datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
+    checked = getattr(runtime, "_eod_post_close_checked", None)
+    if not isinstance(checked, set):
+        checked = set()
+        setattr(runtime, "_eod_post_close_checked", checked)
+    if session_day in checked:
+        return
+    if not is_trading_day(session_day):
+        checked.add(session_day)
+        return
+    api = getattr(runtime, "api", None)
+    try:
+        positions = _list_positions_compat(api)
+    except _EOD_BROKER_REFRESH_EXCEPTIONS as exc:
+        # Not marked checked: the next cycle reads again.
+        logger.warning("EOD_POST_CLOSE_CHECK_FAILED", extra=dict(context) | {"error": str(exc)})
+        return
+    checked.add(session_day)
+    logger.info("EOD_POST_CLOSE_CHECK", extra=dict(context) | {"positions": len(positions)})
+    entries = [
+        {"symbol": str(getattr(pos, "symbol", "") or "").upper(), "qty": _signed_position_qty(pos),
+         "reason": "open_after_close"}
+        for pos in positions
+        if _signed_position_qty(pos) != 0
+    ]
+    if not entries:
+        return
+    _eod_alert_open_positions(
+        runtime, stage="after_close", session_date=session_day.isoformat(), entries=entries,
+    )
+
+
 def liquidate_positions_if_needed(runtime: Any) -> None:
     from ai_trading.core.bot_engine import check_halt_flag
 
@@ -970,6 +1370,8 @@ def liquidate_positions_if_needed(runtime: Any) -> None:
         return
     should_flatten, context = _should_trigger_eod_flatten()
     if not should_flatten:
+        if context.get("reason") == "after_close":
+            check_eod_positions_after_close(runtime)
         return
 
     api = getattr(runtime, "api", None)
@@ -1009,7 +1411,7 @@ def liquidate_positions_if_needed(runtime: Any) -> None:
 
     now_mono = float(pytime.monotonic())
     last_attempt = float(getattr(runtime, "_last_eod_flatten_attempt_mono", 0.0) or 0.0)
-    if last_attempt > 0.0 and (now_mono - last_attempt) < 60.0:
+    if last_attempt > 0.0 and (now_mono - last_attempt) < _EOD_FLATTEN_ATTEMPT_SECONDS:
         return
     setattr(runtime, "_last_eod_flatten_attempt_mono", now_mono)
     logger.info(

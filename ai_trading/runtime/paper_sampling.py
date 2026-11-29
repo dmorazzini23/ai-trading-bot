@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 from threading import RLock
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -143,6 +144,22 @@ def rule_paper_sampling_allowed(cfg: Any) -> bool:
 
     active, _ = _is_paper_sampling_active(cfg)
     return bool(active)
+
+
+# Labels for a record made while paper rule sampling is allowed: research-only
+# evidence with no model, runtime, promotion or real-money authority.
+# Keep in step with the literal copies in netting_symbol_cycle.py, submit_runtime.py and decision_log.py.
+RULE_PAPER_SAMPLING_EVIDENCE: Mapping[str, Any] = MappingProxyType(
+    {
+        "evidence_partition": "rule_paper_sampling",
+        "research_only": True,
+        "promotion_eligible": False,
+        "model_authority": False,
+        "runtime_authority": False,
+        "promotion_authority": False,
+        "live_money_authority": False,
+    }
+)
 
 
 def _cfg_int(cfg: Any, field: str, default: int) -> int:
@@ -1072,6 +1089,7 @@ def release_paper_sampling_order(
 __all__ = [
     "NO_QUALIFIED_STRATEGY",
     "PaperSamplingDecision",
+    "RULE_PAPER_SAMPLING_EVIDENCE",
     "evaluate_paper_sampling_order",
     "paper_sampling_deficit_snapshot",
     "paper_sampling_reservation_symbols",
