@@ -41,6 +41,7 @@ from ai_trading.config import EXECUTION_MODE, SAFE_MODE_ALLOW_PAPER, get_trading
 from ai_trading.broker.adapters import build_broker_adapter, list_alpaca_orders
 from ai_trading.runtime.atomic_io import atomic_write_text
 from ai_trading.runtime.live_canary import evaluate_launch_profile_order
+from ai_trading.runtime.paper_sampling import RULE_PAPER_SAMPLING_EVIDENCE
 from ai_trading.runtime.regime_entry_throttle import evaluate_regime_entry_throttle
 from ai_trading.execution.guards import (
     can_execute,
@@ -1540,6 +1541,14 @@ def _extract_api_error_metadata(err: BaseException | None) -> dict[str, Any]:
     if rendered:
         metadata.setdefault("error", rendered)
     return {key: value for key, value in metadata.items() if value not in (None, "")}
+
+
+def _eod_exit_evidence_labels(metadata: Any) -> dict[str, Any]:
+    """Return the paper rule sampling labels an EOD exit's caller stamped."""
+
+    if not isinstance(metadata, Mapping):
+        return {}
+    return {key: metadata[key] for key in RULE_PAPER_SAMPLING_EVIDENCE if key in metadata}
 
 
 def _is_missing_order_lookup_error(err: BaseException) -> bool:
@@ -16339,6 +16348,7 @@ class ExecutionEngine:
         account_id: str | None = None,
         decision_ts: str | None = None,
         decision_ts_basis: str | None = None,
+        evidence_labels: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Create and claim the canonical durable OMS intent for a live submit."""
 
@@ -16405,6 +16415,8 @@ class ExecutionEngine:
             key: value for key, value in metadata.items() if value not in (None, "")
         }
         if closing_position and decision_ts_basis == "runtime_eod_flatten_trigger":
+            # The decision event and the intent carry the same evidence labels.
+            metadata.update(evidence_labels or {})
             # Capture the observed reduction request before claim/submission.
             # An existing intent is immutable evidence, never a backfill target.
             store = getattr(manager, "_intent_store", None)
@@ -23227,6 +23239,7 @@ class ExecutionEngine:
                 if isinstance(metadata_raw, Mapping) else None,
                 decision_ts_basis=(str(metadata_raw.get("decision_ts_basis") or "").strip() or None)
                 if isinstance(metadata_raw, Mapping) else None,
+                evidence_labels=_eod_exit_evidence_labels(metadata_raw),
                 strategy_id=(str(metadata_raw.get("strategy_id") or "").strip() or None)
                 if isinstance(metadata_raw, Mapping) else None,
                 session_regime=(
@@ -24246,6 +24259,7 @@ class ExecutionEngine:
                 "submit_price_reference": None, "benchmark": {},
                 "fees": None, "total_fee_verified": False,
                 "is_bps": None, "spread_paid_bps": None, "fill_latency_ms": None,
+                **_eod_exit_evidence_labels(metadata_raw),
             }
             try:
                 tca_path = resolve_runtime_artifact_path(

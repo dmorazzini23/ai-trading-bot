@@ -311,6 +311,12 @@ def _lineage_context(payload: Mapping[str, Any]) -> dict[str, Any]:
         "spread_bps",
         "decision_spread_bps",
         "paper_sampling_reservation_token",
+        "evidence_partition",
+        "research_only",
+        "model_authority",
+        "runtime_authority",
+        "promotion_authority",
+        "live_money_authority",
     ):
         value = next(
             (

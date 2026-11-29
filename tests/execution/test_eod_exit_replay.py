@@ -40,6 +40,11 @@ class FakeAlpaca:
         self.orders: list[SimpleNamespace] = []
         self.submitted: list[Any] = []
         self.cancelled: list[str] = []
+        # Fault injection: a lookup or submit that raises, and a hook run on
+        # every order lookup (for state that changes between broker reads).
+        self.lookup_error: Exception | None = None
+        self.submit_error: Exception | None = None
+        self.on_lookup: Any = None
 
     # positions -----------------------------------------------------------
     def _position(self, symbol: str) -> SimpleNamespace:
@@ -108,6 +113,8 @@ class FakeAlpaca:
     def submit_order(self, order_data: Any = None, **kwargs: Any) -> SimpleNamespace:
         request = order_data if order_data is not None else kwargs
         self.submitted.append(request)
+        if self.submit_error is not None:
+            raise self.submit_error
 
         def field(name: str) -> Any:
             if isinstance(request, dict):
@@ -150,6 +157,10 @@ class FakeAlpaca:
         raise lt.APIError('{"code":40410000,"message":"order not found"}')
 
     def get_order_by_client_id(self, client_order_id: str) -> SimpleNamespace:
+        if self.on_lookup is not None:
+            self.on_lookup()
+        if self.lookup_error is not None:
+            raise self.lookup_error
         for order in self.orders:
             if order.client_order_id == client_order_id:
                 return order
@@ -166,6 +177,15 @@ class FakeAlpaca:
         for order in self.orders:
             if order.status in _ACTIVE:
                 order.status = "canceled"
+
+    def broker_partially_fills_then_cancels(self, filled: int) -> None:
+        for order in self.orders:
+            if order.status in _ACTIVE:
+                order.filled_qty = str(filled)
+                order.filled_avg_price = "100.0"
+                order.status = "canceled"
+                sign = -1 if order.side == "sell" else 1
+                self.positions[order.symbol] += sign * filled
 
 
 @pytest.fixture
@@ -191,8 +211,12 @@ def replay(monkeypatch, tmp_path):
     reset_decision_event_store_cache()
     stores: list[IntentStore] = []
 
-    def build(positions: dict[str, int], *, fill: str = "filled") -> SimpleNamespace:
-        broker = FakeAlpaca(positions, fill=fill)
+    def build(
+        positions: dict[str, int], *, fill: str = "filled", broker: FakeAlpaca | None = None
+    ) -> SimpleNamespace:
+        """``broker`` reuses one broker (and the sqlite store) as a process restart."""
+
+        broker = broker or FakeAlpaca(positions, fill=fill)
         engine = lt.ExecutionEngine(execution_mode="paper", shadow_mode=False)
         engine.is_initialized = True
         engine.trading_client = broker
@@ -211,6 +235,23 @@ def replay(monkeypatch, tmp_path):
     for store in stores:
         store.close()
     reset_decision_event_store_cache()
+
+
+@pytest.fixture
+def alerts(monkeypatch) -> list[tuple[str, str, dict[str, Any]]]:
+    """Record runtime alerts instead of emitting them; nothing is sent."""
+
+    from ai_trading.monitoring import alerts as alerts_module
+
+    recorded: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        alerts_module,
+        "emit_runtime_alert",
+        lambda event, *, severity="warning", details=None, **_kw: recorded.append(
+            (event, severity, dict(details or {}))
+        ),
+    )
+    return recorded
 
 
 def _finalizer(runtime: Any) -> None:
@@ -409,21 +450,15 @@ def test_e1_working_unfilled_close_is_not_duplicated_on_the_next_attempt(replay,
     assert [r.symbol for r in _messages(caplog, "EOD_EXIT_SKIPPED")] == ["AAPL"]
 
 
-_E2_DEFECT = (
-    "DEFECT: the EOD client_order_id is fixed per session/symbol/side "
-    "(execution_flow.exit_all_positions), so once the first EOD intent leaves "
-    "PENDING_SUBMIT the OMS claim (IntentStore.claim_for_submit) refuses every "
-    "later attempt: DURABLE_ORDER_LIFECYCLE_UNAVAILABLE -> EOD_EXIT_SKIPPED "
-    "no_order_submitted each minute and the position is held overnight"
-)
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_E2_DEFECT)
 @pytest.mark.parametrize("first_outcome", ["broker_rejected", "broker_cancelled"])
 def test_e2_close_that_ends_unfilled_is_attempted_again_before_the_close(
-    replay, caplog, first_outcome
+    replay, caplog, alerts, first_outcome
 ):
-    """The first EOD close ends with no fill; the position is still open."""
+    """The first EOD close ends with no fill; the position is still open.
+
+    Once the broker shows the first order ended unfilled, the next attempt sends
+    the full broker quantity under the next attempt id, exactly once.
+    """
 
     rig = replay({"AAPL": 30}, fill="rejected" if first_outcome == "broker_rejected" else "accepted")
     caplog.set_level("INFO")
@@ -439,10 +474,17 @@ def test_e2_close_that_ends_unfilled_is_attempted_again_before_the_close(
         with _at(*REGULAR, 15, minute, 10):
             _finalizer(rig.runtime)
 
-    assert len(rig.broker.submitted) >= 2, [
-        (r.msg, getattr(r, "reason", None)) for r in _messages(caplog, "EOD_EXIT_SKIPPED")
+    assert [(r.client_order_id, int(float(r.qty))) for r in rig.broker.submitted] == [
+        ("eod-2026-11-24-AAPL-sell", 30),
+        ("eod-2026-11-24-AAPL-sell-2", 30),
     ]
     assert rig.broker.positions["AAPL"] == 0
+    (retry,) = _messages(caplog, "EOD_EXIT_RETRY")
+    expected_status = "rejected" if first_outcome == "broker_rejected" else "canceled"
+    assert (retry.previous_client_order_id, retry.last_order_status, retry.attempt) == (
+        "eod-2026-11-24-AAPL-sell", expected_status, 2,
+    )
+    assert alerts == []
 
 
 # (f) ------------------------------------------------------------------------
@@ -472,15 +514,6 @@ def test_f_flatten_is_account_wide_so_a_swing_sleeve_position_is_closed_too(repl
 
 
 # evidence partition -----------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "FINDING: in paper rule sampling the EOD exit's decision event, OMS intent "
-        "metadata and TCA receipt carry no evidence_partition; only netting-path "
-        "orders built from a labelled proposal get it (netting_symbol_cycle.py)"
-    ),
-)
 def test_eod_exit_decision_record_carries_rule_paper_sampling_partition(replay, monkeypatch):
     from ai_trading.config.runtime import TradingConfig
     from ai_trading.runtime.paper_sampling import rule_paper_sampling_allowed
@@ -514,3 +547,204 @@ def test_eod_exit_decision_record_carries_rule_paper_sampling_partition(replay, 
         "tca_receipt": receipt.get("evidence_partition"),
     }
     assert labels == dict.fromkeys(labels, "rule_paper_sampling")
+
+
+def test_eod_exit_records_carry_no_partition_outside_paper_rule_sampling(replay, monkeypatch):
+    from ai_trading.config.runtime import TradingConfig
+    from ai_trading.runtime.paper_sampling import rule_paper_sampling_allowed
+
+    monkeypatch.setenv("AI_TRADING_PAPER_SAMPLING_ENABLED", "0")
+    assert rule_paper_sampling_allowed(TradingConfig.from_env()) is False
+
+    rig = replay({"AMZN": 6})
+    with _at(*REGULAR, 15, 56, 0):
+        _finalizer(rig.runtime)
+    assert len(rig.broker.submitted) == 1
+    with sqlite3.connect(rig.database) as connection:
+        (context_json,) = connection.execute("SELECT context_json FROM decision_events").fetchone()
+        (intent_metadata,) = connection.execute("SELECT metadata_json FROM intents").fetchone()
+    context = json.loads(context_json)
+    receipt = json.loads(rig.tca_path.read_text().splitlines()[0])
+    for record in (context, context["lineage"], json.loads(intent_metadata), receipt):
+        assert "evidence_partition" not in record
+        assert "research_only" not in record
+
+
+# (g) attempts after an EOD close that ended ------------------------------------
+_BASE_ID = "eod-2026-11-24-AAPL-sell"
+
+
+def _ids(rig: Any) -> list[str]:
+    return [str(r.client_order_id) for r in rig.broker.submitted]
+
+
+def test_g1_partial_fill_then_cancel_sends_only_the_remainder(replay, alerts):
+    rig = replay({"AAPL": 30}, fill="accepted")
+    with _at(*REGULAR, 15, 55, 5):
+        _finalizer(rig.runtime)
+    rig.broker.broker_partially_fills_then_cancels(12)
+    assert rig.broker.positions["AAPL"] == 18
+
+    rig.broker.fill = "filled"
+    for minute in (56, 57):
+        with _at(*REGULAR, 15, minute, 10):
+            _finalizer(rig.runtime)
+
+    assert [(r.client_order_id, int(float(r.qty))) for r in rig.broker.submitted] == [
+        (_BASE_ID, 30),
+        (f"{_BASE_ID}-2", 18),
+    ]
+    assert rig.broker.positions["AAPL"] == 0
+    assert alerts == []
+
+
+def test_g2_working_close_is_never_duplicated_and_alerts_once_at_window_end(replay, caplog, alerts):
+    rig = replay({"AAPL": 30}, fill="accepted")
+    caplog.set_level("INFO")
+    for minute in (55, 56, 57):
+        with _at(*REGULAR, 15, minute, 5):
+            _finalizer(rig.runtime)
+    assert alerts == []  # still working, window not ending: no alert yet
+    for minute in (58, 59):
+        with _at(*REGULAR, 15, minute, 5):
+            _finalizer(rig.runtime)
+
+    assert _ids(rig) == [_BASE_ID]
+    assert len(_messages(caplog, "EOD_EXIT_SKIPPED")) == 4
+    ((event, severity, details),) = alerts
+    assert (event, severity) == ("ALERT_EOD_FLATTEN_INCOMPLETE", "error")
+    assert details["symbol"] == "AAPL" and details["qty"] == 30
+    assert details["client_order_id"] == _BASE_ID
+    assert details["last_order_status"] == "accepted"
+    assert details["reason"] == "no_order_submitted"
+
+
+@pytest.mark.parametrize(
+    "lookup_error",
+    [
+        ConnectionError("broker unreachable"),
+        lt.APIError('{"code":50010000,"message":"internal server error"}'),
+    ],
+)
+def test_g3_failed_order_lookup_sends_no_second_order(replay, alerts, lookup_error):
+    rig = replay({"AAPL": 30}, fill="rejected")
+    with _at(*REGULAR, 15, 55, 5):
+        _finalizer(rig.runtime)
+    rig.broker.fill = "filled"
+    rig.broker.lookup_error = lookup_error  # the rejection cannot be confirmed
+    for minute in (56, 57):
+        with _at(*REGULAR, 15, minute, 10):
+            _finalizer(rig.runtime)
+    assert _ids(rig) == [_BASE_ID]
+    assert alerts == []  # not yet at the end of the window
+
+    with _at(*REGULAR, 15, 58, 10):
+        _finalizer(rig.runtime)
+    assert _ids(rig) == [_BASE_ID]
+    ((_, severity, details),) = alerts
+    assert severity == "error"
+    assert details["last_order_status"] == "broker_lookup_failed"
+
+    # Once the broker answers again, the confirmed rejection is retried.
+    rig.broker.lookup_error = None
+    with _at(*REGULAR, 15, 59, 15):
+        _finalizer(rig.runtime)
+    assert _ids(rig) == [_BASE_ID, f"{_BASE_ID}-2"]
+    assert rig.broker.positions["AAPL"] == 0
+    assert len(alerts) == 1
+
+
+def test_g4_submit_timeout_is_ambiguous_and_sends_no_second_order(replay, alerts):
+    rig = replay({"AAPL": 30})
+    rig.broker.submit_error = TimeoutError("submit timed out")
+    with _at(*REGULAR, 15, 55, 5):
+        _finalizer(rig.runtime)
+    first_calls = len(rig.broker.submitted)
+    assert first_calls >= 1 and rig.broker.orders == []
+    assert set(_ids(rig)) == {_BASE_ID}
+    intent = rig.store.get_intent(_BASE_ID)
+    assert intent is not None and intent.status not in {"REJECTED", "CANCELED", "FAILED", "PENDING_SUBMIT"}
+
+    # The broker never shows that order, and the intent does not record an end.
+    rig.broker.submit_error = None
+    for minute in (56, 57, 58, 59):
+        with _at(*REGULAR, 15, minute, 10):
+            _finalizer(rig.runtime)
+    assert len(rig.broker.submitted) == first_calls
+    assert rig.broker.positions["AAPL"] == 30
+    ((_, _, details),) = alerts
+    assert details["last_order_status"] == "submitting_not_found_at_broker"
+
+
+def _restart_scenario(replay, *, restart: bool) -> list[str]:
+    rig = replay({"AAPL": 30}, fill="rejected")
+    with _at(*REGULAR, 15, 55, 5):
+        _finalizer(rig.runtime)
+    rig.broker.fill = "accepted"  # the retry rests at the broker
+    if restart:
+        rig = replay({}, broker=rig.broker)
+    with _at(*REGULAR, 15, 56, 10):
+        _finalizer(rig.runtime)
+    if restart:
+        # A second restart 20 s later: the new process has no throttle state.
+        rig = replay({}, broker=rig.broker)
+    with _at(*REGULAR, 15, 56, 30 if restart else 10):
+        _finalizer(rig.runtime)
+    with _at(*REGULAR, 15, 57, 15):
+        _finalizer(rig.runtime)
+    return _ids(rig)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_g5_restart_mid_window_computes_the_same_next_id_and_retries_once(replay, restart):
+    """Each run has its own sqlite store; both must send the same two ids."""
+
+    assert _restart_scenario(replay, restart=restart) == [_BASE_ID, f"{_BASE_ID}-2"]
+
+
+def test_g6_position_flat_by_the_next_attempt_sends_nothing(replay, caplog, alerts):
+    rig = replay({"AAPL": 30}, fill="rejected")
+    caplog.set_level("INFO")
+    with _at(*REGULAR, 15, 55, 5):
+        _finalizer(rig.runtime)
+
+    # The shares leave between the attempt's position read and its order lookup.
+    def position_goes_flat() -> None:
+        rig.broker.positions["AAPL"] = 0
+
+    rig.broker.on_lookup = position_goes_flat
+    rig.broker.fill = "filled"
+    with _at(*REGULAR, 15, 58, 30):
+        _finalizer(rig.runtime)
+    assert _ids(rig) == [_BASE_ID]
+    (not_needed,) = _messages(caplog, "EOD_EXIT_RETRY_NOT_NEEDED")
+    assert not_needed.position_qty == 0
+    assert alerts == []
+    with _at(*REGULAR, 15, 59, 35):
+        _finalizer(rig.runtime)  # flat: the flatten has nothing to do
+    assert _ids(rig) == [_BASE_ID]
+    assert alerts == []
+
+
+def test_g7_repeated_rejections_alert_once_and_stop_at_the_window_bound(replay, monkeypatch, caplog, alerts):
+    """lead 180 s: three throttled attempts fit, so at most three ids are used."""
+
+    monkeypatch.setenv("AI_TRADING_EOD_FLATTEN_LEAD_SECONDS", "180")
+    rig = replay({"AAPL": 30}, fill="rejected")
+    caplog.set_level("INFO")
+    for minute in (57, 58, 59):
+        with _at(*REGULAR, 15, minute, 5):
+            _finalizer(rig.runtime)
+    assert _ids(rig) == [_BASE_ID, f"{_BASE_ID}-2", f"{_BASE_ID}-3"]
+    ((_, severity, details),) = alerts  # first at 15:58:05, not again at 15:59
+    assert severity == "error" and details["last_order_status"] == "rejected"
+    assert details["client_order_id"] == f"{_BASE_ID}-2" and details["qty"] == 30
+
+    # A restarted process inside the window cannot exceed the bound.
+    restarted = replay({}, broker=rig.broker)
+    with _at(*REGULAR, 15, 59, 40):
+        _finalizer(restarted.runtime)
+    assert _ids(rig) == [_BASE_ID, f"{_BASE_ID}-2", f"{_BASE_ID}-3"]
+    exhausted = [r for r in _messages(caplog, "EOD_EXIT_SKIPPED") if r.reason == "eod_attempts_exhausted"]
+    assert len(exhausted) == 1
+    assert alerts[-1][2]["reason"] == "eod_attempts_exhausted"
