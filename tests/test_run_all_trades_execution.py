@@ -558,6 +558,74 @@ def test_execute_cycle_blocks_symbol_cancelled_by_start_cycle_timeout_policy(
     assert engine._pending_new_cancelled_orders == []
 
 
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        pytest.param(
+            SimpleNamespace(halt_trading=True, halt_reason="DAILY_RISK_BUDGET_HARD_STOP"),
+            (True, "DAILY_RISK_BUDGET_HARD_STOP"),
+            id="halted",
+        ),
+        pytest.param(SimpleNamespace(halt_trading=False, halt_reason=None), (False, None), id="running"),
+        pytest.param(SimpleNamespace(), (False, None), id="unset"),
+    ],
+)
+def test_execute_cycle_hands_the_worker_halt_to_the_engine_before_its_timeout_policy(
+    monkeypatch, state, expected
+) -> None:
+    """The pending-order handler and start_cycle run the engine's timeout
+    policy, which re-posts sampling bids; both see the worker's halt state,
+    and the engine holds it only for the cycle."""
+
+    _clear_parity_cache()
+    monkeypatch.setenv("AI_TRADING_REPLAY_LIVE_PARITY_GATE_ENABLED", "0")
+    monkeypatch.setenv("AI_TRADING_RUNTIME_GONOGO_REQUIRE_REPLAY_LIVE_PARITY_GATE", "0")
+    monkeypatch.setattr(bot_engine, "_decision_log_runtime_path", lambda: "runtime/test-decisions.jsonl")
+    monkeypatch.setattr(bot_engine, "list_open_orders", lambda _api: [])
+    seen: list[tuple[str, object]] = []
+    engine = SimpleNamespace()
+    monkeypatch.setattr(
+        bot_engine,
+        "_handle_pending_orders",
+        lambda orders, runtime: seen.append(
+            ("pending_orders", getattr(engine, "_worker_halt_this_cycle", "missing"))
+        )
+        or False,
+    )
+    monkeypatch.setattr(bot_engine, "is_safe_mode_active", lambda: False)
+    monkeypatch.setattr(
+        bot_engine.runtime_state,
+        "observe_data_provider_state",
+        lambda: {"status": "healthy", "using_backup": False},
+    )
+    monkeypatch.setattr(bot_engine.runtime_state, "update_data_provider_state", lambda **_k: None)
+    monkeypatch.setattr(
+        bot_engine,
+        "_run_netting_cycle",
+        lambda *_a, **_k: seen.append(("netting", "ran")),
+    )
+    engine.start_cycle = lambda: seen.append(
+        ("start_cycle", getattr(engine, "_worker_halt_this_cycle", "missing"))
+    )
+    runtime = SimpleNamespace(state={}, execution_engine=engine)
+
+    execute_run_all_trades_cycle(
+        state=state,
+        runtime=runtime,
+        cfg_runtime=SimpleNamespace(post_submit_broker_sync=False),
+        loop_id="loop-worker-halt",
+        loop_start=0.0,
+        api=SimpleNamespace(list_orders=lambda: []),
+    )
+
+    assert seen == [
+        ("pending_orders", expected),
+        ("start_cycle", expected),
+        ("netting", "ran"),
+    ]
+    assert engine._worker_halt_this_cycle is None
+
+
 def test_execute_cycle_runs_netting_when_config_disables_it(monkeypatch) -> None:
     """The cycle has one route; the retired ``AI_TRADING_NETTING_ENABLED=0`` is ignored."""
     _clear_parity_cache()

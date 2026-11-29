@@ -337,3 +337,30 @@ def test_a_halt_set_while_the_cancel_is_pending_still_ends_the_chain_at_the_canc
     assert outcome["gate"] == "safe_mode_guard"
     assert g.submitted == []
     assert [r.gate for r in _blocked(caplog)] == ["safe_mode_guard"]
+
+
+def test_worker_halt_blocks_the_replacement(monkeypatch, tmp_path, caplog):
+    # The worker halted (daily hard stop, open dependency breaker, ...) and
+    # handed that to the engine for the cycle; a first entry is blocked by it.
+    g = _gated(monkeypatch, tmp_path)
+    g.engine._worker_halt_this_cycle = (True, "DAILY_RISK_BUDGET_HARD_STOP")
+    caplog.set_level(logging.INFO)
+
+    blocked = _assert_blocked_at_the_cancel(g, caplog, "worker_halt")
+
+    assert blocked[0].halt_reason == "DAILY_RISK_BUDGET_HARD_STOP"
+    assert blocked[0].detail == "DAILY_RISK_BUDGET_HARD_STOP"
+
+
+@pytest.mark.parametrize("worker_halt", ["unset", (False, None), None])
+def test_no_worker_halt_posts_the_replacement(monkeypatch, tmp_path, caplog, worker_halt):
+    # Without the worker (unset) or after its cycle (None) nothing blocks.
+    g = _gated(monkeypatch, tmp_path)
+    if worker_halt != "unset":
+        g.engine._worker_halt_this_cycle = worker_halt
+    caplog.set_level(logging.INFO)
+
+    assert g.engine._apply_pending_new_timeout_policy() is True
+
+    assert g.submitted == [_EXPECTED_REPLACEMENT]
+    assert _blocked(caplog) == []

@@ -271,6 +271,15 @@ def execute_run_all_trades_cycle(
         breakers.record_failure("broker_open_orders", breaker_info)
         be._handle_error(breaker_info, state=state, ctx=runtime)
 
+    # The engine cannot see the worker's halt state. Hand it this cycle's
+    # value for the pending-new timeout policy, which runs from the
+    # pending-order handler or start_cycle, before this cycle's netting.
+    halt_engine = getattr(runtime, "execution_engine", None)
+    if halt_engine is not None:
+        halt_engine._worker_halt_this_cycle = (
+            bool(getattr(state, "halt_trading", False)),
+            getattr(state, "halt_reason", None),
+        )
     try:
         can_list_orders = (
             hasattr(api, "list_orders") and callable(getattr(api, "list_orders", None))
@@ -429,6 +438,8 @@ def execute_run_all_trades_cycle(
         if broker_snapshot is not None:
             be._record_broker_sync_metrics(state, broker_snapshot)
     finally:
+        if halt_engine is not None:
+            halt_engine._worker_halt_this_cycle = None
         if getattr(state, "_decision_journal_recorder", None) is decision_recorder:
             delattr(state, "_decision_journal_recorder")
 

@@ -3564,12 +3564,20 @@ class ExecutionEngine:
         drawdown breaker and the account loss limits. The account limits judge
         the cycle's account reading; with none they are not enforced, as for a
         first entry whose account read failed.
+
+        The worker's halt state comes first: ``execute_run_all_trades_cycle``
+        hands the worker's ``(halt_trading, halt_reason)`` to the engine for
+        the cycle as ``_worker_halt_this_cycle``. Absent (the engine run
+        without the worker) it does not block.
         """
 
         from ai_trading.core import bot_engine as be
         from ai_trading.core.execution_guards import account_risk_from_account
         from ai_trading.oms.pretrade import account_loss_limit_block
 
+        worker_halt = getattr(self, "_worker_halt_this_cycle", None)
+        if isinstance(worker_halt, tuple) and len(worker_halt) == 2 and worker_halt[0] is True:
+            return "worker_halt", None if worker_halt[1] is None else str(worker_halt[1])
         if _safe_mode_guard(symbol, side, quantity):
             return "safe_mode_guard", None
         if not self._pre_execution_checks():
@@ -3792,18 +3800,18 @@ class ExecutionEngine:
         )
         if entry_block is not None:
             gate, gate_detail = entry_block
-            logger.warning(
-                "PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED",
-                extra={
-                    "gate": gate,
-                    "detail": gate_detail,
-                    "symbol": symbol,
-                    "order_id": order_id,
-                    "client_order_id": client_order_id or None,
-                    "root_client_order_id": root_client_order_id or None,
-                    "replacement_client_order_id": child_client_order_id,
-                },
-            )
+            blocked_extra: dict[str, Any] = {
+                "gate": gate,
+                "detail": gate_detail,
+                "symbol": symbol,
+                "order_id": order_id,
+                "client_order_id": client_order_id or None,
+                "root_client_order_id": root_client_order_id or None,
+                "replacement_client_order_id": child_client_order_id,
+            }
+            if gate == "worker_halt":
+                blocked_extra["halt_reason"] = gate_detail
+            logger.warning("PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED", extra=blocked_extra)
             return {
                 "action_taken": True,
                 "replaced": False,
