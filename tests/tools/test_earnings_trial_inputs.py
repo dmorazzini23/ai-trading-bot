@@ -133,15 +133,55 @@ def test_the_reader_refuses_a_holdout_row_before_reading_any_value(tmp_path):
     # The holdout row's values are not numbers: reading them would fail differently, so only the date was read.
     prices = pd.DataFrame([("S1", "2016-01-04", "50", "1000", "50"), ("S1", HOLDOUT[0], "x", "y", "z")],
                           columns=trial.PRICE_COLUMNS)
-    reader, _ = _reader(tmp_path / "a", {"prices": prices})
-    with pytest.raises(trial.HoldoutRowRefused, match="prices.session"):
-        reader.price_matrices(["close_unadjusted"], ["2016-01-04"], ["S1"])
+    with pytest.raises(trial.HoldoutRowRefused, match="prices.session"):  # every file is date-scanned when it is opened
+        _reader(tmp_path / "a", {"prices": prices})
     # A filing written on the day before the holdout but accepted inside it in UTC is refused too.
     filings = pd.DataFrame([("A1", "1001", "8-K", "2.02", f"{(pd.Timestamp(HOLDOUT[0]) - pd.Timedelta(days=1)).date()}"
                              "T22:30:00-04:00", "2016-01-04")], columns=trial.FILING_COLUMNS)
-    reader, spec = _reader(tmp_path / "b", {"filings": filings})
     with pytest.raises(trial.HoldoutRowRefused, match="filings.accepted_at"):
-        reader.filings(spec)
+        _reader(tmp_path / "b", {"filings": filings})
+
+
+@pytest.mark.parametrize(("frame", "row", "match"), [
+    ("prices", ("S1", "09/15/2026", "x", "y", "z"), "prices.session must be a strict ISO date"),
+    ("prices", ("S1", "2016-02-30", "x", "y", "z"), "not a real calendar date"),
+    ("prices", ("S1", "", "x", "y", "z"), "prices.session is blank"),
+    ("prices", ("S1", "2016-01-04 ", "x", "y", "z"), "strict ISO date"),
+    ("benchmark", ("SPY", "20160105", "x"), "benchmark.session must be a strict ISO date"),
+    ("securities", ("S1", "T1", "1001", "x", "x", "x", "", ""), "securities.valid_from is blank"),
+    ("securities", ("S1", "T1", "1001", "x", "x", "x", "2016-01-04", "9/15/2026"), "securities.valid_to must be"),
+    ("filings", ("A1", "x", "x", "x", "09/15/2026 16:30", "2016-01-04"), "filings.accepted_at must be a strict ISO timestamp"),
+    ("filings", ("A1", "x", "x", "x", "2016-01-04T16:30:00-04:00", ""), "filings.period_of_report is blank"),
+])
+def test_a_non_iso_or_blank_date_is_refused_before_any_value_is_read(tmp_path, frame, row, match):
+    """The other values of the bad row are not numbers or codes: reading them would fail differently."""
+    good = dict(prices=("S1", "2016-01-04", "50", "1000", "50"), benchmark=("SPY", "2016-01-04", "200"),
+                securities=("S1", "T1", "1001", "Domestic Common Stock", "NYSE", "", "2016-01-04", ""),
+                filings=("A0", "1001", "8-K", "2.02", "2016-01-04T07:30:00-05:00", "2016-01-04"))
+    columns = dict(prices=trial.PRICE_COLUMNS, benchmark=trial.BENCHMARK_COLUMNS, securities=trial.SECURITY_COLUMNS,
+                   filings=trial.FILING_COLUMNS)
+    with pytest.raises(trial.DateFormatRefused, match=match):
+        _reader(tmp_path, {frame: pd.DataFrame([good[frame], row], columns=columns[frame])})
+
+
+def test_the_parsers_refuse_a_non_iso_or_blank_date_before_any_other_value(tmp_path):
+    with pytest.raises(trial.DateFormatRefused, match="SEP.date must be a strict ISO date"):  # once dropped as "early"
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "a", SEP_ROWS + [("AAA", "09/15/2026", "x", "x", "x", "x", "x")]),
+                              tmp_path / "out", _sharadar_settings())
+    with pytest.raises(trial.DateFormatRefused, match="SEP.date is blank"):
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "b", SEP_ROWS + [("AAA", "", "x", "x", "x", "x", "x")]),
+                              tmp_path / "out", _sharadar_settings())
+    tickers = TICKERS.copy()
+    tickers.loc[2, "lastpricedate"] = "01/06/2015"
+    with pytest.raises(trial.DateFormatRefused, match="TICKERS.lastpricedate"):
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "c", tickers=tickers), tmp_path / "out", _sharadar_settings())
+    for k, (bad, match) in enumerate(((("0001-16-000009", {"not": "a form"}, "2.02", "09/15/2026 16:30", "2016-05-03"), "acceptanceDateTime"),
+                       (("0001-16-000009", {"not": "a form"}, "2.02", None, "2016-05-03"), "acceptanceDateTime is blank"),
+                       (("0001-16-000009", {"not": "a form"}, "2.02", "2016-02-30T20:30:00.000Z", ""), "real calendar"),
+                       (("0001-16-000009", {"not": "a form"}, "2.02", "2016-05-03T20:30:00.000Z", "05/03/2016"),
+                        "reportDate must be a strict ISO date"))):
+        with pytest.raises(trial.DateFormatRefused, match=match):
+            edgar.write_filings(_edgar_dir(tmp_path / f"e{k}", MAIN_ROWS[:1] + [bad]), tmp_path / "out", _edgar_settings())
 
 
 def test_validate_contract_reports_the_policy_window_and_refuses_a_contract_that_differs(tmp_path):
@@ -231,10 +271,12 @@ def _arrays(rows):
     return {key: [row[i] for row in rows] for i, key in enumerate(keys)}
 
 
-def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001"):
+def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001", listed=None):
+    """A main file listing its overflow page (by default, only when one is written)."""
     directory.mkdir(parents=True, exist_ok=True)
+    listed = ([f"CIK{cik}-submissions-001.json"] if page_rows else []) if listed is None else listed
     (directory / f"CIK{cik}.json").write_text(json.dumps(dict(cik=cik, name="Synthetic Co", filings=dict(
-        recent=_arrays(main_rows), files=[dict(name=f"CIK{cik}-submissions-001.json")]))))
+        recent=_arrays(main_rows), files=[dict(name=name) for name in listed]))))
     if page_rows:
         (directory / f"CIK{cik}-submissions-001.json").write_text(json.dumps(_arrays(page_rows)))
     return directory
@@ -265,13 +307,14 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
     provenance = edgar.write_filings(source, tmp_path / "out", _edgar_settings())
     written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
     assert list(written.columns) == trial.FILING_COLUMNS
-    assert written.to_dict("records") == [  # file-name order: the overflow page sorts before the main file
-        dict(accession="0001-15-000007", cik="1001", form="8-K", items="5.02;2.02", accepted_at="2015-08-04T11:30:00+00:00",
-             period_of_report="2015-07-31"),
+    assert written.to_dict("records") == [  # the main file, then the overflow page it lists
         dict(accession="0001-16-000001", cik="1001", form="8-K", items="2.02;9.01", accepted_at="2016-05-03T20:30:00+00:00",
-             period_of_report="2016-05-03")]
-    assert provenance["rows_dropped_after_development_end"] == 2 and provenance["rows_other_forms"] == 2
-    assert provenance["rows_dropped_before_release_history_start"] == 1 and provenance["network_used"] is False
+             period_of_report="2016-05-03"),
+        dict(accession="0001-15-000007", cik="1001", form="8-K", items="5.02;2.02", accepted_at="2015-08-04T11:30:00+00:00",
+             period_of_report="2015-07-31")]
+    assert provenance["rows_dropped"] == dict(after_development_end=2, other_forms=2, before_release_history_start=1)
+    assert provenance["rows_read"] == 7 and provenance["rows_written"] == 2 and provenance["files_read"] == 2
+    assert provenance["network_used"] is False
     assert "synthetic-test-agent" not in (tmp_path / "out/filings_provenance.json").read_text()
     reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"})
     parsed = reader.filings(spec)
@@ -346,6 +389,36 @@ def test_edgar_refuses_co_registrant_accessions_missing_report_dates_and_stray_f
         edgar.submission_columns({"accessionNumber": [], "form": [], "items": [], "acceptanceDateTime": []}, "1001")
 
 
+def test_edgar_overflow_pages_must_all_be_listed_present_and_read(tmp_path):
+    with pytest.raises(ValueError, match="lists overflow page.*absent.*CIK0000001001-submissions-001.json"):
+        edgar.write_filings(_edgar_dir(tmp_path / "a", MAIN_ROWS, listed=["CIK0000001001-submissions-001.json"]),
+                            tmp_path / "out", _edgar_settings())  # listed, not there
+    assert not (tmp_path / "out/filings.csv").exists() and not (tmp_path / "out/filings.csv.partial").exists()
+    unlisted = _edgar_dir(tmp_path / "b", MAIN_ROWS, PAGE_ROWS)
+    (unlisted / "CIK0000001001-submissions-002.json").write_text(json.dumps(_arrays(PAGE_ROWS)))
+    with pytest.raises(ValueError, match="listed by no main file.*submissions-002"):
+        edgar.write_filings(unlisted, tmp_path / "out", _edgar_settings())
+    orphan = _edgar_dir(tmp_path / "c", MAIN_ROWS, PAGE_ROWS)
+    (orphan / "CIK0000002002-submissions-001.json").write_text(json.dumps(_arrays(PAGE_ROWS)))
+    with pytest.raises(ValueError, match="listed by no main file"):
+        edgar.write_filings(orphan, tmp_path / "out", _edgar_settings())
+    for k, (name, match) in enumerate((("CIK0000001001-submissions-002.json.gz", "compressed file"),
+                                       ("CIK0000001003.json.gz", "compressed file"), ("README.txt", "unexpected file"),
+                                       ("nested", "not a file"))):
+        directory = _edgar_dir(tmp_path / f"d{k}", MAIN_ROWS, PAGE_ROWS)
+        (directory / name).mkdir() if name == "nested" else (directory / name).write_bytes(b"x")
+        with pytest.raises(ValueError, match=match):
+            edgar.write_filings(directory, tmp_path / "out", _edgar_settings())
+
+
+def test_edgar_counts_every_co_registrant_accession_before_refusing(tmp_path):
+    source = _edgar_dir(tmp_path / "a", MAIN_ROWS[:1])
+    _edgar_dir(source, MAIN_ROWS[:1], cik="0000002002")
+    _edgar_dir(source, MAIN_ROWS[:1], cik="0000003003")
+    with pytest.raises(ValueError, match="1 accession.*co-registrant.*0001-16-000001 under CIKs 1001, 2002, 3003.*open owner"):
+        edgar.write_filings(source, tmp_path / "out", _edgar_settings())
+
+
 # --- task 4: the Sharadar parser -------------------------------------------------------------------
 
 TICKERS = pd.DataFrame([
@@ -391,8 +464,10 @@ def test_sharadar_exports_become_runner_securities_and_prices_the_runner_reads(t
     assert list(prices.columns) == trial.PRICE_COLUMNS
     assert prices.values.tolist() == [[101, "2015-01-02", 100.0, 1000.0, 49.0], [102, "2015-01-05", 20.0, 500.0, 20.0],
                                       [103, "2015-01-06", 30.0, 900.0, 29.0]]
-    assert provenance["price_rows_before_price_history_start"] == 1
-    assert provenance["securities_first_priced_after_development_end"] == 1 and provenance["securities_without_cik"] == 1
+    assert provenance["sep_rows_dropped"] == dict(before_price_history_start=1) and provenance["price_rows_written"] == 3
+    assert provenance["tickers_rows_dropped"] == dict(first_priced_after_development_end=1, other_tables=1, without_price_dates=0)
+    assert provenance["securities_without_cik"] == 1 and provenance["securities_written"] == 3
+    assert provenance["securities_by_label"] == dict(category={"Domestic Common Stock": 3}, exchange={"NASDAQ": 2, "NYSE": 1})
     assert provenance["declarations"] == dict(price_basis=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded",
                                                                close_adjusted="total_return_adjusted_close"),
                                               securities_master_basis="static_snapshot")

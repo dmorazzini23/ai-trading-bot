@@ -103,7 +103,9 @@ def securities_from_tickers(frame: pd.DataFrame, settings: SharadarSettings, cou
     missing = [c for c in TICKERS_COLUMNS if c not in frame.columns]
     if missing:
         raise ValueError(f"TICKERS export lacks columns:{','.join(missing)}")
+    counts["tickers_rows_read"] += len(frame)
     rows = frame[frame["table"].astype(str) == PRICE_TABLE]
+    counts["tickers_dropped_other_tables"] += len(frame) - len(rows)
     if rows.permaticker.duplicated().any():
         raise ValueError(f"TICKERS has more than one {PRICE_TABLE} row for permaticker {rows.permaticker[rows.permaticker.duplicated()].iloc[0]}; "
                          "a dated history is not a format this parser knows")
@@ -114,8 +116,8 @@ def securities_from_tickers(frame: pd.DataFrame, settings: SharadarSettings, cou
     last = rows.lastpricedate.fillna("").astype(str)
     unpriced = first.str.strip() == ""
     later = ~unpriced & (first > settings.development_end)
-    counts["securities_without_price_dates"] += int(unpriced.sum())
-    counts["securities_first_priced_after_development_end"] += int(later.sum())
+    counts["tickers_dropped_without_price_dates"] += int(unpriced.sum())
+    counts["tickers_dropped_first_priced_after_development_end"] += int(later.sum())
     rows, first, last = rows[~(unpriced | later)], first[~(unpriced | later)], last[~(unpriced | later)]
     delisted = (rows.isdelisted.astype(str) == "Y") & (last != "") & (last <= settings.development_end)
     out = pd.DataFrame(dict(security_id=rows.permaticker.astype(str), ticker=rows.ticker.astype(str),
@@ -123,7 +125,24 @@ def securities_from_tickers(frame: pd.DataFrame, settings: SharadarSettings, cou
                             exchange=rows.exchange.astype(str), sector=rows.sector.fillna("").astype(str),
                             valid_from=first, valid_to=np.where(delisted, last, "")))
     counts["securities_without_cik"] += int((out.cik == "").sum())
+    counts["tickers_rows_written"] += len(out)
     return out[trial.SECURITY_COLUMNS].reset_index(drop=True)
+
+
+def label_counts(securities: pd.DataFrame) -> dict[str, dict[str, int]]:
+    """Securities written per vendor category and exchange label, so a label the contract misspells shows up."""
+    return {column: {str(k): int(v) for k, v in sorted(securities[column].value_counts().items())}
+            for column in ("category", "exchange")}
+
+
+def _balance(counts: Counter[str], prefix: str) -> dict[str, int]:
+    """The dropped rows by reason; read must equal written plus dropped, or the parse stops."""
+    dropped = {key[len(prefix) + len("_dropped_"):]: value for key, value in sorted(counts.items())
+               if key.startswith(f"{prefix}_dropped_")}
+    if counts[f"{prefix}_rows_read"] != counts[f"{prefix}_rows_written"] + sum(dropped.values()):
+        raise ValueError(f"Sharadar {prefix} row accounting does not balance: read {counts[f'{prefix}_rows_read']}, "
+                         f"wrote {counts[f'{prefix}_rows_written']}, dropped {dropped}")
+    return dropped
 
 
 def as_traded_volume(chunk: pd.DataFrame, settings: SharadarSettings) -> pd.Series:
@@ -135,10 +154,21 @@ def as_traded_volume(chunk: pd.DataFrame, settings: SharadarSettings) -> pd.Seri
     return volume * chunk["close"].astype(float) / chunk["closeunadj"].astype(float)
 
 
+def scan_ticker_dates(path: Path) -> None:
+    """Read the TICKERS price dates alone: a value that is not a strict ISO date stops the parse before any other
+    column is read. A blank price date is allowed here (that security is counted and left out)."""
+    columns = ["firstpricedate", "lastpricedate"]
+    for chunk in pd.read_csv(path, usecols=columns, dtype=str, keep_default_na=False, na_values=[""], chunksize=trial.CHUNK_ROWS):
+        for column in columns:
+            trial.strict_dates(chunk[column], f"TICKERS.{column}", kind="date", required=False)
+
+
 def scan_price_dates(path: Path, settings: SharadarSettings) -> None:
-    """Read the SEP dates alone; a holdout row, or any row after development end, stops the parse."""
-    for chunk in pd.read_csv(path, usecols=["date"], dtype=str, chunksize=trial.CHUNK_ROWS):
-        days = chunk["date"].dropna()
+    """Read the SEP dates alone: a blank or non-ISO date, a holdout row, or any row after development end stops the
+    parse before any price is read."""
+    for chunk in pd.read_csv(path, usecols=["date"], dtype=str, keep_default_na=False, na_values=[""],
+                             chunksize=trial.CHUNK_ROWS):
+        days = trial.strict_dates(chunk["date"], "SEP.date", kind="date", required=True)
         trial.refuse_holdout_rows(days, settings.holdout, "SEP.date")
         late = days[days.str[:10] > settings.development_end]
         if len(late):
@@ -155,13 +185,14 @@ def iter_prices(path: Path, settings: SharadarSettings, ids: dict[str, str], cou
         raise ValueError(f"SEP export lacks columns:{','.join(absent)}")
     scan_price_dates(path, settings)
     for chunk in pd.read_csv(path, usecols=needed, dtype={"ticker": str, "date": str}, chunksize=trial.CHUNK_ROWS):
+        counts["sep_rows_read"] += len(chunk)
         early = chunk["date"] < settings.price_history_start
-        counts["price_rows_before_price_history_start"] += int(early.sum())
+        counts["sep_dropped_before_price_history_start"] += int(early.sum())
         chunk = chunk[~early]
         security = chunk.ticker.map(ids)
         if security.isna().any():
             raise ValueError(f"SEP ticker missing from the TICKERS {PRICE_TABLE} rows:{chunk.ticker[security.isna()].iloc[0]}")
-        counts["price_rows_written"] += len(chunk)
+        counts["sep_rows_written"] += len(chunk)
         yield pd.DataFrame(dict(security_id=security, session=chunk["date"], close_unadjusted=chunk["closeunadj"].astype(float),
                                 volume_unadjusted=as_traded_volume(chunk, settings),
                                 close_adjusted=chunk[RETURN_COLUMN[settings.return_basis]].astype(float)))[trial.PRICE_COLUMNS]
@@ -178,6 +209,7 @@ def write_inputs(data_dir: Path, output_dir: Path, settings: SharadarSettings, *
     out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     hashes = {path.name: digest(path) for path in (tickers_path, prices_path)}
+    scan_ticker_dates(tickers_path)
     securities = securities_from_tickers(pd.read_csv(tickers_path, dtype=str, keep_default_na=False, na_values=[""]),
                                          settings, counts)
     securities.to_csv(out / "securities.csv", index=False)
@@ -197,7 +229,10 @@ def write_inputs(data_dir: Path, output_dir: Path, settings: SharadarSettings, *
                       declarations=dict(price_basis=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded",
                                                          close_adjusted=settings.return_basis),
                                         securities_master_basis=MASTER_BASIS),
-                      **dict(sorted(counts.items())))
+                      tickers_rows_read=counts["tickers_rows_read"], securities_written=counts["tickers_rows_written"],
+                      tickers_rows_dropped=_balance(counts, "tickers"), securities_without_cik=counts["securities_without_cik"],
+                      sep_rows_read=counts["sep_rows_read"], price_rows_written=counts["sep_rows_written"],
+                      sep_rows_dropped=_balance(counts, "sep"), securities_by_label=label_counts(securities))
     write_json(out / "sharadar_provenance.json", provenance)
     return provenance
 

@@ -44,8 +44,11 @@ LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 ACCEPTANCE_BASES = ("utc_instant", "new_york_wall_time")
 LATE_ROW_RULES = ("refuse", "drop_by_date_before_reading_other_fields")
-# MUST BE VERIFIED AGAINST REAL FILES: a company's main file and its overflow pages.
-SUBMISSION_FILE = re.compile(r"CIK(\d{10})(?:-submissions-\d{3})?\.json")
+# MUST BE VERIFIED AGAINST REAL FILES: a company's main file, and the overflow pages its ``filings.files`` lists.
+MAIN_FILE = re.compile(r"CIK(\d{10})\.json")
+OVERFLOW_PAGE = re.compile(r"CIK(\d{10})-submissions-\d{3}\.json")
+COMPRESSED_SUFFIXES = (".gz", ".zip", ".bz2", ".xz", ".zst")
+DROP_REASONS = ("after_development_end", "other_forms", "before_release_history_start")
 SUBMISSION_ARRAYS = ("accessionNumber", "form", "items", "acceptanceDateTime", "reportDate")
 # MUST BE VERIFIED AGAINST REAL FILES: e.g. 2024-01-25T16:05:12.000Z; a nonzero fraction is refused.
 ACCEPTANCE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0{1,6})?Z")
@@ -92,17 +95,46 @@ def settings_from_contract(contract: dict[str, Any], root: Path, *, acceptance_t
                          rows_after_development_end=rows_after_development_end, sec_user_agent=sec_user_agent)
 
 
-def submission_files(data_dir: Path) -> list[tuple[str, Path]]:
-    """(CIK, path) for every submissions file, in name order; any other JSON file is an error."""
-    found = []
-    for path in sorted(data_dir.glob("*.json")):
-        match = SUBMISSION_FILE.fullmatch(path.name)
-        if match is None:
+def submission_files(data_dir: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+    """Main files by CIK and overflow pages by name. Every entry of the directory must be one of them: a compressed
+    file (``.json.gz`` and the like), any other file and any subdirectory stop the parse, naming the entry."""
+    mains: dict[str, Path] = {}
+    pages: dict[str, Path] = {}
+    for path in sorted(data_dir.iterdir()):
+        if path.name.lower().endswith(COMPRESSED_SUFFIXES):
+            raise ValueError(f"compressed file in the EDGAR data directory is not read:{path.name}; decompress it "
+                             "first so every listed page is parsed")
+        if not path.is_file():
+            raise ValueError(f"unexpected entry in the EDGAR data directory (not a file):{path.name}")
+        main, page = MAIN_FILE.fullmatch(path.name), OVERFLOW_PAGE.fullmatch(path.name)
+        if main is not None:
+            mains[str(int(main.group(1)))] = path
+        elif page is not None:
+            pages[path.name] = path
+        else:
             raise ValueError(f"unexpected file in the EDGAR data directory:{path.name}")
-        found.append((str(int(match.group(1))), path))
-    if not found:
-        raise ValueError(f"no EDGAR submissions files in {data_dir}")
-    return found
+    if not mains:
+        raise ValueError(f"no EDGAR submissions main files in {data_dir}")
+    return mains, pages
+
+
+def listed_pages(payload: Any, cik: str, main_name: str) -> list[str]:
+    """The overflow pages a main file lists in ``filings.files`` (MUST BE VERIFIED AGAINST REAL FILES: each entry
+    names one page; no ``files`` key means no pages). Each must be this company's page, listed once."""
+    filings = payload.get("filings") if isinstance(payload, dict) else None
+    if not isinstance(filings, dict):
+        raise ValueError(f"{main_name} holds no filings object")
+    files = filings.get("files", [])
+    if not isinstance(files, list) or not all(isinstance(f, dict) and isinstance(f.get("name"), str) for f in files):
+        raise ValueError(f"{main_name}: filings.files must be a list of objects that each name a page")
+    names = [str(f["name"]) for f in files]
+    for name in names:
+        match = OVERFLOW_PAGE.fullmatch(name)
+        if match is None or str(int(match.group(1))) != cik:
+            raise ValueError(f"{main_name} lists an overflow page that is not this company's:{name}")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{main_name} lists an overflow page twice")
+    return names
 
 
 def submission_columns(payload: Any, cik: str) -> dict[str, list[Any]]:
@@ -168,16 +200,32 @@ def _late_rows(late: pd.Series, dated: list[pd.Series], settings: EdgarSettings,
                      "drop_by_date_before_reading_other_fields")
 
 
+def _date_texts(values: list[Any]) -> pd.Series:
+    """JSON values as text for the strict date scan: null and empty are blank, any other non-string is refused."""
+    return pd.Series([None if v is None or v == "" else v if isinstance(v, str) else repr(v) for v in values], dtype=object)
+
+
+def scan_dates(cik: str, columns: dict[str, list[Any]]) -> None:
+    """Every row's dates, strictly, before any other field is used: an acceptance time not shaped like
+    ``ACCEPTANCE_TEXT`` (or blank), or a report date that is not ``YYYY-MM-DD`` (blank is allowed here and refused
+    later for a qualifying form), stops the parse."""
+    trial.strict_dates(_date_texts(columns["acceptanceDateTime"]), f"CIK{cik}.acceptanceDateTime", kind="timestamp",
+                       required=True, pattern=ACCEPTANCE_TEXT)
+    trial.strict_dates(_date_texts(columns["reportDate"]), f"CIK{cik}.reportDate", kind="date", required=False)
+
+
 def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSettings, counts: Counter[str]) -> pd.DataFrame:
     """One file's qualifying-form rows in the runner's schema; rows are dated before anything else of theirs is read."""
+    scan_dates(cik, columns)
+    counts["rows_read"] += len(columns["acceptanceDateTime"])
     written = pd.Series(columns["acceptanceDateTime"], dtype=object).fillna("").astype(str)
     late = _after(written, settings.development_end)
     _late_rows(late, [written], settings, f"CIK{cik}.acceptanceDateTime")
     keep = ~late
-    counts["rows_dropped_after_development_end"] += int(late.sum())
+    counts["dropped_after_development_end"] += int(late.sum())
     forms = pd.Series(columns["form"], dtype=object).astype(str)
     chosen = keep & forms.isin(settings.forms)
-    counts["rows_other_forms"] += int((keep & ~chosen).sum())
+    counts["dropped_other_forms"] += int((keep & ~chosen).sum())
     index = chosen[chosen].index
     if not len(index):
         return pd.DataFrame(columns=trial.FILING_COLUMNS)
@@ -187,9 +235,9 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
     report = pd.Series([columns["reportDate"][i] for i in index], index=index, dtype=object).fillna("").astype(str)
     late = _after(utc_day, settings.development_end) | _after(ny_day, settings.development_end) | _after(report, settings.development_end)
     _late_rows(late, [utc_day, ny_day, report], settings, f"CIK{cik}")
-    counts["rows_dropped_after_development_end"] += int(late.sum())
+    counts["dropped_after_development_end"] += int(late.sum())
     early = (utc_day < settings.release_history_start) | (ny_day < settings.release_history_start)
-    counts["rows_dropped_before_release_history_start"] += int((early & ~late).sum())
+    counts["dropped_before_release_history_start"] += int((early & ~late).sum())
     index = index[~(late | early).to_numpy()]
     if not len(index):
         return pd.DataFrame(columns=trial.FILING_COLUMNS)
@@ -205,20 +253,51 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
 
 
 def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], hashes: list[tuple[str, str]]) -> Iterator[pd.DataFrame]:
-    """Runner-schema filings per submissions file; a co-registrant accession seen under two CIKs is refused."""
+    """Runner-schema filings per company: its main file, then each overflow page it lists, in listed order.
+
+    A listed page that is absent stops the parse before any of that company's rows is read, naming the page; a page
+    no main file lists stops it at the end. Accessions seen under two CIKs (co-registrant filings) or twice under one
+    CIK are counted over the whole parse and then refused with the count: how to count them is an open decision.
+    """
+    mains, pages = submission_files(data_dir)
+    consumed: set[str] = set()
     seen: dict[str, str] = {}
-    for cik, path in submission_files(data_dir):
-        hashes.append((path.name, digest(path)))
-        frame = parse_submission(cik, submission_columns(json.loads(path.read_text()), cik), settings, counts)
-        for accession in frame.accession:
-            if accession in seen and seen[accession] != cik:
-                raise ValueError(f"accession {accession} is filed under CIK {seen[accession]} and CIK {cik} (a co-registrant "
-                                 "filing); the runner keys filings by accession, so how to count it is an open decision")
-            if accession in seen:
-                raise ValueError(f"duplicate accession {accession} for CIK {cik}")
-            seen[accession] = cik
-        counts["files_read"] += 1
-        yield frame
+    co_registrant: dict[str, set[str]] = {}
+    duplicates: list[str] = []
+    for cik in sorted(mains, key=int):
+        main = mains[cik]
+        hashes.append((main.name, digest(main)))
+        payload = json.loads(main.read_text())
+        names = listed_pages(payload, cik, main.name)
+        absent = [name for name in names if name not in pages]
+        if absent:
+            raise ValueError(f"{main.name} lists overflow page(s) absent from the EDGAR data directory: {', '.join(absent)}; "
+                             "the older filings they hold would be lost")
+        sources: list[tuple[Path, Any]] = [(main, payload)] + [(pages[name], None) for name in names]
+        for path, content in sources:
+            if content is None:
+                hashes.append((path.name, digest(path)))
+                content = json.loads(path.read_text())
+            frame = parse_submission(cik, submission_columns(content, cik), settings, counts)
+            for accession in frame.accession:
+                if accession in seen and seen[accession] != cik:
+                    co_registrant.setdefault(accession, {seen[accession]}).add(cik)
+                elif accession in seen:
+                    duplicates.append(accession)
+                seen.setdefault(accession, cik)
+            consumed.add(path.name)
+            counts["files_read"] += 1
+            yield frame
+    unlisted = sorted(set(pages) - consumed)
+    if unlisted:
+        raise ValueError(f"{len(unlisted)} overflow page(s) are listed by no main file in the directory: {', '.join(unlisted)}")
+    if co_registrant:
+        first = min(co_registrant)
+        raise ValueError(f"{len(co_registrant)} accession(s) are filed under more than one CIK (co-registrant filings), e.g. "
+                         f"{first} under CIKs {', '.join(sorted(co_registrant[first], key=int))}; the runner keys filings by "
+                         "accession, so how to count them is an open owner decision and the parse is refused")
+    if duplicates:
+        raise ValueError(f"{len(duplicates)} accession(s) appear twice under one CIK, e.g. {duplicates[0]}")
 
 
 def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, root: Path = REPOSITORY_ROOT) -> dict[str, Any]:
@@ -230,12 +309,24 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
     out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     hashes: list[tuple[str, str]] = []
-    target = out / "filings.csv"
-    with target.open("w") as stream:
-        stream.write(",".join(trial.FILING_COLUMNS) + "\n")
-        for frame in iter_filings(source, settings, counts, hashes):
-            counts["rows_written"] += len(frame)
-            frame.to_csv(stream, header=False, index=False)
+    target, partial = out / "filings.csv", out / "filings.csv.partial"
+    target.unlink(missing_ok=True)
+    finished = False
+    try:
+        with partial.open("w") as stream:
+            stream.write(",".join(trial.FILING_COLUMNS) + "\n")
+            for frame in iter_filings(source, settings, counts, hashes):
+                counts["rows_written"] += len(frame)
+                frame.to_csv(stream, header=False, index=False)
+        dropped = {reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}
+        if counts["rows_read"] != counts["rows_written"] + sum(dropped.values()):
+            raise ValueError(f"EDGAR row accounting does not balance: read {counts['rows_read']}, wrote "
+                             f"{counts['rows_written']}, dropped {dropped}")
+        partial.replace(target)
+        finished = True
+    finally:
+        if not finished:
+            partial.unlink(missing_ok=True)
     provenance = dict(adapter="ai_trading/tools/earnings_trial_edgar.py", source_format="sec_edgar_submissions_json",
                       network_used=False, files=len(hashes),
                       files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(),
@@ -245,7 +336,8 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                       holdout=list(settings.holdout),
                       sec_user_agent_sha256=hashlib.sha256(settings.sec_user_agent.encode()).hexdigest(),
                       output_sha256=digest(target), declarations=dict(accepted_at_basis="utc_instant", event_provider="sec_edgar"),
-                      **dict(sorted(counts.items())))
+                      files_read=counts["files_read"], rows_read=counts["rows_read"], rows_written=counts["rows_written"],
+                      rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS})
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 

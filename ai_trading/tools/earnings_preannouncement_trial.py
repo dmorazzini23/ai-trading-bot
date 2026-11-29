@@ -38,7 +38,8 @@ after-close peak to midday), but it cannot prove the basis.
 
 The holdout window is read from ``config/research_reset.json`` (``holdout_start``/``holdout_end``)
 under the repository root, never hard-coded, and the contract must repeat it exactly. Before any
-value of a file is read, its date columns alone are scanned, and a row dated inside that window
+value of any file is read, every file's date columns alone are scanned: a value that is not a strict
+ISO date (``YYYY-MM-DD``) or timestamp, a blank required date, or a row dated inside that window
 stops the run (a filing is dated by its UTC instant, its New York date and its period of report).
 Every row is then checked against the development window while the file is streamed: a row in
 2026 or outside the contract's history windows is a hard error, and a filing is refused when
@@ -119,12 +120,15 @@ FILING_COLUMNS = ["accession", "cik", "form", "items", "accepted_at", "period_of
 BENCHMARK_COLUMNS = ["symbol", "session", "close_adjusted"]
 MARKET_CAP_COLUMNS = ["security_id", "session", "market_cap"]
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 ITEMS = re.compile(r"(?:\d+(?:\.\d+)?(?:;\d+(?:\.\d+)?)*)?")
 CLOCK = re.compile(r"\d{2}:\d{2}")
 MANIFEST_DECLARATIONS = ("accepted_at_basis", "price_basis", "securities_master_basis", "event_provider")
 # The columns that date each input row; the holdout scan reads these alone before any value is read.
 DATE_COLUMNS = {"prices": ("session",), "benchmark": ("session",), "market_caps": ("session",),
                 "securities": ("valid_from", "valid_to"), "filings": ("accepted_at", "period_of_report")}
+OPTIONAL_DATE_COLUMNS = {("securities", "valid_to")}  # blank while the row is still valid; every other date is required
+TIMESTAMP_COLUMNS = {("filings", "accepted_at")}
 
 # Every contract field the runner reads. Each has a decision number and a plain description shown
 # when it is missing; none has a default. ``OD<n>`` is the draft's numbered owner decision n (OD0 is
@@ -1825,9 +1829,40 @@ def refuse_holdout_rows(days: pd.Series, holdout: tuple[str, str], label: str) -
             "the holdout is never loaded during development: rebuild the file without rows dated in it")
 
 
+class DateFormatRefused(ValueError):
+    """A date column holds a value that is not a strict ISO date or timestamp, or a required date is blank."""
+
+
+def strict_dates(values: pd.Series, label: str, *, kind: str, required: bool,
+                 pattern: re.Pattern[str] | None = None) -> pd.Series:
+    """Every value of one date column, checked before any other value of its file is read; returns the non-blank ones.
+
+    ``kind`` is ``date`` (exactly ``YYYY-MM-DD``) or ``timestamp`` (``TIMESTAMP``, or the caller's ``pattern``); the
+    value must also be a real calendar date or instant. A blank (null or empty) value is refused when ``required``.
+    """
+    if kind not in ("date", "timestamp"):
+        raise ValueError(f"unknown date kind {kind}")
+    blank = values.isna() | (values.astype(str) == "")
+    if required and blank.any():
+        raise DateFormatRefused(f"{label} is blank on {int(blank.sum())} row(s); every row must carry it")
+    text = values[~blank].astype(str)
+    shape = pattern or (TIMESTAMP if kind == "timestamp" else ISO_DAY)
+    bad = text[~text.map(lambda s: bool(shape.fullmatch(s)))]
+    if len(bad):
+        written = ("YYYY-MM-DD" if kind == "date" else shape.pattern if pattern is not None
+                   else "YYYY-MM-DDTHH:MM:SS with Z or a +HH:MM offset")
+        raise DateFormatRefused(f"{label} must be a strict ISO {kind} ({written}); {len(bad)} row(s) are not, "
+                                f"e.g. {bad.iloc[0]!r}")
+    parsed = (pd.to_datetime(text, format="ISO8601", utc=True, errors="coerce") if kind == "timestamp"
+              else pd.to_datetime(text, format="%Y-%m-%d", errors="coerce"))
+    if parsed.isna().any():
+        raise DateFormatRefused(f"{label} holds a value that is not a real calendar {kind}:{text[parsed.isna()].iloc[0]!r}")
+    return text
+
+
 def _timestamp_days(stamps: pd.Series) -> list[pd.Series]:
     """A timestamp's written date, UTC date and New York date; any of them can fall inside the holdout."""
-    instants = pd.to_datetime(stamps, utc=True, format="ISO8601", errors="coerce").dropna()
+    instants = pd.to_datetime(stamps, utc=True, format="ISO8601")
     return [stamps, instants.dt.strftime("%Y-%m-%d"), instants.dt.tz_convert(NEW_YORK).dt.strftime("%Y-%m-%d")]
 
 
@@ -1869,6 +1904,8 @@ class ManifestReader:
             raise ValueError("data manifest securities_master_basis must be point_in_time_history")
         if self.manifest["event_provider"] != spec.provider:
             raise ValueError("data manifest event_provider differs from the contract's event_source.provider")
+        for name in files:  # every file's dates, strictly, before any other value of any file is read
+            self._scan_holdout(name)
 
     def declarations(self) -> dict[str, Any]:
         return {key: self.manifest[key] for key in MANIFEST_DECLARATIONS}
@@ -1890,8 +1927,7 @@ class ManifestReader:
         if absent:
             raise ValueError(f"{name} lacks columns:{','.join(absent)}")
         if name not in self._scanned:
-            self._scan_holdout(name, path, header)
-            self._scanned.add(name)
+            raise ValueError(f"{name} was not date-scanned before its values were read")
         for chunk in pd.read_csv(path, usecols=columns, dtype={c: str for c in columns} | (dtype or {}),
                                  keep_default_na=False, na_values={c: [""] for c in columns}, chunksize=CHUNK_ROWS):
             chunk = chunk[columns]
@@ -1901,8 +1937,15 @@ class ManifestReader:
         if digest(path) != sha:
             raise ValueError(f"source changed during read:{path.name}")
 
-    def _scan_holdout(self, name: str, path: Path, header: list[str]) -> None:
-        """Read only the file's date columns and refuse it when any row is dated inside the holdout."""
+    def _scan_holdout(self, name: str) -> None:
+        """Read only the file's date columns: any value that is not a strict ISO date (or timestamp), a blank required
+        date, or a row dated inside the holdout stops the run before any other value is read."""
+        if name not in DATE_COLUMNS:
+            raise ValueError(f"data manifest lists an unknown input:{name}")
+        path, sha = self._path(name)
+        if digest(path) != sha:
+            raise ValueError(f"source changed before read:{path.name}")
+        header = list(pd.read_csv(path, nrows=0).columns)
         columns = list(DATE_COLUMNS[name])
         missing = [c for c in columns if c not in header]
         if missing:
@@ -1910,9 +1953,12 @@ class ManifestReader:
         for chunk in pd.read_csv(path, usecols=columns, dtype=str, keep_default_na=False, na_values={c: [""] for c in columns},
                                  chunksize=CHUNK_ROWS):
             for column in columns:
-                values = chunk[column].dropna()
-                for days in (_timestamp_days(values) if column == "accepted_at" else [values]):
+                kind = "timestamp" if (name, column) in TIMESTAMP_COLUMNS else "date"
+                values = strict_dates(chunk[column], f"{name}.{column}", kind=kind,
+                                      required=(name, column) not in OPTIONAL_DATE_COLUMNS)
+                for days in (_timestamp_days(values) if kind == "timestamp" else [values]):
                     refuse_holdout_rows(days, self.holdout, f"{name}.{column}")
+        self._scanned.add(name)
 
     def securities(self) -> pd.DataFrame:
         def check(chunk: pd.DataFrame) -> None:
