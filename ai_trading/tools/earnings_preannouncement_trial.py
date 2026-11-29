@@ -2069,6 +2069,19 @@ def _output_dir(path: Path, root: Path) -> Path:
     return resolved
 
 
+def local_data_directory(path: Path, root: Path) -> Path:
+    """A vendor-data directory: inside the repository only under the git-ignored data/ or artifacts/."""
+    resolved, root = path.resolve(), root.resolve()
+    for protected in PROTECTED_OUTPUT_ROOTS:
+        if resolved == protected or protected in resolved.parents:
+            raise ValueError(f"vendor data directory may not be inside {protected}")
+    if resolved == root or root in resolved.parents:
+        if not any(resolved == root / part or root / part in resolved.parents for part in ("data", "artifacts")):
+            raise ValueError("vendor data directory inside the repository must be under data/ or artifacts/ (ignored by git); "
+                             "vendor data is never committed")
+    return resolved
+
+
 def _refuse_holdout_run(contract: dict[str, Any], root: Path) -> None:
     if contract.get("run_kind") != HOLDOUT_RUN:
         return

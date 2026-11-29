@@ -1,0 +1,443 @@
+"""The earnings trial's holdout guard, its draft contract and its offline vendor parsers, on synthetic files only."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+from datetime import timedelta
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from ai_trading.config.research_policy import holdout_window
+from ai_trading.tools import earnings_preannouncement_trial as trial
+from ai_trading.tools import earnings_trial_edgar as edgar
+from ai_trading.tools import earnings_trial_sharadar as sharadar
+
+REPO = Path(__file__).resolve().parents[2]
+POLICY = REPO / "config/research_reset.json"
+EXAMPLE = REPO / "tests/fixtures/earnings_preannouncement_trial/example_contract.json"
+DRAFT = REPO / "docs/drafts/EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json"
+HOLDOUT = trial.policy_holdout(REPO)
+OPEN_FIELDS = {"campaign_id", "development_start", "price_history_start", "event_source.plausible_acceptance_window_new_york",
+               "prices.return_basis", "support_thresholds.acceptance_hours"}
+# Test-only stand-ins for the open items, so the approved values can be checked against the runner; none is a choice.
+STAND_INS = {"campaign_id": "earnings_announcement_trial_test", "development_start": "2004-08-02",
+             "price_history_start": "2004-08-02", "prices.return_basis": "total_return_adjusted_close",
+             "event_source.plausible_acceptance_window_new_york": {"start": "06:00", "end": "22:00"},
+             "support_thresholds.acceptance_hours": {"expected_window": ["16:00", "18:00"], "minimum_share_in_expected_window": 0.1,
+                                                     "implausible_window": ["11:00", "14:00"],
+                                                     "maximum_share_in_implausible_window": 0.5}}
+
+
+def _set(payload, path, value):
+    *parents, leaf = path.split(".")
+    for part in parents:
+        payload = payload[part]
+    payload[leaf] = value
+
+
+def example():
+    payload = json.loads(EXAMPLE.read_text())
+    payload.pop("example_notice")
+    payload["status"] = "registered"
+    return payload
+
+
+def draft_with_stand_ins():
+    payload = json.loads(DRAFT.read_text())
+    for path, value in STAND_INS.items():
+        _set(payload, path, value)
+    return payload
+
+
+def _policy(root: Path, **fields):
+    (root / "config").mkdir(parents=True, exist_ok=True)
+    policy = {"registered_trials": [], "paused_work": ["holdout_evaluation"], "holdout_start": HOLDOUT[0],
+              "holdout_end": HOLDOUT[1]} | fields
+    (root / "config/research_reset.json").write_text(json.dumps({k: v for k, v in policy.items() if v is not None}))
+
+
+def _reader(directory: Path, frames: dict[str, pd.DataFrame | Path], payload=None):
+    """A manifest reader over the given frames (or files); missing inputs are header-only files."""
+    payload = payload or example()
+    spec = trial.contract_spec(payload)
+    directory.mkdir(parents=True, exist_ok=True)
+    columns = dict(prices=trial.PRICE_COLUMNS, securities=trial.SECURITY_COLUMNS, filings=trial.FILING_COLUMNS,
+                   benchmark=trial.BENCHMARK_COLUMNS)
+    files = {}
+    for name, header in columns.items():
+        source = frames.get(name)
+        path = directory / f"{name}.csv"
+        if isinstance(source, Path):
+            if source.resolve() != path.resolve():
+                shutil.copyfile(source, path)
+        else:
+            (source if source is not None else pd.DataFrame(columns=header)).to_csv(path, index=False)
+        files[name] = path
+    manifest = trial._manifest_for(directory, files, payload, spec)
+    canonical = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return trial.ManifestReader(manifest, payload, canonical, spec, holdout=HOLDOUT), spec
+
+
+# --- task 2: the holdout guard --------------------------------------------------------------------------
+
+def test_the_holdout_window_is_read_from_the_repository_policy():
+    stated = json.loads(POLICY.read_text())
+    start, end = holdout_window(POLICY)
+    assert (start.isoformat(), end.isoformat()) == (stated["holdout_start"], stated["holdout_end"]) == HOLDOUT
+
+
+@pytest.mark.parametrize(("fields", "match"), [
+    ({"holdout_start": None}, "must state holdout_start"),
+    ({"holdout_end": None}, "must state holdout_end"),
+    ({"holdout_end": "December 8"}, "ISO date"),
+    ({"holdout_start": "2026-12-09"}, "after holdout_end"),
+])
+def test_a_policy_without_a_usable_holdout_window_fails_fast(tmp_path, fields, match):
+    _policy(tmp_path, **fields)
+    with pytest.raises(ValueError, match=match):
+        trial.policy_holdout(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    with pytest.raises(ValueError, match=match):
+        trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/trial.json"),
+                  output_dir=tmp_path / "artifacts/out")
+
+
+def test_rows_touching_the_holdout_are_refused_and_the_approved_scoring_window_passes():
+    start, end = holdout_window(POLICY)
+    for day in (start, end, start + (end - start) / 2):
+        with pytest.raises(trial.HoldoutRowRefused, match="research holdout"):
+            trial.refuse_holdout_rows(pd.Series(["2016-01-04", day.isoformat()]), HOLDOUT, "test")
+    with pytest.raises(trial.HoldoutRowRefused):
+        trial.refuse_holdout_rows(pd.Series([f"{start.isoformat()}T07:30:00-04:00"]), HOLDOUT, "test")
+    for day in (start - timedelta(days=1), end + timedelta(days=1)):  # outside the holdout: the window check's job
+        trial.refuse_holdout_rows(pd.Series([day.isoformat()]), HOLDOUT, "test")
+
+    approved = draft_with_stand_ins()
+    trial.check_contract_holdout(approved, HOLDOUT)
+    every_day = pd.date_range(approved["release_history_start"], approved["development_end"]).strftime("%Y-%m-%d")
+    trial.refuse_holdout_rows(pd.Series(every_day), HOLDOUT, "approved scoring window")
+    assert approved["scoring_start"] == "2005-04-01" and approved["development_end"] == "2025-12-31"
+
+    with pytest.raises(ValueError, match="differs from the config/research_reset.json holdout"):
+        trial.check_contract_holdout(approved | {"holdout_start": "2026-09-10"}, HOLDOUT)
+    with pytest.raises(ValueError, match="before the holdout starts"):
+        trial.check_contract_holdout(approved | {"development_end": HOLDOUT[0]}, HOLDOUT)
+
+
+def test_the_reader_refuses_a_holdout_row_before_reading_any_value(tmp_path):
+    # The holdout row's values are not numbers: reading them would fail differently, so only the date was read.
+    prices = pd.DataFrame([("S1", "2016-01-04", "50", "1000", "50"), ("S1", HOLDOUT[0], "x", "y", "z")],
+                          columns=trial.PRICE_COLUMNS)
+    reader, _ = _reader(tmp_path / "a", {"prices": prices})
+    with pytest.raises(trial.HoldoutRowRefused, match="prices.session"):
+        reader.price_matrices(["close_unadjusted"], ["2016-01-04"], ["S1"])
+    # A filing written on the day before the holdout but accepted inside it in UTC is refused too.
+    filings = pd.DataFrame([("A1", "1001", "8-K", "2.02", f"{(pd.Timestamp(HOLDOUT[0]) - pd.Timedelta(days=1)).date()}"
+                             "T22:30:00-04:00", "2016-01-04")], columns=trial.FILING_COLUMNS)
+    reader, spec = _reader(tmp_path / "b", {"filings": filings})
+    with pytest.raises(trial.HoldoutRowRefused, match="filings.accepted_at"):
+        reader.filings(spec)
+
+
+def test_validate_contract_reports_the_policy_window_and_refuses_a_contract_that_differs(tmp_path):
+    _policy(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    result = trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/trial.json"),
+                       output_dir=tmp_path / "artifacts/out")
+    assert result["holdout_window"] == dict(start=HOLDOUT[0], end=HOLDOUT[1], source="config/research_reset.json")
+    _policy(tmp_path, holdout_end="2026-12-31")
+    with pytest.raises(ValueError, match="differs from the config/research_reset.json holdout"):
+        trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/trial.json"),
+                  output_dir=tmp_path / "artifacts/out")
+
+
+# --- task 1: the draft contract ---------------------------------------------------------------------
+
+def test_the_draft_contract_holds_the_approved_values_and_only_the_open_items_are_missing():
+    payload = json.loads(DRAFT.read_text())
+    assert payload["status"] == "draft_not_registered" and "NOT REGISTERED" in payload["draft_notice"]
+    assert set(trial.missing_fields(payload)) == OPEN_FIELDS
+    spec = trial.contract_spec(draft_with_stand_ins())  # the approved values are consistent with the runner
+    approved = dict(window="B", scoring_start="2005-04-01", release_history_start="2004-08-23", development_end="2025-12-31",
+                    provider="sec_edgar", items=("2.02",), forms=("8-K",), exit_session="close_of_R", entry_offset=6,
+                    time_stop=5, slot_weight=0.01, min_one_session_share=None, max_lag_share=0.10, so_wang=True,
+                    visibility="accepted_strictly_before_decision_time", missing_bar_rule="median_over_available_bars_in_window",
+                    dedupe_anchor="last_kept_release", dedupe_boundary="ignore_if_fewer_days_than_dedupe_days",
+                    close_basis="actual_session_close", fractional_gap="ceil",
+                    ambiguity_scope="securities_in_universe_categories_and_exchanges", recent_basis="any_qualifying_filing",
+                    exits_free_capacity=True, zero_weight_blocks_reentry=False, ew_month="month_of_interval_start_session",
+                    missing_member_return="carry_at_last_close", quantile_method="linear", capture_basis="detection_session",
+                    eligible_definition="entered_with_positive_weight", basket_window_end="entry_session_close",
+                    label_rule="only_when_other_criteria_pass",
+                    alternatives=("close_of_R_plus_1", "close_of_P_minus_1_or_earlier_detection"),
+                    trailing_end="prior_session_close", breakpoints="universe_cross_section_on_entry_session",
+                    prior_return_sessions=252, abnormal_benchmark="universe_members_without_release_within_window",
+                    non_announcer_window=5, cluster_of="exit_session", annualization=252, size=500,
+                    min_scoring_sessions=4800, min_supported_years=19, min_eligible_events=30000,
+                    min_executed_events=25000, min_positive_years=14, decay_period=("2016-01-01", "2025-12-31"),
+                    replicates=10000, basket_size=30, second_universe_size=300)
+    assert {key: getattr(spec, key) for key in approved} == approved
+    assert spec.tier("decision")[1] == 2 and payload["primary_per_side_cost_bps"] == 2
+    assert payload["entry"]["execution"] == payload["exit_rule"]["execution"] == "market_on_close"
+    assert payload["holdout_policy"]["consistency_check_adopted"] is True
+    assert (payload["holdout_start"], payload["holdout_end"]) == HOLDOUT
+
+
+def test_the_draft_contract_cannot_be_audited_and_names_its_open_items(tmp_path):
+    _policy(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "config/draft.json").write_text(DRAFT.read_text())
+    with pytest.raises(trial.ContractFieldMissing) as caught:
+        trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/draft.json"),
+                  output_dir=tmp_path / "artifacts/out")
+    assert all(path in str(caught.value) for path in OPEN_FIELDS)
+    (tmp_path / "config/filled.json").write_text(json.dumps(draft_with_stand_ins()))
+    with pytest.raises(ValueError, match="not registered"):
+        trial.run(tmp_path, mode="support-audit", contract_path=Path("config/filled.json"),
+                  output_dir=tmp_path / "artifacts/out", data_manifest=tmp_path / "unused.json")
+
+
+def test_no_approved_decision_needs_a_next_open_fill():
+    payload = json.loads(DRAFT.read_text())
+    assert trial.CHOICES["entry.execution"] == trial.CHOICES["exit_rule.execution"] == ("market_on_close",)
+    assert all(version.startswith("close_of_") for version in payload["reported_only"]["alternative_versions"])
+    assert "open" not in trial.PRICE_COLUMNS  # the inputs carry no opening price: a next-open fill has nothing to read
+    with pytest.raises(ValueError, match="not implemented"):
+        trial.contract_spec(draft_with_stand_ins() | {"entry": {"offset_sessions_before_P": 6, "execution": "next_open"}})
+
+
+# --- task 4: the vendor directories and the EDGAR parser ---------------------------------------------
+
+def test_vendor_directories_inside_the_repository_must_be_git_ignored(tmp_path):
+    with pytest.raises(ValueError, match="data/ or artifacts/"):
+        trial.local_data_directory(REPO / "config/vendor", REPO)
+    with pytest.raises(ValueError, match="/var/lib/ai-trading-bot"):
+        trial.local_data_directory(Path("/var/lib/ai-trading-bot/vendor"), REPO)
+    for inside in ("data/vendor/sec_edgar", "artifacts/earnings_inputs"):
+        assert trial.local_data_directory(REPO / inside, REPO) == (REPO / inside).resolve()
+        if shutil.which("git") and (REPO / ".git").exists():
+            assert subprocess.run(["git", "-C", str(REPO), "check-ignore", "-q", f"{inside}/file.json"]).returncode == 0
+    assert trial.local_data_directory(tmp_path, REPO) == tmp_path.resolve()
+
+
+def _arrays(rows):
+    keys = edgar.SUBMISSION_ARRAYS
+    return {key: [row[i] for row in rows] for i, key in enumerate(keys)}
+
+
+def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001"):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"CIK{cik}.json").write_text(json.dumps(dict(cik=cik, name="Synthetic Co", filings=dict(
+        recent=_arrays(main_rows), files=[dict(name=f"CIK{cik}-submissions-001.json")]))))
+    if page_rows:
+        (directory / f"CIK{cik}-submissions-001.json").write_text(json.dumps(_arrays(page_rows)))
+    return directory
+
+
+def _edgar_settings(**changes):
+    values = dict(forms=("8-K",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
+                  acceptance_time_basis="utc_instant", rows_after_development_end="drop_by_date_before_reading_other_fields",
+                  sec_user_agent="synthetic-test-agent")
+    return edgar.EdgarSettings(**(values | changes))
+
+
+MAIN_ROWS = [
+    ("0001-16-000001", "8-K", "2.02,9.01", "2016-05-03T20:30:00.000Z", "2016-05-03"),
+    ("0001-16-000002", "10-Q", "", "2016-05-04T20:30:00.000Z", "2016-03-31"),
+    ("0001-16-000003", "8-K/A", "2.02", "2016-05-06T14:00:00.000Z", "2016-05-03"),
+    ("0001-26-000004", "8-K", "2.02", f"{HOLDOUT[0]}T20:30:00.000Z", HOLDOUT[0]),
+    ("0001-26-000005", "8-K", "2.02", "2026-01-05T20:30:00.000Z", "2026-01-05"),
+]
+PAGE_ROWS = [
+    ("0001-14-000006", "8-K", "2.02", "2014-11-03T12:00:00.000Z", "2014-11-03"),
+    ("0001-15-000007", "8-K", "5.02, 2.02", "2015-08-04T11:30:00.000Z", "2015-07-31"),
+]
+
+
+def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
+    source = _edgar_dir(tmp_path / "edgar", MAIN_ROWS, PAGE_ROWS)
+    provenance = edgar.write_filings(source, tmp_path / "out", _edgar_settings())
+    written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
+    assert list(written.columns) == trial.FILING_COLUMNS
+    assert written.to_dict("records") == [  # file-name order: the overflow page sorts before the main file
+        dict(accession="0001-15-000007", cik="1001", form="8-K", items="5.02;2.02", accepted_at="2015-08-04T11:30:00+00:00",
+             period_of_report="2015-07-31"),
+        dict(accession="0001-16-000001", cik="1001", form="8-K", items="2.02;9.01", accepted_at="2016-05-03T20:30:00+00:00",
+             period_of_report="2016-05-03")]
+    assert provenance["rows_dropped_after_development_end"] == 2 and provenance["rows_other_forms"] == 2
+    assert provenance["rows_dropped_before_release_history_start"] == 1 and provenance["network_used"] is False
+    assert "synthetic-test-agent" not in (tmp_path / "out/filings_provenance.json").read_text()
+    reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"})
+    parsed = reader.filings(spec)
+    assert sorted(parsed.accession) == ["0001-15-000007", "0001-16-000001"]
+    assert str(parsed.accepted_at.iloc[0].tz) == "America/New_York"
+
+
+def test_edgar_refuse_mode_stops_on_holdout_and_late_rows(tmp_path):
+    settings = _edgar_settings(rows_after_development_end="refuse")
+    with pytest.raises(trial.HoldoutRowRefused, match="research holdout"):
+        edgar.write_filings(_edgar_dir(tmp_path / "a", MAIN_ROWS), tmp_path / "out", settings)
+    with pytest.raises(ValueError, match="after development_end"):
+        edgar.write_filings(_edgar_dir(tmp_path / "b", [r for r in MAIN_ROWS if not r[3].startswith(HOLDOUT[0])]),
+                            tmp_path / "out", settings)
+    edgar.write_filings(_edgar_dir(tmp_path / "c", MAIN_ROWS[:3]), tmp_path / "out", settings)
+
+
+def test_edgar_acceptance_time_basis_is_explicit_and_unknowable_wall_times_are_refused():
+    texts = pd.Series(["2016-05-03T16:30:00.000Z"])
+    assert edgar.acceptance_instants(texts, "utc_instant").iloc[0].isoformat() == "2016-05-03T16:30:00+00:00"
+    assert edgar.acceptance_instants(texts, "new_york_wall_time").iloc[0].isoformat() == "2016-05-03T20:30:00+00:00"
+    with pytest.raises(ValueError, match="occurs twice"):
+        edgar.acceptance_instants(pd.Series(["2016-11-06T01:30:00.000Z"]), "new_york_wall_time")
+    with pytest.raises(ValueError, match="does not exist"):
+        edgar.acceptance_instants(pd.Series(["2016-03-13T02:30:00.000Z"]), "new_york_wall_time")
+    for bad in ("2016-05-03T16:30:00.250Z", "2016-05-03 16:30:00", "2016-05-03T16:30:00-04:00", ""):
+        with pytest.raises(ValueError, match="acceptanceDateTime"):
+            edgar.acceptance_instants(pd.Series([bad]), "utc_instant")
+
+
+@pytest.mark.parametrize(("changes", "match"), [
+    ({"sec_user_agent": " "}, "sec_user_agent is required"),
+    ({"acceptance_time_basis": "assume_utc"}, "acceptance_time_basis is an open owner decision"),
+    ({"rows_after_development_end": "keep"}, "rows_after_development_end is an open owner decision"),
+    ({"development_end": HOLDOUT[0]}, "before the holdout"),
+])
+def test_edgar_open_settings_are_required(changes, match):
+    with pytest.raises(ValueError, match=match):
+        _edgar_settings(**changes)
+
+
+def test_edgar_cli_requires_the_user_agent_and_reads_the_holdout_from_the_policy(tmp_path):
+    source, out = tmp_path / "data/edgar", tmp_path / "artifacts/out"
+    with pytest.raises(SystemExit):
+        edgar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
+                    "--output-dir", str(out), "--acceptance-time-basis", "utc_instant",
+                    "--rows-after-development-end", "refuse"])
+    _policy(tmp_path)
+    _edgar_dir(source, MAIN_ROWS[:3])
+    with pytest.raises(ValueError, match="data/ or artifacts/"):
+        edgar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
+                    "--output-dir", str(tmp_path / "out"), "--acceptance-time-basis", "utc_instant",
+                    "--rows-after-development-end", "refuse", "--sec-user-agent", "synthetic-test-agent"])
+    assert edgar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
+                       "--output-dir", str(out), "--acceptance-time-basis", "utc_instant",
+                       "--rows-after-development-end", "refuse", "--sec-user-agent", "synthetic-test-agent"]) == 0
+    assert json.loads((out / "filings_provenance.json").read_text())["holdout"] == list(HOLDOUT)
+
+
+def test_edgar_refuses_co_registrant_accessions_missing_report_dates_and_stray_files(tmp_path):
+    source = _edgar_dir(tmp_path / "a", MAIN_ROWS[:1])
+    _edgar_dir(source, MAIN_ROWS[:1], cik="0000002002")
+    with pytest.raises(ValueError, match="co-registrant"):
+        edgar.write_filings(source, tmp_path / "out", _edgar_settings())
+    with pytest.raises(ValueError, match="without reportDate"):
+        edgar.write_filings(_edgar_dir(tmp_path / "b", [MAIN_ROWS[0][:4] + ("",)]), tmp_path / "out", _edgar_settings())
+    stray = _edgar_dir(tmp_path / "c", MAIN_ROWS[:1])
+    (stray / "notes.json").write_text("{}")
+    with pytest.raises(ValueError, match="unexpected file"):
+        edgar.write_filings(stray, tmp_path / "out", _edgar_settings())
+    with pytest.raises(ValueError, match="lacks reportDate"):
+        edgar.submission_columns({"accessionNumber": [], "form": [], "items": [], "acceptanceDateTime": []}, "1001")
+
+
+# --- task 4: the Sharadar parser -------------------------------------------------------------------
+
+TICKERS = pd.DataFrame([
+    ("SEP", "101", "AAA", "Domestic Common Stock", "NYSE", "Technology", "N", "2015-01-02", "2026-11-20",
+     "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000001001"),
+    ("SF1", "101", "AAA", "Domestic Common Stock", "NYSE", "Technology", "N", "2015-01-02", "2026-11-20", ""),
+    ("SEP", "102", "BBB", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", "2015-01-06", ""),
+    ("SEP", "103", "CCC", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", HOLDOUT[0],
+     "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1003"),
+    ("SEP", "104", "DDD", "Domestic Common Stock", "NYSE", "Energy", "N", "2026-02-02", "2026-11-20", ""),
+], columns=sharadar.TICKERS_COLUMNS)
+
+
+def _sep(rows):
+    return pd.DataFrame(rows, columns=["ticker", "date", "open", "close", "volume", "closeadj", "closeunadj"])
+
+
+SEP_ROWS = [("AAA", "2014-12-31", 1, 50, 2000, 49, 100), ("AAA", "2015-01-02", 1, 50, 2000, 49, 100),
+            ("BBB", "2015-01-05", 1, 20, 500, 20, 20), ("CCC", "2015-01-06", 1, 30, 900, 29, 30)]
+
+
+def _sharadar_dir(directory: Path, sep_rows=SEP_ROWS, tickers=TICKERS):
+    directory.mkdir(parents=True, exist_ok=True)
+    tickers.to_csv(directory / "tickers.csv", index=False)
+    _sep(sep_rows).to_csv(directory / "sep.csv", index=False)
+    return directory
+
+
+def _sharadar_settings(**changes):
+    values = dict(price_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
+                  return_basis="total_return_adjusted_close", volume_reading="split_adjusted_rescaled_by_close_ratio",
+                  volume_column="volume", tickers_file="tickers.csv", prices_file="sep.csv")
+    return sharadar.SharadarSettings(**(values | changes))
+
+
+def test_sharadar_exports_become_runner_securities_and_prices_the_runner_reads(tmp_path):
+    provenance = sharadar.write_inputs(_sharadar_dir(tmp_path / "sharadar"), tmp_path / "out", _sharadar_settings())
+    securities = pd.read_csv(tmp_path / "out/securities.csv", dtype=str, keep_default_na=False)
+    assert list(securities.columns) == trial.SECURITY_COLUMNS
+    assert securities[["security_id", "cik", "valid_from", "valid_to"]].values.tolist() == [
+        ["101", "1001", "2015-01-02", ""], ["102", "", "2015-01-02", "2015-01-06"], ["103", "1003", "2015-01-02", ""]]
+    prices = pd.read_csv(tmp_path / "out/prices.csv")
+    assert list(prices.columns) == trial.PRICE_COLUMNS
+    assert prices.values.tolist() == [[101, "2015-01-02", 100.0, 1000.0, 49.0], [102, "2015-01-05", 20.0, 500.0, 20.0],
+                                      [103, "2015-01-06", 30.0, 900.0, 29.0]]
+    assert provenance["price_rows_before_price_history_start"] == 1
+    assert provenance["securities_first_priced_after_development_end"] == 1 and provenance["securities_without_cik"] == 1
+    assert provenance["declarations"] == dict(price_basis=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded",
+                                                               close_adjusted="total_return_adjusted_close"),
+                                              securities_master_basis="static_snapshot")
+    reader, _ = _reader(tmp_path / "inputs", {"prices": tmp_path / "out/prices.csv",
+                                              "securities": tmp_path / "out/securities.csv"})
+    assert len(reader.securities()) == 3
+    present, arrays = reader.price_matrices(["close_unadjusted"], ["2015-01-02", "2015-01-05", "2015-01-06"],
+                                            ["101", "102", "103"])
+    assert present.sum() == 3 and arrays["close_unadjusted"][0, 0] == 100.0
+
+
+def test_sharadar_column_choices_follow_the_open_settings(tmp_path):
+    sharadar.write_inputs(_sharadar_dir(tmp_path / "s"), tmp_path / "out", _sharadar_settings(
+        return_basis="price_return_dividends_omitted", volume_reading="column_is_as_traded"))
+    prices = pd.read_csv(tmp_path / "out/prices.csv")
+    assert prices.close_adjusted.tolist() == [50.0, 20.0, 30.0] and prices.volume_unadjusted.tolist() == [2000.0, 500.0, 900.0]
+    for changes, match in (({"return_basis": None}, "OD13"), ({"volume_reading": "guess"}, "volume basis"),
+                           ({"development_end": HOLDOUT[0]}, "before the holdout")):
+        with pytest.raises(ValueError, match=match):
+            _sharadar_settings(**changes)
+
+
+def test_sharadar_refuses_holdout_and_late_rows_before_reading_any_price(tmp_path):
+    holdout_row = ("AAA", HOLDOUT[0], "x", "x", "x", "x", "x")
+    with pytest.raises(trial.HoldoutRowRefused, match="SEP.date"):
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "a", SEP_ROWS + [holdout_row]), tmp_path / "out", _sharadar_settings())
+    with pytest.raises(ValueError, match="after development_end"):
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "b", SEP_ROWS + [("AAA", "2026-01-05", 1, 1, 1, 1, 1)]),
+                              tmp_path / "out", _sharadar_settings())
+
+
+def test_sharadar_refuses_ambiguous_joins_and_its_snapshot_master_is_refused_by_the_runner(tmp_path):
+    reused = pd.concat([TICKERS, TICKERS.iloc[[2]].assign(permaticker="105")], ignore_index=True)
+    with pytest.raises(ValueError, match="names two SEP securities"):
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "a", tickers=reused), tmp_path / "out", _sharadar_settings())
+    with pytest.raises(ValueError, match="missing from the TICKERS"):
+        sharadar.write_inputs(_sharadar_dir(tmp_path / "b", SEP_ROWS + [("ZZZ", "2015-01-05", 1, 1, 1, 1, 1)]),
+                              tmp_path / "out", _sharadar_settings())
+    assert sharadar.cik_from_secfilings("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193") == "320193"
+    assert sharadar.cik_from_secfilings(None) == sharadar.cik_from_secfilings("https://example.invalid/") == ""
+    reader_dir = tmp_path / "inputs"
+    _reader(reader_dir, {})
+    manifest = json.loads((reader_dir / "manifest.json").read_text())
+    (reader_dir / "manifest.json").write_text(json.dumps(manifest | {"securities_master_basis": sharadar.MASTER_BASIS}))
+    payload = example()
+    with pytest.raises(ValueError, match="static securities snapshot"):
+        trial.ManifestReader(reader_dir / "manifest.json", payload, manifest["contract_hash"], trial.contract_spec(payload),
+                             holdout=HOLDOUT)
