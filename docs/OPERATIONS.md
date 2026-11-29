@@ -644,7 +644,8 @@ a fixed historical label rather than a detected regime. The adaptive mode
 switch (`update_bot_mode`, which chose only between `conservative` and
 `balanced`) had no caller and has since been removed, so the runtime trading
 mode is never switched during a run; the `trading_mode_adaptive_enabled`
-setting remains declared but no longer has any effect. This change touches no
+setting remains declared and still appears in the config snapshot, but has
+no effect on trading. This change touches no
 ConfigSpec or Settings field, so the resolved config hash is unchanged.
 
 The follow-up removal of the `SignalManager` shell and the code only it
@@ -1607,9 +1608,12 @@ webhook. Code: `ai_trading/monitoring/journal_alerts.py`, sender
   `Failed with result`, non-zero `Main process exited`, `Scheduled restart job`
   (CRITICAL). Failures are held back 10 minutes per type and report a count.
 - **Trading stopped / resumed**: markers `DRAWDOWN_BREAKER_TRIPPED`,
-  `DISASTER_HALT_TRIGGERED`, `ALERT_HALT_TRADING`, `HALT_FLAG_WRITTEN`,
+  `ALERT_HALT_TRADING`, `HALT_FLAG_WRITTEN`,
   `DATA_KILL_SWITCH_ACTIVATED` (stopped) and `DRAWDOWN_BREAKER_RESET`,
   `HALT_FLAG_REMOVED`, `TRANSIENT_HALT_CLEARED` (resumed). 15 minute hold per marker.
+  The poller also still watches `DISASTER_HALT_TRIGGERED`, but nothing emits it:
+  its only emitter never had a caller and was removed, so there is no separate
+  disaster-drawdown halt and `AI_TRADING_DISASTER_DD_LIMIT` is read by nothing.
 - **Position backstop**: `POSITION_STOP_LOSS_BREACH`, `POSITION_MAX_HOLD_BREACH`,
   `POSITION_BACKSTOP_EXIT_STALLED` (WARNING), one message per marker type per
   dispatcher run listing the symbols (a single symbol reads like "Safety
