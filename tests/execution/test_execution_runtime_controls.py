@@ -932,6 +932,22 @@ def _verified_sampling_pending_entry() -> dict[str, Any]:
     }
 
 
+def _open_reprice_entry_gates(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a passive replacement through the entry checks a first entry passes.
+
+    An initialised engine with its circuit breaker closed, a cycle account
+    reading inside every loss limit and no drawdown breaker trip.
+    """
+    from ai_trading.core import bot_engine
+
+    engine.is_initialized = True
+    engine.circuit_breaker = lt.ExecutionEngine._default_circuit_breaker_state()
+    engine._cycle_account = SimpleNamespace(equity="10000", last_equity="10000")
+    engine._cycle_account_fetched = True
+    monkeypatch.setattr(bot_engine, "state", SimpleNamespace())
+    monkeypatch.setattr(bot_engine, "_score_drawdown_breaker", lambda *_: {"open": False})
+
+
 @pytest.mark.parametrize(
     ("raw_order_type", "expected"),
     (
@@ -1141,6 +1157,7 @@ def test_passive_sampling_reprice_submits_current_bid_with_lineage(monkeypatch):
 
     engine = _engine_stub()
     engine.ctx = SimpleNamespace()
+    _open_reprice_entry_gates(engine, monkeypatch)
     now_dt = datetime(2026, 7, 21, 15, 0, tzinfo=UTC)
     order = SimpleNamespace(
         id="sampling-order-1",
@@ -1278,6 +1295,7 @@ def test_passive_sampling_reprice_continues_pending_cancel_next_cycle(monkeypatc
 
     engine = _engine_stub()
     engine.ctx = SimpleNamespace()
+    _open_reprice_entry_gates(engine, monkeypatch)
     now_dt = datetime(2026, 7, 21, 15, 0, tzinfo=UTC)
     order = SimpleNamespace(
         id="sampling-order-1",
@@ -1360,6 +1378,7 @@ def test_passive_sampling_reprice_cancels_without_submit_on_stale_quote(monkeypa
 
     engine = _engine_stub()
     engine.ctx = SimpleNamespace()
+    _open_reprice_entry_gates(engine, monkeypatch)
     now_dt = datetime(2026, 7, 21, 15, 0, tzinfo=UTC)
     order = SimpleNamespace(
         id="sampling-order-1",

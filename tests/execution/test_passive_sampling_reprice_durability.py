@@ -451,6 +451,28 @@ def test_child_definitively_not_found_releases_the_slot_once(
     assert engine._pending_orders == {}
 
 
+def test_parent_miss_count_is_not_copied_to_an_unconfirmed_child(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    # The parent carried one leftover not-found; the child counts its own.
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    parent = engine._pending_orders[next(iter(engine._pending_orders))]
+    parent["lookup_missing_count"] = 1
+    parent["lookup_missing_at"] = "2026-07-21T14:59:00+00:00"
+    _reprice(engine, broker)
+    child = engine._pending_orders[_CHILD_CLIENT]
+    assert "lookup_missing_count" not in child
+    assert "lookup_missing_at" not in child
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = _not_found()
+
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    assert engine._pending_orders[_CHILD_CLIENT]["lookup_missing_count"] == 1
+
+
 def test_child_not_found_once_then_found_is_adopted_and_keeps_the_slot(
     monkeypatch, sampling_cfg, order_events, tmp_path, caplog
 ):

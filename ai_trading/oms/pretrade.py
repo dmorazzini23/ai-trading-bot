@@ -1734,6 +1734,99 @@ def resolve_quote_max_age_ms(cfg: Any) -> int:
     return quote_max_age_ms
 
 
+def account_loss_limit_block(
+    *,
+    cfg: Any,
+    ledger: Any,
+    intraday_drawdown: float | None,
+    daily_loss_pct: float | None,
+    daily_loss_abs: float | None,
+    opening_order: bool = True,
+) -> tuple[bool, str, dict[str, Any]] | None:
+    """Return the block for an opening order past an account loss limit, else ``None``.
+
+    The intraday drawdown, daily loss fraction and daily loss in dollars are
+    the account's own figures; a missing figure falls back to the ledger and,
+    when neither has it, that limit is not enforced for the order. The limits
+    stop new risk only: an order that is not opening (``opening_order``) is
+    never blocked here, though the limits are still read.
+    """
+
+    intraday_drawdown_limit = float(
+        _cfg_value(
+            cfg,
+            field="intraday_drawdown_limit",
+            env_keys=("AI_TRADING_INTRADAY_DRAWDOWN_LIMIT",),
+            default=0.0,
+            cast=float,
+        )
+    )
+    if opening_order and intraday_drawdown_limit > 0:
+        current_drawdown = _risk_metric_value(intraday_drawdown, ledger, "drawdown")
+        if current_drawdown is not None and current_drawdown > intraday_drawdown_limit:
+            return (
+                False,
+                "INTRADAY_DRAWDOWN_BLOCK",
+                {
+                    "intraday_drawdown": current_drawdown,
+                    "max_intraday_drawdown": intraday_drawdown_limit,
+                },
+            )
+
+    daily_risk_budget_enabled = bool(get_env("AI_TRADING_DAILY_RISK_BUDGET_ENABLED", True, cast=bool))
+    daily_loss_limit_pct = float(
+        _cfg_value(
+            cfg,
+            field="daily_loss_limit_pct",
+            env_keys=("AI_TRADING_DAILY_LOSS_LIMIT_PCT",),
+            default=0.0,
+            cast=float,
+        )
+    )
+    if daily_loss_limit_pct <= 0:
+        daily_loss_limit_pct = float(
+            _cfg_value(
+                cfg,
+                field="daily_loss_limit",
+                env_keys=("AI_TRADING_DAILY_LOSS_LIMIT",),
+                default=0.0,
+                cast=float,
+            )
+        )
+    daily_loss_limit_abs = float(
+        _cfg_value(
+            cfg,
+            field="daily_loss_limit_abs",
+            env_keys=("AI_TRADING_DAILY_LOSS_LIMIT_ABS",),
+            default=0.0,
+            cast=float,
+        )
+    )
+    if opening_order and daily_risk_budget_enabled and daily_loss_limit_pct > 0:
+        current_daily_loss_pct = _risk_metric_value(daily_loss_pct, ledger, "daily_loss_pct")
+        if current_daily_loss_pct is not None and current_daily_loss_pct >= daily_loss_limit_pct:
+            return (
+                False,
+                "DAILY_RISK_BUDGET_BLOCK",
+                {
+                    "daily_loss_pct": current_daily_loss_pct,
+                    "max_daily_loss_pct": daily_loss_limit_pct,
+                },
+            )
+    if opening_order and daily_risk_budget_enabled and daily_loss_limit_abs > 0:
+        current_daily_loss_abs = _risk_metric_value(daily_loss_abs, ledger, "daily_loss_abs")
+        if current_daily_loss_abs is not None and current_daily_loss_abs >= daily_loss_limit_abs:
+            return (
+                False,
+                "DAILY_RISK_BUDGET_BLOCK",
+                {
+                    "daily_loss_abs": current_daily_loss_abs,
+                    "max_daily_loss_abs": daily_loss_limit_abs,
+                },
+            )
+    return None
+
+
 def validate_pretrade(
     intent: OrderIntent,
     *,
@@ -1820,15 +1913,6 @@ def validate_pretrade(
             cfg,
             field="intraday_cvar_limit",
             env_keys=("AI_TRADING_INTRADAY_CVAR_LIMIT",),
-            default=0.0,
-            cast=float,
-        )
-    )
-    intraday_drawdown_limit = float(
-        _cfg_value(
-            cfg,
-            field="intraday_drawdown_limit",
-            env_keys=("AI_TRADING_INTRADAY_DRAWDOWN_LIMIT",),
             default=0.0,
             cast=float,
         )
@@ -2061,69 +2145,16 @@ def validate_pretrade(
                 {"intraday_cvar": current_cvar, "max_intraday_cvar": intraday_cvar_limit},
             )
 
-    if risk_budget_applies and intraday_drawdown_limit > 0:
-        current_drawdown = _risk_metric_value(intent.intraday_drawdown, ledger, "drawdown")
-        if current_drawdown is not None and current_drawdown > intraday_drawdown_limit:
-            return (
-                False,
-                "INTRADAY_DRAWDOWN_BLOCK",
-                {
-                    "intraday_drawdown": current_drawdown,
-                    "max_intraday_drawdown": intraday_drawdown_limit,
-                },
-            )
-
-    daily_risk_budget_enabled = bool(get_env("AI_TRADING_DAILY_RISK_BUDGET_ENABLED", True, cast=bool))
-    daily_loss_limit_pct = float(
-        _cfg_value(
-            cfg,
-            field="daily_loss_limit_pct",
-            env_keys=("AI_TRADING_DAILY_LOSS_LIMIT_PCT",),
-            default=0.0,
-            cast=float,
-        )
+    account_limit_decision = account_loss_limit_block(
+        cfg=cfg,
+        ledger=ledger,
+        intraday_drawdown=intent.intraday_drawdown,
+        daily_loss_pct=intent.daily_loss_pct,
+        daily_loss_abs=intent.daily_loss_abs,
+        opening_order=risk_budget_applies,
     )
-    if daily_loss_limit_pct <= 0:
-        daily_loss_limit_pct = float(
-            _cfg_value(
-                cfg,
-                field="daily_loss_limit",
-                env_keys=("AI_TRADING_DAILY_LOSS_LIMIT",),
-                default=0.0,
-                cast=float,
-            )
-        )
-    daily_loss_limit_abs = float(
-        _cfg_value(
-            cfg,
-            field="daily_loss_limit_abs",
-            env_keys=("AI_TRADING_DAILY_LOSS_LIMIT_ABS",),
-            default=0.0,
-            cast=float,
-        )
-    )
-    if risk_budget_applies and daily_risk_budget_enabled and daily_loss_limit_pct > 0:
-        current_daily_loss_pct = _risk_metric_value(intent.daily_loss_pct, ledger, "daily_loss_pct")
-        if current_daily_loss_pct is not None and current_daily_loss_pct >= daily_loss_limit_pct:
-            return (
-                False,
-                "DAILY_RISK_BUDGET_BLOCK",
-                {
-                    "daily_loss_pct": current_daily_loss_pct,
-                    "max_daily_loss_pct": daily_loss_limit_pct,
-                },
-            )
-    if risk_budget_applies and daily_risk_budget_enabled and daily_loss_limit_abs > 0:
-        current_daily_loss_abs = _risk_metric_value(intent.daily_loss_abs, ledger, "daily_loss_abs")
-        if current_daily_loss_abs is not None and current_daily_loss_abs >= daily_loss_limit_abs:
-            return (
-                False,
-                "DAILY_RISK_BUDGET_BLOCK",
-                {
-                    "daily_loss_abs": current_daily_loss_abs,
-                    "max_daily_loss_abs": daily_loss_limit_abs,
-                },
-            )
+    if account_limit_decision is not None:
+        return account_limit_decision
 
     if bool(get_env("AI_TRADING_EVENT_RISK_BLACKOUT_ENABLED", True, cast=bool)):
         if bool(intent.event_risk):

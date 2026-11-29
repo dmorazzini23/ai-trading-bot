@@ -3549,6 +3549,53 @@ class ExecutionEngine:
             return False, "hard_cancel_before_close", remaining_s
         return True, "ok", remaining_s
 
+    def _paper_sampling_reprice_entry_block(
+        self,
+        *,
+        symbol: str,
+        side: str | None,
+        quantity: int,
+    ) -> tuple[str, str | None] | None:
+        """Return ``(gate, detail)`` of the first entry gate that blocks a replacement.
+
+        A replacement is a new opening bid, so it passes the checks a first
+        sampling entry passes, through the same functions: the halt and safe
+        mode guard, the engine's circuit breaker, the kill switch, the
+        drawdown breaker and the account loss limits. The account limits judge
+        the cycle's account reading; with none they are not enforced, as for a
+        first entry whose account read failed.
+        """
+
+        from ai_trading.core import bot_engine as be
+        from ai_trading.core.execution_guards import account_risk_from_account
+        from ai_trading.oms.pretrade import account_loss_limit_block
+
+        if _safe_mode_guard(symbol, side, quantity):
+            return "safe_mode_guard", None
+        if not self._pre_execution_checks():
+            return "pre_execution_checks", None
+        cfg = be._resolve_trading_config(self.ctx)
+        kill_switch, kill_reason = be._kill_switch_active(cfg)
+        if kill_switch:
+            return "kill_switch", kill_reason
+        if bool(be._score_drawdown_breaker(self.ctx, self).get("open", False)):
+            return "drawdown_breaker", None
+        account_risk = account_risk_from_account(
+            be,
+            self._get_account_snapshot(),
+            now=datetime.now(UTC),
+        )
+        decision = account_loss_limit_block(
+            cfg=cfg,
+            ledger=None,
+            intraday_drawdown=account_risk["intraday_drawdown"],
+            daily_loss_pct=account_risk["daily_loss_pct"],
+            daily_loss_abs=account_risk["daily_loss_abs"],
+        )
+        if decision is not None:
+            return "account_limit", decision[1]
+        return None
+
     def _replace_paper_sampling_limit_passively(
         self,
         *,
@@ -3602,6 +3649,8 @@ class ExecutionEngine:
                 or child_client_order_id
             )
             pending_entry = dict(context)
+            pending_entry.pop("lookup_missing_count", None)
+            pending_entry.pop("lookup_missing_at", None)
             pending_entry.update(
                 {
                     "status": _normalize_status(_extract_value(recovered, "status"))
@@ -3733,6 +3782,34 @@ class ExecutionEngine:
                 "replaced": False,
                 "action": "filled_during_cancel",
                 "reason": "no_remaining_quantity",
+            }
+        # The parent is cancelled for good; a halt or a limit leaves it so.
+        # Nothing is planned or sent, so the unfilled parent ends the chain.
+        entry_block = self._paper_sampling_reprice_entry_block(
+            symbol=symbol,
+            side=side,
+            quantity=remaining_qty,
+        )
+        if entry_block is not None:
+            gate, gate_detail = entry_block
+            logger.warning(
+                "PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED",
+                extra={
+                    "gate": gate,
+                    "detail": gate_detail,
+                    "symbol": symbol,
+                    "order_id": order_id,
+                    "client_order_id": client_order_id or None,
+                    "root_client_order_id": root_client_order_id or None,
+                    "replacement_client_order_id": child_client_order_id,
+                },
+            )
+            return {
+                "action_taken": True,
+                "replaced": False,
+                "action": "cancel",
+                "reason": "replacement_entry_gate_blocked",
+                "gate": gate,
             }
         try:
             from ai_trading.core.bot_engine import _resolve_order_quote_basis
@@ -3906,6 +3983,10 @@ class ExecutionEngine:
             else str(_extract_value(replacement, "id", "order_id") or child_client_order_id)
         )
         pending_entry = dict(context)
+        # The parent's not-found count is the parent's: the child starts at
+        # zero, so an unconfirmed child needs the full count to release.
+        pending_entry.pop("lookup_missing_count", None)
+        pending_entry.pop("lookup_missing_at", None)
         pending_entry.update(
             {
                 "status": (

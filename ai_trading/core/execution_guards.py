@@ -209,14 +209,9 @@ def account_risk_metrics(be: Any, ctx: Any, *, now: datetime) -> dict[str, float
     the drawdown is never smaller than the daily loss. The peak lives on
     ``be.state``; a repeated reading only re-applies the same maximum.
     """
-    metrics: dict[str, float | None] = {
-        "daily_loss_pct": None,
-        "daily_loss_abs": None,
-        "intraday_drawdown": None,
-    }
     api = getattr(ctx, "api", None)
     if not callable(getattr(api, "get_account", None)):
-        return metrics
+        return account_risk_from_account(be, None, now=now)
     try:
         account = be.safe_alpaca_get_account(ctx)
     except AI_TRADING_FALLBACK_EXCEPTIONS as exc:
@@ -224,11 +219,33 @@ def account_risk_metrics(be: Any, ctx: Any, *, now: datetime) -> dict[str, float
             "PRETRADE_ACCOUNT_RISK_UNAVAILABLE",
             extra={"cause": exc.__class__.__name__, "detail": str(exc)},
         )
+        return account_risk_from_account(be, None, now=now)
+    return account_risk_from_account(be, account, now=now)
+
+
+def account_risk_from_account(be: Any, account: Any, *, now: datetime) -> dict[str, float | None]:
+    """Return ``account_risk_metrics`` for an account reading already taken.
+
+    A missing reading (``None``) or one without positive equity gives no
+    figures, so the budgets that need them are not enforced for that order.
+    """
+    metrics: dict[str, float | None] = {
+        "daily_loss_pct": None,
+        "daily_loss_abs": None,
+        "intraday_drawdown": None,
+    }
+    if account is None:
         return metrics
-    equity = _positive_float(getattr(account, "equity", None))
+
+    def _field(name: str) -> Any:
+        if isinstance(account, Mapping):
+            return account.get(name)
+        return getattr(account, name, None)
+
+    equity = _positive_float(_field("equity"))
     if equity is None:
         return metrics
-    last_equity = _positive_float(getattr(account, "last_equity", None))
+    last_equity = _positive_float(_field("last_equity"))
     if last_equity is not None:
         loss = max(last_equity - equity, 0.0)
         metrics["daily_loss_abs"] = loss

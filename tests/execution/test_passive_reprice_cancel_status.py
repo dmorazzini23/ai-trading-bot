@@ -24,6 +24,7 @@ from ai_trading.core import bot_engine
 from ai_trading.execution import live_trading as lt
 from tests.execution.test_execution_runtime_controls import (
     _engine_stub,
+    _open_reprice_entry_gates,
     _paper_sampling_reprice_config,
     _verified_sampling_pending_entry,
 )
@@ -72,6 +73,8 @@ def _engine(
 ) -> tuple[Any, list[str], list[dict[str, Any]]]:
     engine = _engine_stub()
     engine.ctx = SimpleNamespace()
+    # The replacement's entry checks pass unless a test sets a gate.
+    _open_reprice_entry_gates(engine, monkeypatch)
     engine.trading_client = _FakeBrokerClient(status, filled_qty)
     engine._pending_orders = {"sampling-order-1": _verified_sampling_pending_entry()}
     canceled: list[str] = []
