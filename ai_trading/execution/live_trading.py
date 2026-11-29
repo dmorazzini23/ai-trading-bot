@@ -3422,14 +3422,21 @@ class ExecutionEngine:
         return released
 
     def _resolve_unconfirmed_paper_sampling_child(
-        self, store: dict[str, Any], key: str, entry: Mapping[str, Any], open_order: Any
+        self,
+        store: dict[str, Any],
+        key: str,
+        entry: Mapping[str, Any],
+        open_order: Any,
+        missing_lookup_min_misses: int,
     ) -> None:
         """Settle a passive replacement whose submit outcome was unknown.
 
         One lookup by its client order id per reconcile. An order found is
         tracked like any child (its submitted row is written); the broker's
-        own not-found answer means no replacement exists, so the unfilled
-        chain releases its slot; anything else keeps the slot.
+        own not-found answer, counted on the entry as the reconcile counts
+        misses and taken once it reaches ``missing_lookup_min_misses``,
+        means no replacement exists, so the unfilled chain releases its
+        slot; anything else keeps the slot.
         """
 
         from ai_trading.core.execution_flow import _eod_broker_order_not_found
@@ -3445,6 +3452,24 @@ class ExecutionEngine:
                 found = lookup(child_client_order_id)
             except BROKER_READ_EXC as exc:
                 if _eod_broker_order_not_found(exc):
+                    misses = max(_safe_int(entry.get("lookup_missing_count"), 0), 0) + 1
+                    if misses < missing_lookup_min_misses:
+                        store[key] = {
+                            **entry,
+                            "lookup_missing_count": misses,
+                            "lookup_missing_at": datetime.now(UTC).isoformat(),
+                        }
+                        logger.info(
+                            "PENDING_ORDER_RECONCILE_LOOKUP_NOT_FOUND_DEFERRED",
+                            extra={
+                                "pending_key": key,
+                                "client_order_id": child_client_order_id,
+                                "lookup_missing_count": misses,
+                                "lookup_missing_min_misses": missing_lookup_min_misses,
+                                "reason": "paper_sampling_child_unconfirmed",
+                            },
+                        )
+                        return
                     store.pop(key, None)
                     self._settle_paper_sampling_slot(
                         entry, status="canceled", filled_qty=0.0, order_id=None
@@ -3455,6 +3480,8 @@ class ExecutionEngine:
             order_id = str(_extract_value(found, "id", "order_id") or child_client_order_id)
             status = _normalize_status(_extract_value(found, "status")) or ""
             adopted = dict(entry)
+            adopted.pop("lookup_missing_count", None)
+            adopted.pop("lookup_missing_at", None)
             # A terminal child is settled by the next reconcile, like any.
             adopted.update(
                 status=status if status not in _TERMINAL_ORDER_STATUSES else "submitted",
@@ -35571,7 +35598,7 @@ class ExecutionEngine:
                     lookup_deferred_fresh += 1
                     continue
                 self._resolve_unconfirmed_paper_sampling_child(
-                    store, key, entry, open_orders_by_ref.get(key)
+                    store, key, entry, open_orders_by_ref.get(key), missing_lookup_min_misses
                 )
                 continue
 

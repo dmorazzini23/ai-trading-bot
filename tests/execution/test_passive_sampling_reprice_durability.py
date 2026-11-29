@@ -9,8 +9,11 @@ when its last order ended with nothing filled and no replacement exists.
   replacement is never sent when that row could not be written.
 * A replacement whose submit raised (the broker may still have accepted it)
   keeps the slot until a lookup by its client order id settles it: found, it
-  is tracked like any child; definitively not found, the slot is released;
-  a lookup that fails keeps the slot.
+  is tracked like any child; not found by as many lookups as the reconcile
+  needs to call any order gone (``lookup_missing_count`` reaching
+  ``AI_TRADING_PENDING_RECONCILE_MISSING_LOOKUP_MIN_MISSES``, default 2), the
+  slot is released; a lookup that fails otherwise keeps the slot and does not
+  count as a miss.
 """
 
 from __future__ import annotations
@@ -45,15 +48,26 @@ _CHILD_CLIENT = "sampling-client-1-pr1"
 _CHILD = "sampling-order-pr1"
 _CHILD2_CLIENT = "sampling-client-1-pr2"
 _CHILD2 = "sampling-order-pr2"
+# Logged by the reprice whose submit raised, before any reconcile.
+_SUBMIT_FAILED = "PAPER_SAMPLING_PASSIVE_REPRICE_SUBMIT_FAILED"
 
 
 class _LookupBroker(_Broker):
-    """Adds ``get_order_by_client_id``; ``lookup`` is the next answer."""
+    """Adds ``get_order_by_client_id``; ``lookup`` is the next answer.
+
+    ``avg_price`` gives ``get_order_by_id`` a ``filled_avg_price`` per order.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.lookup: Any = None
         self.lookups: list[str] = []
+        self.avg_price: dict[str, str] = {}
+
+    def get_order_by_id(self, order_id: str) -> Any:
+        order = super().get_order_by_id(order_id)
+        order.filled_avg_price = self.avg_price.get(order_id)
+        return order
 
     def get_order_by_client_id(self, client_order_id: str) -> Any:
         self.lookups.append(client_order_id)
@@ -69,7 +83,9 @@ def _not_found() -> APIError:
     )
 
 
-def _child_at_broker(status: Any = OrderStatus.NEW, filled_qty: str = "0") -> Any:
+def _child_at_broker(
+    status: Any = OrderStatus.NEW, filled_qty: str = "0", filled_avg_price: str | None = None
+) -> Any:
     return SimpleNamespace(
         id=_CHILD,
         client_order_id=_CHILD_CLIENT,
@@ -78,8 +94,22 @@ def _child_at_broker(status: Any = OrderStatus.NEW, filled_qty: str = "0") -> An
         side=OrderSide.BUY,
         qty="2",
         filled_qty=filled_qty,
-        filled_avg_price=None,
+        filled_avg_price=filled_avg_price,
     )
+
+
+def _spy_fills(engine: Any) -> list[dict[str, Any]]:
+    """Record each fill-bookkeeping call while still running the real one."""
+
+    calls: list[dict[str, Any]] = []
+    real = engine._persist_fill_derived_trade_record
+
+    def _persist(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real(**kwargs)
+
+    engine._persist_fill_derived_trade_record = _persist
+    return calls
 
 
 def _reprice(engine: Any, broker: _Broker, *, generation: int = 1) -> dict[str, Any]:
@@ -227,6 +257,71 @@ def test_adopted_child_that_filled_keeps_the_slot(
     assert _released(caplog) == []
 
 
+def test_adopted_child_filled_with_a_price_runs_the_fill_bookkeeping_and_keeps_the_slot(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    fills = _spy_fills(engine)
+    broker.lookup = _child_at_broker(OrderStatus.FILLED, "2", "99.95")
+    broker.orders[_CHILD] = (OrderStatus.FILLED, "2")
+    broker.avg_price[_CHILD] = "99.95"
+
+    _reconcile(engine)
+    assert list(engine._pending_orders) == [_CHILD]
+    _reconcile(engine)
+    _reconcile(engine)
+
+    assert [(c["order_id"], c["filled_qty"], c["fill_price"], c["order_status"]) for c in fills] == [
+        (_CHILD, 2.0, 99.95, "filled")
+    ]
+    assert engine._pending_orders == {}
+    assert _state(tmp_path)["count"] == 1
+    assert _state(tmp_path)["reservations"][0]["filled"] is True
+    assert _released(caplog) == []
+    assert [
+        r.msg for r in caplog.records if r.levelno >= logging.WARNING and r.msg != _SUBMIT_FAILED
+    ] == []
+
+
+def test_adopted_child_partially_filled_keeps_the_slot_and_books_the_partial_fill(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    fills = _spy_fills(engine)
+    broker.lookup = _child_at_broker(OrderStatus.PARTIALLY_FILLED, "1", "99.95")
+    broker.orders[_CHILD] = (OrderStatus.PARTIALLY_FILLED, "1")
+    broker.avg_price[_CHILD] = "99.95"
+
+    _reconcile(engine)
+    _reconcile(engine)
+
+    # Still working at the broker: tracked, slot held, nothing booked yet.
+    assert list(engine._pending_orders) == [_CHILD]
+    assert engine._pending_orders[_CHILD]["status"] == "partially_filled"
+    assert fills == []
+    assert _state(tmp_path)["count"] == 1
+
+    # The rest is cancelled: the partial fill is booked and the slot kept.
+    broker.orders[_CHILD] = (OrderStatus.CANCELED, "1")
+    _reconcile(engine)
+    _reconcile(engine)
+
+    assert [(c["order_id"], c["filled_qty"], c["fill_price"], c["order_status"]) for c in fills] == [
+        (_CHILD, 1.0, 99.95, "partially_filled")
+    ]
+    assert engine._pending_orders == {}
+    assert _state(tmp_path)["count"] == 1
+    assert _state(tmp_path)["reservations"][0]["filled"] is True
+    assert _released(caplog) == []
+    assert [
+        r.msg for r in caplog.records if r.levelno >= logging.WARNING and r.msg != _SUBMIT_FAILED
+    ] == []
+
+
 def test_adopted_child_already_cancelled_unfilled_releases_once_and_survives_a_restart(
     monkeypatch, sampling_cfg, order_events, tmp_path, caplog
 ):
@@ -297,13 +392,15 @@ def test_unknown_child_outcome_keeps_the_slot_with_one_warning(
     ] == ["PAPER_SAMPLING_REPLACEMENT_OUTCOME_UNKNOWN"]
     assert list(engine._pending_orders) == [_CHILD_CLIENT]
 
-    # Once the broker answers "no such order", the slot is released once.
+    # Once the broker answers "no such order" twice, the slot is released once.
     broker.lookup = _not_found()
+    _reconcile(engine)
+    assert _state(tmp_path)["count"] == 1
     _reconcile(engine)
     _reconcile(engine)
     assert _state(tmp_path)["count"] == 0
     assert len(_released(caplog)) == 1
-    assert broker.lookups == [_CHILD_CLIENT] * 4
+    assert broker.lookups == [_CHILD_CLIENT] * 5
 
 
 def test_unconfirmed_child_is_not_looked_up_within_the_fresh_grace(
@@ -331,12 +428,83 @@ def test_child_definitively_not_found_releases_the_slot_once(
     caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
     broker.lookup = _not_found()
 
+    # The first not-found is one miss: entry, slot and silence are kept.
+    _reconcile(engine)
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    assert engine._pending_orders[_CHILD_CLIENT]["lookup_missing_count"] == 1
+    assert engine._pending_orders[_CHILD_CLIENT]["paper_sampling_child_unconfirmed"] is True
+    assert [
+        r.msg for r in caplog.records if r.levelno >= logging.WARNING and r.msg != _SUBMIT_FAILED
+    ] == []
+    assert [
+        r.msg for r in caplog.records if r.msg == "PENDING_ORDER_RECONCILE_LOOKUP_NOT_FOUND_DEFERRED"
+    ] == ["PENDING_ORDER_RECONCILE_LOOKUP_NOT_FOUND_DEFERRED"]
+
+    # The second reaches the reconcile's two-miss rule: released once.
     _reconcile(engine)
     _reconcile(engine)
 
     assert _state(tmp_path)["count"] == 0
     assert [record.client_order_id for record in _released(caplog)] == [_CHILD_CLIENT]
-    assert broker.lookups == [_CHILD_CLIENT]
+    assert broker.lookups == [_CHILD_CLIENT] * 2
+    assert engine._pending_orders == {}
+
+
+def test_child_not_found_once_then_found_is_adopted_and_keeps_the_slot(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    # The broker was slow to register the replacement: one early 404 is not
+    # enough to release, and the order that then appears is managed.
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = _not_found()
+    _reconcile(engine)
+
+    broker.lookup = _child_at_broker()
+    broker.orders[_CHILD] = (OrderStatus.NEW, "0")
+    _reconcile(engine)
+
+    assert list(engine._pending_orders) == [_CHILD]
+    adopted = engine._pending_orders[_CHILD]
+    assert adopted["paper_sampling_child_unconfirmed"] is False
+    assert "lookup_missing_count" not in adopted
+    assert "lookup_missing_at" not in adopted
+    assert _events(order_events)[-1] == "paper_sampling_passive_reprice_submitted"
+
+    _reconcile(engine)
+    assert list(engine._pending_orders) == [_CHILD]
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    assert broker.lookups == [_CHILD_CLIENT] * 2
+
+
+def test_child_misses_count_across_a_lookup_error_as_the_reconcile_counts_them(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    # Matching the reconcile's own miss count: an error that is not a
+    # not-found adds no miss and does not reset the count, so 404, error,
+    # 404 is two misses and releases on the second 404.
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    broker.lookup = _not_found()
+    _reconcile(engine)
+    broker.lookup = TimeoutError("read timed out")
+    _reconcile(engine)
+    assert engine._pending_orders[_CHILD_CLIENT]["lookup_missing_count"] == 1
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+
+    broker.lookup = _not_found()
+    _reconcile(engine)
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.client_order_id for record in _released(caplog)] == [_CHILD_CLIENT]
+    assert broker.lookups == [_CHILD_CLIENT] * 3
 
 
 def test_unconfirmed_child_after_a_restart_keeps_the_slot(
