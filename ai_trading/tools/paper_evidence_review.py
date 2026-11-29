@@ -94,7 +94,9 @@ def compare_execution_costs(replay: dict[str, Any], fills: list[dict[str, Any]],
     pairs = []
     for identity, actual in observed.items():
         sim = simulated[identity]
-        references = [_number(row.get("reference_price")) for row in sim] + [_number(row.get("expected_price")) for row in actual]
+        # The replay reference is the arrival quote mid; the fill row's ``mid`` is
+        # that same quote, while ``expected_price`` is the submitted limit.
+        references = [_number(row.get("reference_price")) for row in sim] + [_number(row.get("mid")) for row in actual]
         sides = {row.get("side") for row in [*sim, *actual]}
         symbols = {row.get("symbol") for row in [*sim, *actual]}
         if any(ref is None or ref <= 0 for ref in references) or len(set(references)) != 1 or len(sides) != 1 or not sides <= {"buy", "sell"} or len(symbols) != 1:
@@ -104,7 +106,8 @@ def compare_execution_costs(replay: dict[str, Any], fills: list[dict[str, Any]],
                     "reason": "arrival_benchmark_or_order_contract_mismatch",
                     "client_order_id": identity,
                     "simulated_references": [row.get("reference_price") for row in sim],
-                    "observed_references": [row.get("expected_price") for row in actual],
+                    "observed_reference_field": "mid",
+                    "observed_references": [row.get("mid") for row in actual],
                     "symbols": sorted(str(value) for value in symbols),
                     "sides": sorted(str(value) for value in sides),
                     "observed_timestamps": [row.get("ts") for row in actual],

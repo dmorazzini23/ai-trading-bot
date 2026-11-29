@@ -20,10 +20,11 @@ def test_slippage_support_does_not_complete_missing_net_cost_validation():
 def test_comparison_reports_exact_benchmark_exclusion_without_repairing_it():
     actual = {"client_order_id": "one", "fill_id": "fill", "account_id": "test",
               "trading_mode": "paper", "symbol": "AMZN", "side": "sell",
-              "expected_price": 255.2, "ts": "2026-09-11T14:36:21Z"}
+              "expected_price": 255.25, "mid": 255.2, "ts": "2026-09-11T14:36:21Z"}
     sim = {"client_order_id": "one", "symbol": "AMZN", "side": "sell", "reference_price": 255.17}
     report = compare_execution_costs({"replay_summary": {"markout_observations": [sim]}}, [actual], account_id="test")
     assert report["paired_orders"] == 0
+    assert report["rejection_details"][0]["observed_reference_field"] == "mid"
     assert report["rejection_details"][0]["observed_references"] == [255.2]
     assert report["rejection_details"][0]["simulated_references"] == [255.17]
     assert report["scope"] == "all_supplied_fill_history_not_only_report_session"
@@ -34,7 +35,7 @@ def test_comparison_reports_exact_benchmark_exclusion_without_repairing_it():
 def test_gross_cost_pair_does_not_publish_unverified_fee_bps():
     row = {"client_order_id": "one", "fill_id": "fill", "account_id": "test",
            "trading_mode": "paper", "symbol": "AMZN", "side": "buy",
-           "expected_price": 100, "reference_price": 100, "fill_qty": 1,
+           "expected_price": 100, "mid": 100, "reference_price": 100, "fill_qty": 1,
            "fill_price": 100, "ts": "2026-09-11T14:36:21Z",
            "fee_source": "broker_payload", "fee_amount": 2, "fee_currency": "EUR"}
     report = compare_execution_costs({"replay_summary": {"markout_observations": [row]}}, [row], account_id="test")
@@ -51,7 +52,7 @@ def test_daily_cli_keeps_supported_session_and_slippage_pending_without_fee_cont
         return {"status": "evidence_gaps", "gaps": ["account_identity_unverified"]}
     monkeypatch.setattr("ai_trading.tools.paper_evidence_review.session_diagnostic", diagnostic)
 
-    fills = [{"fill_id": str(i), "order_id": str(i), "client_order_id": str(i), "account_id": "test", "trading_mode": "paper", "symbol": "AAPL", "side": "buy", "fill_qty": 1, "fill_price": 100.1, "expected_price": 100, "ts": f"2026-08-{3+i%5:02d}T15:00:00Z", "fee_amount": 0, "fee_source": "broker_payload"} for i in range(30)]
+    fills = [{"fill_id": str(i), "order_id": str(i), "client_order_id": str(i), "account_id": "test", "trading_mode": "paper", "symbol": "AAPL", "side": "buy", "fill_qty": 1, "fill_price": 100.1, "expected_price": 100, "mid": 100, "ts": f"2026-08-{3+i%5:02d}T15:00:00Z", "fee_amount": 0, "fee_source": "broker_payload"} for i in range(30)]
     boundaries = [{"timestamp": ts, "account_id": "test", "trading_mode": "paper", "positions_complete": True, "positions": {"AAPL": qty}} for ts, qty in [("2026-08-07T13:30:00Z", 24), ("2026-08-07T20:00:00Z", 30)]]
     orders = [{"order_id": row["order_id"], "ts": row["ts"], "filled_qty": 1} for row in fills]
     for name, rows in {"decision_records": fills, "order_events": orders, "fill_events": fills, "tca_records": fills, "broker_position_boundaries": boundaries}.items():
@@ -101,7 +102,7 @@ def test_net_cost_accounts_for_partial_fills_and_each_quantity():
         row = {"client_order_id": str(i), "symbol": "AAPL", "side": "sell", "fill_qty": 2, "fill_price": 99, "reference_price": 100, "fee_amount": .0198, "fee_currency": "USD", "fee_basis": "per_fill_total", "fee_source": "simulated_notional_bps_v1", "fee_rate_bps": 1}
         simulated.append(row)
         for part in range(2):
-            fills.append({**row, "fill_id": f"{i}-{part}", "fill_qty": 1, "fill_price": 98, "expected_price": 100, "fee_amount": .02, "fee_source": "broker_activity", "ts": f"2026-08-{3+i%5:02d}T15:00:00Z", "trading_mode": "paper", "account_id": "test"})
+            fills.append({**row, "fill_id": f"{i}-{part}", "fill_qty": 1, "fill_price": 98, "expected_price": 100, "mid": 100, "fee_amount": .02, "fee_source": "broker_activity", "ts": f"2026-08-{3+i%5:02d}T15:00:00Z", "trading_mode": "paper", "account_id": "test"})
     result = compare_execution_costs({"replay_summary": {"markout_observations": simulated}}, fills, account_id="test")
     assert result["net_cost_validation"] == "validated"
     assert result["mean_net_cost_error_bps"] == pytest.approx(100.99 - 202)
@@ -128,14 +129,14 @@ def test_cost_pairs_require_account_and_matching_benchmark():
     for i in range(30):
         key = str(i)
         simulated.append({"client_order_id": key, "symbol": "AAPL", "side": "buy", "reference_price": 100, "fill_price": 100.2, "fill_qty": 2})
-        fills.append({"client_order_id": key, "fill_id": key, "account_id": "paper-test", "trading_mode": "paper", "symbol": "AAPL", "side": "buy", "expected_price": 100, "fill_price": 100.1, "fill_qty": 2, "ts": f"2026-08-{3+i%5:02d}T15:00:00Z", "fee_amount": 0, "fee_source": "broker_payload"})
+        fills.append({"client_order_id": key, "fill_id": key, "account_id": "paper-test", "trading_mode": "paper", "symbol": "AAPL", "side": "buy", "expected_price": 100, "mid": 100, "fill_price": 100.1, "fill_qty": 2, "ts": f"2026-08-{3+i%5:02d}T15:00:00Z", "fee_amount": 0, "fee_source": "broker_payload"})
     replay = {"replay_summary": {"markout_observations": simulated}}
     result = compare_execution_costs(replay, fills, account_id="paper-test")
     assert result["status"] == "comparison_available"
     assert result["sessions"] == 5
     assert result["mean_slippage_error_bps"] == pytest.approx(10)
     assert result["pairs"][0]["observed_fee_bps"] is None
-    mismatched = [{**row, "expected_price": 99} for row in fills]
+    mismatched = [{**row, "mid": 99} for row in fills]
     result = compare_execution_costs(replay, mismatched, account_id="paper-test")
     assert result["paired_orders"] == 0
     assert result["rejection_counts"]["arrival_benchmark_or_order_contract_mismatch"] == 30
@@ -143,6 +144,48 @@ def test_cost_pairs_require_account_and_matching_benchmark():
     assert result["paired_orders"] == 0
     conflicting = [*fills, {**fills[0], "fill_price": 110}]
     assert compare_execution_costs(replay, conflicting, account_id="paper-test")["paired_orders"] == 29
+
+
+def _arrival_case(**fill_updates):
+    sim = {"client_order_id": "one", "symbol": "AAPL", "side": "buy", "reference_price": 100.0, "fill_price": 100.2, "fill_qty": 2}
+    fill = {"client_order_id": "one", "fill_id": "f1", "account_id": "paper-test", "trading_mode": "paper", "symbol": "AAPL", "side": "buy",
+            "expected_price": 100.05, "mid": 100.0, "fill_price": 100.1, "fill_qty": 2, "ts": "2026-08-03T15:00:00Z"}
+    fill.update(fill_updates)
+    fill = {key: value for key, value in fill.items() if value is not ...}
+    return compare_execution_costs({"replay_summary": {"markout_observations": [sim]}}, [fill], account_id="paper-test")
+
+
+def test_arrival_benchmark_is_fill_mid_not_submitted_limit():
+    result = _arrival_case()
+    assert result["paired_orders"] == 1
+    assert "arrival_benchmark_or_order_contract_mismatch" not in result["rejection_counts"]
+    pair = result["pairs"][0]
+    assert pair["simulated_slippage_bps"] == pytest.approx(20)
+    assert pair["observed_slippage_bps"] == pytest.approx(10)
+
+
+@pytest.mark.parametrize("mid", [..., None, 0, -1.0, "not-a-price"])
+def test_fill_without_usable_mid_is_rejected_even_when_limit_matches(mid):
+    result = _arrival_case(mid=mid, expected_price=100.0)
+    assert result["paired_orders"] == 0
+    assert result["rejection_counts"] == {"arrival_benchmark_or_order_contract_mismatch": 1}
+
+
+def test_fill_mid_differing_from_simulated_reference_is_rejected():
+    result = _arrival_case(mid=100.01)
+    assert result["paired_orders"] == 0
+    assert result["rejection_counts"] == {"arrival_benchmark_or_order_contract_mismatch": 1}
+    detail = result["rejection_details"][0]
+    assert detail["observed_reference_field"] == "mid"
+    assert detail["observed_references"] == [100.01]
+    assert detail["simulated_references"] == [100.0]
+
+
+@pytest.mark.parametrize("updates", [{"account_id": "other"}, {"account_id": ...}, {"trading_mode": "live"}])
+def test_identity_rejection_is_unchanged_when_mid_matches(updates):
+    result = _arrival_case(**updates)
+    assert result["paired_orders"] == 0
+    assert result["rejection_counts"] == {"paper_account_identity_unverified": 1}
 
 
 def test_cap_diagnosis_does_not_select_winners_from_realized_markouts():
