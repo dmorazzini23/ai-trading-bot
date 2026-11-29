@@ -1,6 +1,45 @@
 # Current handoff
 
-## November 28 (evening): legacy `bot_engine.main()` path and callerless code removed and deployed (`9cf38e878`) (start here)
+## November 29: account loss and drawdown limits applied at the netting prelude, deployed (`b845686f2`) (start here)
+
+- **Running bot:** `b845686f2` since 04:45:18 UTC November 29 (Sunday, market
+  closed, flat at deploy), no restarts, health `healthy`, no errors in the
+  first four minutes. Config hash unchanged (`043df350…`). `b845686f2` is a
+  merge commit; it differs from the tested commit `089201a37` only by this
+  file. Full suite on `089201a37`: 6,876 passed, 2 skipped. Independent
+  review: merge as is.
+- **What a test now proves:** on the previous code the submit check
+  (`submit_order_runtime`) already blocked a netting entry at each of the
+  three limits (6% intraday drawdown, 5% daily loss, $150 daily loss) and let
+  exits through. The limits were never off; only the first check lacked the
+  figures (`tests/core/test_netting_pretrade_account_risk.py`).
+- **Deployed:** `account_risk_metrics` moved to `execution_guards.py`; the
+  netting prelude reads the account once per order and applies the limits;
+  the submit check reuses that reading (`account_risk` kwarg, popped before
+  anything else) and reads the account itself when none is supplied. The
+  warning is now `PRETRADE_RISK_METRIC_UNAVAILABLE | metric=<m>` so the
+  message throttle cannot fold metrics together.
+- **Behaviour differences, both only when a limit is breached:** an
+  over-limit entry is blocked before it takes an order-pacing slot (so it no
+  longer eats the per-symbol rate limit), and the intraday equity peak is
+  updated for every order reaching the prelude (drawdown equal or higher).
+  The block is recorded at stage `precheck` and no longer counts as an
+  attempted order.
+- **Check on Monday November 30:** after the first order attempt there should
+  be no `PRETRADE_RISK_METRIC_UNAVAILABLE` line. If one appears the prelude
+  did not get the account figures in production and the fix is inert.
+- **Rollback:** stop, `git checkout --detach 9cf38e878`, restore
+  `runtime/release_spec.9cf38e878.bak.json`, start.
+- **Not yet exercised:** none of `768800ff5`, `541e4b1bf`, `9cf38e878` or
+  `b845686f2` has traded a session.
+- **In progress (not merged), November 29:** `claude/earnings-trial-runner`
+  (holdout guard, next-open fill, offline EDGAR and Sharadar parsers);
+  `claude/eod-exit-replay` (offline proof of the end-of-day exit);
+  `claude/exit-limit-tests` (urgent and protective exits against the loss
+  limits; watchdog test gaps). Read-only reports under way: paper execution
+  costs, sampling duration, vendor facts for the earnings decision sheet.
+
+## November 28 (evening): legacy `bot_engine.main()` path and callerless code removed and deployed (`9cf38e878`)
 
 - **Running bot:** `9cf38e878` since 17:55:02 UTC November 28 (Saturday,
   market closed, flat at deploy), no restarts, health `healthy`, no errors in
