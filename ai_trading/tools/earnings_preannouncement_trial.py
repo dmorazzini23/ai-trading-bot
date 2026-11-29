@@ -166,7 +166,8 @@ FIELDS: dict[str, tuple[str, str]] = {
     "universe.dollar_volume_window_sessions": ("draft", "63"),
     "universe.missing_bar_rule": ("A3", "how the 63-session median dollar volume treats a missing bar"),
     "universe.tie_break": ("A4", "order of names with equal median dollar volume: security id ascending"),
-    "event_source.provider": ("OD3", "release-date source: sec_edgar or sharadar_events"),
+    "event_source.provider": ("OD3", "release-date source: sec_edgar (sharadar_events is refused: per vendor documentation "
+                                     "that table carries a date only, and the exit rule needs the time of day)"),
     "event_source.forms": ("A5", "which forms count, e.g. [\"8-K\"] (whether 8-K/A counts)"),
     "event_source.items": ("OD14", "[\"2.02\"], or [\"2.02\", \"12\"] to include Item 12 filings"),
     "event_source.acceptance_time_of_day_required": ("draft", "true: the exit rule needs the time of day"),
@@ -299,7 +300,7 @@ CHOICES: dict[str, tuple[str, ...]] = {
     "session_rules.filing_visibility": ("accepted_at_or_before_decision_time", "accepted_strictly_before_decision_time"),
     "universe.missing_bar_rule": ("median_over_available_bars_in_window", "require_bar_on_every_window_session"),
     "universe.tie_break": ("security_id_ascending",),
-    "event_source.provider": ("sec_edgar", "sharadar_events"),
+    "event_source.provider": ("sec_edgar",),
     "event_source.dedupe_anchor": ("last_kept_release", "last_any_filing"),
     "event_source.dedupe_boundary": ("ignore_if_fewer_days_than_dedupe_days", "ignore_if_at_most_dedupe_days"),
     "release_session_rule.close_time_basis": ("actual_session_close", "fixed_16_00"),

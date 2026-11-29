@@ -253,6 +253,7 @@ def test_every_missing_field_is_named_at_once_and_null_is_not_a_value():
         ({"universe__tie_break": "ticker"}, "not implemented"),
         ({"costs__entry_cost_interval": "entry_session_interval"}, "not implemented"),
         ({"event_source__items": ["12"]}, "2.02"),
+        ({"event_source__provider": "sharadar_events"}, "not implemented"),  # date only: no time of day for the exit
         ({"event_source__acceptance_time_of_day_required": False}, "time of day"),
         ({"event_source__plausible_acceptance_window_new_york": {"start": "22:00", "end": "06:00"}}, "start before"),
         ({"event_source__plausible_acceptance_window_new_york": {"start": "6am", "end": "22:00"}}, "HH:MM"),
