@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,24 @@ def reset_policy(path: Path, now: datetime) -> dict[str, Any] | None:
     if now < start:
         return None
     return {**policy, "phase": "review_due" if now >= review else "evidence_reset"}
+
+
+def holdout_window(path: Path) -> tuple[date, date]:
+    """The reserved holdout's first and last day, inclusive; fail fast when the policy does not state them."""
+    policy = json.loads(path.read_text())
+    if not isinstance(policy, dict):
+        raise ValueError(f"invalid research reset policy: {path}")
+    days = []
+    for key in ("holdout_start", "holdout_end"):
+        if key not in policy:
+            raise ValueError(f"research reset policy {path} must state {key} (an ISO date); the holdout cannot be guarded without it")
+        try:
+            days.append(date.fromisoformat(str(policy[key])))
+        except ValueError:
+            raise ValueError(f"research reset policy {path}: {key} must be an ISO date, not {policy[key]!r}") from None
+    if days[0] > days[1]:
+        raise ValueError(f"research reset policy {path}: holdout_start is after holdout_end")
+    return days[0], days[1]
 
 
 def training_block_reason(now: datetime | None = None) -> str | None:

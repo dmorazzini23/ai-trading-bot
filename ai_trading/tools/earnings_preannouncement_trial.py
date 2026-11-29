@@ -36,9 +36,13 @@ vendor's time basis, adjustment basis and master history at acquisition. The sup
 check that catches the commonest timestamp error (Eastern wall time labelled as UTC moves the
 after-close peak to midday), but it cannot prove the basis.
 
-Every row is checked against the development window while the file is streamed: a row in the
-holdout, in 2026 or outside the contract's history windows is a hard error, and a filing is refused
-when either its UTC instant or its New York date falls outside. A holdout-scoring run is refused.
+The holdout window is read from ``config/research_reset.json`` (``holdout_start``/``holdout_end``)
+under the repository root, never hard-coded, and the contract must repeat it exactly. Before any
+value of a file is read, its date columns alone are scanned, and a row dated inside that window
+stops the run (a filing is dated by its UTC instant, its New York date and its period of report).
+Every row is then checked against the development window while the file is streamed: a row in
+2026 or outside the contract's history windows is a hard error, and a filing is refused when
+either its UTC instant or its New York date falls outside. A holdout-scoring run is refused.
 
 Modes. Each writes its artifact under ``--output-dir``; the campaign ledger stays at
 ``<repository-root>/artifacts/<campaign_id>/campaign_state.json``, so a new output directory never
@@ -77,6 +81,7 @@ from typing import Any, Protocol, cast
 import numpy as np
 import pandas as pd
 
+from ai_trading.config.research_policy import holdout_window
 from ai_trading.logging import get_logger
 from ai_trading.runtime.atomic_io import atomic_write_text
 from ai_trading.tools import intraday_momentum_trial as momentum
@@ -117,6 +122,9 @@ TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}
 ITEMS = re.compile(r"(?:\d+(?:\.\d+)?(?:;\d+(?:\.\d+)?)*)?")
 CLOCK = re.compile(r"\d{2}:\d{2}")
 MANIFEST_DECLARATIONS = ("accepted_at_basis", "price_basis", "securities_master_basis", "event_provider")
+# The columns that date each input row; the holdout scan reads these alone before any value is read.
+DATE_COLUMNS = {"prices": ("session",), "benchmark": ("session",), "market_caps": ("session",),
+                "securities": ("valid_from", "valid_to"), "filings": ("accepted_at", "period_of_report")}
 
 # Every contract field the runner reads. Each has a decision number and a plain description shown
 # when it is missing; none has a default. ``OD<n>`` is the draft's numbered owner decision n (OD0 is
@@ -1786,14 +1794,54 @@ def _day_before(day: str) -> str:
     return (date.fromisoformat(day) - timedelta(days=1)).isoformat()
 
 
+class HoldoutRowRefused(ValueError):
+    """An input row is dated inside the research holdout; the run stops before any of its values is read."""
+
+
+def policy_holdout(root: Path) -> tuple[str, str]:
+    """The holdout's first and last day as ``<root>/config/research_reset.json`` states them."""
+    start, end = holdout_window(root / RESET_CONFIG)
+    return start.isoformat(), end.isoformat()
+
+
+def check_contract_holdout(contract: dict[str, Any], holdout: tuple[str, str]) -> None:
+    """The contract repeats the policy's holdout exactly, and its development window ends before it."""
+    stated = (str(contract.get("holdout_start")), str(contract.get("holdout_end")))
+    if stated != holdout:
+        raise ValueError(f"contract holdout {stated[0]}..{stated[1]} differs from the {RESET_CONFIG} holdout "
+                         f"{holdout[0]}..{holdout[1]}; copy the policy's holdout_start and holdout_end into the contract")
+    if not str(contract.get("development_end")) < holdout[0]:
+        raise ValueError(f"development_end must fall before the holdout starts ({holdout[0]}, {RESET_CONFIG})")
+
+
+def refuse_holdout_rows(days: pd.Series, holdout: tuple[str, str], label: str) -> None:
+    """Refuse any ISO date (or timestamp, by its leading date) inside the holdout window, inclusive."""
+    text = days.dropna().astype(str).str[:10]
+    inside = text[(text >= holdout[0]) & (text <= holdout[1])]
+    if len(inside):
+        raise HoldoutRowRefused(
+            f"input row inside the research holdout {holdout[0]}..{holdout[1]} ({RESET_CONFIG}):{label}:{inside.iloc[0]}; "
+            "the holdout is never loaded during development: rebuild the file without rows dated in it")
+
+
+def _timestamp_days(stamps: pd.Series) -> list[pd.Series]:
+    """A timestamp's written date, UTC date and New York date; any of them can fall inside the holdout."""
+    instants = pd.to_datetime(stamps, utc=True, format="ISO8601", errors="coerce").dropna()
+    return [stamps, instants.dt.strftime("%Y-%m-%d"), instants.dt.tz_convert(NEW_YORK).dt.strftime("%Y-%m-%d")]
+
+
 class ManifestReader:
     """Streams the hash-manifest inputs; a changed file, a foreign contract hash, a missing or contradicting
     declaration, or a bad row stops the run."""
 
-    def __init__(self, manifest_path: Path, contract: dict[str, Any], canonical: str, spec: EarningsSpec):
+    def __init__(self, manifest_path: Path, contract: dict[str, Any], canonical: str, spec: EarningsSpec, *,
+                 holdout: tuple[str, str]):
+        check_contract_holdout(contract, holdout)
         self.path = manifest_path.resolve()
         self.manifest = json.loads(self.path.read_text())
         self.contract = contract
+        self.holdout = holdout
+        self._scanned: set[str] = set()
         if self.manifest.get("schema") != INPUT_SCHEMA:
             raise ValueError(f"data manifest schema must be {INPUT_SCHEMA}")
         if self.manifest.get("contract_hash") != canonical or self.manifest.get("quality_passed") is not True:
@@ -1840,6 +1888,9 @@ class ManifestReader:
         absent = [c for c in columns if c not in header]
         if absent:
             raise ValueError(f"{name} lacks columns:{','.join(absent)}")
+        if name not in self._scanned:
+            self._scan_holdout(name, path, header)
+            self._scanned.add(name)
         for chunk in pd.read_csv(path, usecols=columns, dtype={c: str for c in columns} | (dtype or {}),
                                  keep_default_na=False, na_values={c: [""] for c in columns}, chunksize=CHUNK_ROWS):
             chunk = chunk[columns]
@@ -1848,6 +1899,19 @@ class ManifestReader:
             yield chunk
         if digest(path) != sha:
             raise ValueError(f"source changed during read:{path.name}")
+
+    def _scan_holdout(self, name: str, path: Path, header: list[str]) -> None:
+        """Read only the file's date columns and refuse it when any row is dated inside the holdout."""
+        columns = list(DATE_COLUMNS[name])
+        missing = [c for c in columns if c not in header]
+        if missing:
+            raise ValueError(f"{name} lacks columns:{','.join(missing)}")
+        for chunk in pd.read_csv(path, usecols=columns, dtype=str, keep_default_na=False, na_values={c: [""] for c in columns},
+                                 chunksize=CHUNK_ROWS):
+            for column in columns:
+                values = chunk[column].dropna()
+                for days in (_timestamp_days(values) if column == "accepted_at" else [values]):
+                    refuse_holdout_rows(days, self.holdout, f"{name}.{column}")
 
     def securities(self) -> pd.DataFrame:
         def check(chunk: pd.DataFrame) -> None:
@@ -2025,10 +2089,13 @@ def run(root: Path, *, mode: str, contract_path: Path, output_dir: Path, data_ma
     canonical = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     out = _output_dir(output_dir, root)
     _refuse_holdout_run(contract, root)  # before any field check or file read
+    holdout = policy_holdout(root)
+    check_contract_holdout(contract, holdout)
     spec = contract_spec(contract)
     if mode == "validate-contract":
         result = dict(status="contract_valid", registered=contract.get("status") == "registered", contract_hash=canonical,
                       campaign_id=contract["campaign_id"], recorded_only_fields=RECORDED_ONLY_FIELDS,
+                      holdout_window=dict(start=holdout[0], end=holdout[1], source=str(RESET_CONFIG)),
                       data_read=False, trial_claimed=False)
         write_json(out / "contract_validation.json", result)
         return result
@@ -2045,7 +2112,7 @@ def run(root: Path, *, mode: str, contract_path: Path, output_dir: Path, data_ma
         return {"status": "budget_already_claimed", "trials": state["trials"]}
     if data_manifest is None:
         raise ValueError("--data-manifest is required for the support audit, preflight and fit")
-    reader = ManifestReader(data_manifest, contract, canonical, spec)
+    reader = ManifestReader(data_manifest, contract, canonical, spec, holdout=holdout)
     calendar = session_calendar(contract)
     panel = load_dates_panel(reader, calendar, spec)
     universe = build_universe(panel, spec)
@@ -2182,8 +2249,9 @@ def dry_run_scale(contract_path: Path, output_dir: Path, *, securities: int, see
     root = Path(tempfile.mkdtemp(prefix="dry_run_scale_", dir=output_dir)).resolve()
     (root / "config").mkdir()
     atomic_write_text(root / "config/contract.json", json.dumps(contract, indent=1) + "\n")
-    atomic_write_text(root / RESET_CONFIG, json.dumps(dict(registered_trials=[DRY_RUN_CAMPAIGN],
-                                                           paused_work=["holdout_evaluation"])) + "\n")
+    atomic_write_text(root / RESET_CONFIG, json.dumps(dict(registered_trials=[DRY_RUN_CAMPAIGN], paused_work=["holdout_evaluation"],
+                                                           holdout_start=contract.get("holdout_start"),
+                                                           holdout_end=contract.get("holdout_end"))) + "\n")
     register_campaign(root / "artifacts" / DRY_RUN_CAMPAIGN / "campaign_state.json", contract)
     calendar = session_calendar(contract)
     manifest = write_scale_inputs(root / "inputs", contract, spec, calendar, securities=securities, seed=seed)

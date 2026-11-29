@@ -17,6 +17,7 @@ from ai_trading.tools import earnings_preannouncement_trial as trial
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLE = Path(__file__).resolve().parents[1] / "fixtures/earnings_preannouncement_trial/example_contract.json"
 CAMPAIGN = "earnings_preannouncement_trial_example"
+POLICY_HOLDOUT = trial.policy_holdout(REPO)  # read from the repository's config/research_reset.json, never hard-coded
 NY = trial.NEW_YORK
 N_SECURITIES = 50
 ETF, LOW_PRICE, DELISTED, LATE_LISTING, SHARED_A, SHARED_B = 49, 45, 46, 44, 47, 48
@@ -160,7 +161,8 @@ def write_inputs(directory: Path, frames, payload, **declarations):
 def reader_for(directory, frames, payload=None):
     payload = payload or contract()
     spec = trial.contract_spec(payload)
-    return trial.ManifestReader(write_inputs(directory, frames, payload), payload, canonical(payload), spec), spec
+    return trial.ManifestReader(write_inputs(directory, frames, payload), payload, canonical(payload), spec,
+                                holdout=POLICY_HOLDOUT), spec
 
 
 def panel_and_universe(directory, frames, payload=None):
@@ -195,7 +197,9 @@ def test_example_contract_is_marked_not_registered_and_cannot_audit_or_fit(tmp_p
     assert example["campaign_id"] == CAMPAIGN and example["runner"] == trial.RUNNER
     assert example["promotion_authority"] is False and example["runtime_authority"] is False
     (tmp_path / "config").mkdir()
-    (tmp_path / "config/research_reset.json").write_text(json.dumps({"registered_trials": [CAMPAIGN], "paused_work": []}))
+    (tmp_path / "config/research_reset.json").write_text(json.dumps({"registered_trials": [CAMPAIGN], "paused_work": [],
+                                                                     "holdout_start": POLICY_HOLDOUT[0],
+                                                                     "holdout_end": POLICY_HOLDOUT[1]}))
     validated = trial.run(tmp_path, mode="validate-contract", contract_path=EXAMPLE, output_dir=tmp_path / "artifacts/out")
     assert validated["status"] == "contract_valid" and validated["registered"] is False and validated["data_read"] is False
     artifact = json.loads((tmp_path / "artifacts/out/contract_validation.json").read_text())
@@ -746,7 +750,9 @@ def _register(root: Path, payload=None, frames=None, paused=("unregistered_searc
     (root / "config").mkdir(parents=True, exist_ok=True)
     (root / "config/trial.json").write_text(json.dumps(payload))
     (root / "config/research_reset.json").write_text(json.dumps({"enabled": True, "registered_trials": [CAMPAIGN],
-                                                                 "paused_work": list(paused)}))
+                                                                 "paused_work": list(paused),
+                                                                 "holdout_start": POLICY_HOLDOUT[0],
+                                                                 "holdout_end": POLICY_HOLDOUT[1]}))
     state_path = root / f"artifacts/{CAMPAIGN}/campaign_state.json"
     trial.register_campaign(state_path, payload)
     manifest = write_inputs(root / "inputs", frames or inputs(), payload, **declarations)
@@ -876,29 +882,32 @@ def test_a_plain_volume_column_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("frame", "row"),
+    ("frame", "row", "match"),
     [
-        ("prices", ("S001", "2026-09-10", 50.0, 1e6, 50.0)),
-        ("prices", ("S001", "2026-01-02", 50.0, 1e6, 50.0)),
-        ("prices", ("S001", "2014-12-31", 50.0, 1e6, 50.0)),
-        ("benchmark", ("SPY", "2026-10-01", 300.0)),
-        ("filings", ("H1", "1001", "8-K", "2.02", "2026-10-28T07:30:00-04:00", "2026-10-28")),
-        ("filings", ("H2", "1001", "8-K", "2.02", "2026-01-05T07:30:00-05:00", "2026-01-05")),
-        ("filings", ("H3", "1001", "8-K", "5.02", "2016-03-01T07:30:00-05:00", "2026-10-01")),
-        ("filings", ("H4", "1001", "8-K", "2.02", "2018-12-31T21:30:00-05:00", "2018-12-31")),  # 2019 in UTC
-        ("securities", ("S099", "T099", "1099", "Domestic Common Stock", "NYSE", "sector1", "2026-09-15", "")),
-        ("securities", ("S098", "T098", "1098", "Domestic Common Stock", "NYSE", "sector1", "2012-01-03", "2026-10-01")),
-        ("market_caps", ("S001", "2026-09-10", 1e9)),
+        ("prices", ("S001", "2026-09-10", 50.0, 1e6, 50.0), "research holdout"),
+        ("prices", ("S001", "2026-01-02", 50.0, 1e6, 50.0), "outside development window"),
+        ("prices", ("S001", "2014-12-31", 50.0, 1e6, 50.0), "outside development window"),
+        ("benchmark", ("SPY", "2026-10-01", 300.0), "research holdout"),
+        ("filings", ("H1", "1001", "8-K", "2.02", "2026-10-28T07:30:00-04:00", "2026-10-28"), "research holdout"),
+        ("filings", ("H2", "1001", "8-K", "2.02", "2026-01-05T07:30:00-05:00", "2026-01-05"), "outside development window"),
+        ("filings", ("H3", "1001", "8-K", "5.02", "2016-03-01T07:30:00-05:00", "2026-10-01"), "research holdout"),
+        ("filings", ("H4", "1001", "8-K", "2.02", "2018-12-31T21:30:00-05:00", "2018-12-31"),  # 2019 in UTC
+         "outside development window"),
+        ("securities", ("S099", "T099", "1099", "Domestic Common Stock", "NYSE", "sector1", "2026-09-15", ""),
+         "research holdout"),
+        ("securities", ("S098", "T098", "1098", "Domestic Common Stock", "NYSE", "sector1", "2012-01-03", "2026-10-01"),
+         "research holdout"),
+        ("market_caps", ("S001", "2026-09-10", 1e9), "research holdout"),
     ],
 )
-def test_holdout_and_2026_rows_are_refused_at_every_stage(tmp_path, frame, row):
+def test_holdout_and_2026_rows_are_refused_at_every_stage(tmp_path, frame, row, match):
     frames = inputs()
     if frame == "market_caps":
         frames["market_caps"] = pd.DataFrame(dict(security_id=["S001"], session=[CAL.sessions[5]], market_cap=[1e9]))
     frames[frame] = pd.concat([frames[frame], pd.DataFrame([row], columns=frames[frame].columns)], ignore_index=True)
     state_path, manifest = _register(tmp_path, frames=frames)
     for mode in ("support-audit", "preflight", "fit"):
-        with pytest.raises(ValueError, match="outside development window"):
+        with pytest.raises(ValueError, match=match):
             _run(tmp_path, mode, manifest)
     assert json.loads(state_path.read_text())["trials"] == [] and not (tmp_path / "artifacts/out").exists()
 
@@ -1004,7 +1013,9 @@ def test_output_directories_that_could_touch_the_running_bot_or_git_are_refused(
 
 def test_cli_validates_the_example_contract(tmp_path):
     (tmp_path / "config").mkdir()
-    (tmp_path / "config/research_reset.json").write_text(json.dumps({"registered_trials": [], "paused_work": []}))
+    (tmp_path / "config/research_reset.json").write_text(json.dumps({"registered_trials": [], "paused_work": [],
+                                                                     "holdout_start": POLICY_HOLDOUT[0],
+                                                                     "holdout_end": POLICY_HOLDOUT[1]}))
     code = trial.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--output-dir",
                        str(tmp_path / "artifacts/v"), "--validate-contract"])
     assert code == 0 and (tmp_path / "artifacts/v/contract_validation.json").is_file()
