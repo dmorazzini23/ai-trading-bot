@@ -20107,6 +20107,10 @@ class ExecutionEngine:
             "account_snapshot": getattr(self, "_cycle_account", None),
             "time_in_force": resolved_tif,
         }
+        if not closing_position:
+            # An opening order goes out at the caller's limit unless a check
+            # below sets another; a closing order keeps the price_hint read-back.
+            precheck_order["limit_price"] = limit_price
         expected_edge_hint = self._coerce_finite_float(
             kwargs.get("expected_net_edge_bps")
         )
