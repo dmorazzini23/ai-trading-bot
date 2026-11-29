@@ -346,3 +346,150 @@ def test_execute_order_closing_exit_reaches_broker_at_price_hint(monkeypatch):
     )
 
     assert float(_sent(engine).limit_price) == pytest.approx(245.18)
+
+
+# --- An opening limit is never sent worse than the far touch -------------
+
+_CLAMP_BID = 246.26
+_CLAMP_ASK = 246.40
+
+
+def _clamp_quote() -> dict[str, Any]:
+    from datetime import UTC, datetime
+
+    return {
+        "bid": _CLAMP_BID,
+        "ask": _CLAMP_ASK,
+        "ts": datetime.now(UTC),
+        "provider": "alpaca",
+    }
+
+
+def _isolate_clamp(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the router and the fill-probability action out of the way so the
+    # limit that reaches the clamp is the caller's.
+    monkeypatch.setenv("AI_TRADING_EXECUTION_SMART_ROUTER_ENABLED", "0")
+    monkeypatch.setattr(
+        engine,
+        "_estimate_passive_fill_probability",
+        lambda **_kwargs: (0.99, {}),
+    )
+
+
+def _clamp_messages(caplog: pytest.LogCaptureFixture) -> list[Any]:
+    return [r for r in caplog.records if r.msg == "OPENING_LIMIT_CLAMPED_TO_FAR_TOUCH"]
+
+
+def test_opening_buy_limit_above_the_ask_is_lowered_to_the_ask(monkeypatch, caplog):
+    engine = _make_engine(monkeypatch)
+    _isolate_clamp(engine, monkeypatch)
+    caplog.set_level("WARNING", logger="ai_trading.execution.live_trading")
+
+    engine.execute_order(
+        "AMZN",
+        "buy",
+        1,
+        order_type="limit",
+        limit_price=246.60,
+        price_hint=_CLAMP_ASK,
+        time_in_force="day",
+        client_order_id="clamp-buy-1",
+        quote=_clamp_quote(),
+    )
+
+    assert float(_sent(engine).limit_price) == pytest.approx(_CLAMP_ASK)
+    clamps = _clamp_messages(caplog)
+    assert len(clamps) == 1
+    assert clamps[0].limit_before == pytest.approx(246.60)
+    assert clamps[0].limit_after == pytest.approx(_CLAMP_ASK)
+    assert clamps[0].far_touch == "ask"
+
+
+def test_opening_short_limit_below_the_bid_is_raised_to_the_bid(monkeypatch, caplog):
+    engine = _make_engine(monkeypatch)
+    _isolate_clamp(engine, monkeypatch)
+    caplog.set_level("WARNING", logger="ai_trading.execution.live_trading")
+
+    engine.execute_order(
+        "AMZN",
+        "sell",
+        1,
+        order_type="limit",
+        limit_price=246.05,
+        price_hint=_CLAMP_BID,
+        time_in_force="day",
+        client_order_id="clamp-short-1",
+        quote=_clamp_quote(),
+    )
+
+    request = _sent(engine)
+    assert request.side == OrderSide.SELL
+    assert float(request.limit_price) == pytest.approx(_CLAMP_BID)
+    assert [r.far_touch for r in _clamp_messages(caplog)] == ["bid"]
+
+
+def test_opening_limit_with_no_known_quote_is_left_alone(monkeypatch, caplog):
+    engine = _make_engine(monkeypatch)
+    _isolate_clamp(engine, monkeypatch)
+    caplog.set_level("WARNING", logger="ai_trading.execution.live_trading")
+
+    engine.execute_order(
+        "AMZN",
+        "buy",
+        1,
+        order_type="limit",
+        limit_price=246.60,
+        price_hint=_CLAMP_ASK,
+        time_in_force="day",
+        client_order_id="clamp-noquote-1",
+    )
+
+    assert float(_sent(engine).limit_price) == pytest.approx(246.60)
+    assert _clamp_messages(caplog) == []
+
+
+def test_closing_order_is_not_clamped(monkeypatch, caplog):
+    # A closing sell whose price is below the bid goes out exactly as today
+    # (at its price_hint), not raised to the bid.
+    engine = _make_engine(monkeypatch)
+    _isolate_clamp(engine, monkeypatch)
+    caplog.set_level("WARNING", logger="ai_trading.execution.live_trading")
+
+    engine.execute_order(
+        "AMZN",
+        "sell",
+        1,
+        price=246.05,
+        price_hint=246.10,
+        closing_position=True,
+        reduce_only=True,
+        client_order_id="clamp-close-1",
+        quote=_clamp_quote(),
+    )
+
+    assert float(_sent(engine).limit_price) == pytest.approx(246.10)
+    assert _clamp_messages(caplog) == []
+
+
+def test_passive_bid_below_the_ask_is_left_alone(monkeypatch, caplog):
+    engine = _make_engine(monkeypatch)
+    caplog.set_level("WARNING", logger="ai_trading.execution.live_trading")
+
+    engine.execute_order(
+        "AMZN",
+        "buy",
+        1,
+        order_type="limit",
+        limit_price=_CLAMP_BID,
+        price=246.31,
+        price_hint=_CLAMP_ASK,
+        time_in_force="day",
+        client_order_id="clamp-passive-1",
+        quote=_clamp_quote(),
+        annotations={"paper_sampling": True, "paper_sampling_policy": "passive_only"},
+    )
+
+    request = _sent(engine)
+    assert float(request.limit_price) == pytest.approx(_CLAMP_BID)
+    assert request.time_in_force == TimeInForce.DAY
+    assert _clamp_messages(caplog) == []

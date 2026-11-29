@@ -514,6 +514,12 @@ low fill-probability IOC or market conversion skip it and log
 `PAPER_SAMPLING_PASSIVE_ROUTER_SKIPPED`. A low fill-probability skip still
 skips it.
 
+Any opening limit is sent no worse than the known far touch: a buy above a
+positive ask goes out at the ask and a short sale below a positive bid at the
+bid (`OPENING_LIMIT_CLAMPED_TO_FAR_TOUCH`, for example after the degraded-feed
+widen). With no known quote the limit is left alone; closing orders are not
+clamped.
+
 Bounded passive repricing is opt-in with
 `AI_TRADING_PAPER_SAMPLING_PASSIVE_REPRICE_ENABLED=1`. It applies only to
 locally verified diagnostic entries with a correlation ID and reservation

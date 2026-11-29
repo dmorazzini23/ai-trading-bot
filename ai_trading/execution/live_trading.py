@@ -23218,6 +23218,39 @@ class ExecutionEngine:
                 },
             )
 
+        # The opening limit is settled; it is never sent worse than the known
+        # far touch (a buy above the ask, a short sale below the bid), whatever
+        # adjustment above produced it. Closing orders are not clamped.
+        if not closing_position and order_type_normalized == "limit":
+            opening_buy = mapped_side in {"buy", "cover"}
+            far_touch = ask_val if opening_buy else bid_val
+            limit_before_clamp = _safe_float(resolved_limit_price)
+            if (
+                far_touch is not None
+                and far_touch > 0.0
+                and limit_before_clamp is not None
+                and (
+                    limit_before_clamp > far_touch
+                    if opening_buy
+                    else limit_before_clamp < far_touch
+                )
+            ):
+                logger.warning(
+                    "OPENING_LIMIT_CLAMPED_TO_FAR_TOUCH",
+                    extra={
+                        "symbol": symbol,
+                        "side": mapped_side,
+                        "limit_before": limit_before_clamp,
+                        "limit_after": float(far_touch),
+                        "far_touch": "ask" if opening_buy else "bid",
+                        "client_order_id": client_order_id,
+                    },
+                )
+                resolved_limit_price = float(far_touch)
+                price_for_limit = float(far_touch)
+                if "price" in order_kwargs:
+                    order_kwargs["price"] = float(far_touch)
+
         if not closing_position and not self._reserve_cycle_intent(
             symbol,
             lifecycle_side,
