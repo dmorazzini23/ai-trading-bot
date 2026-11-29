@@ -528,11 +528,18 @@ quote only when quote-age, spread, retry, cooldown, session, near-close,
 notional, risk, and OMS checks pass. The replacement uses a deterministic child
 client-order ID, remains a DAY limit, and never crosses the spread. It is
 posted only after the broker reports the cancel final, for the unfilled
-remainder only, and never for a parent that filled during the cancel. A
-re-posted bid passes the same halt, safe-mode, circuit-breaker, kill-switch,
-drawdown-breaker and account-limit checks as a first entry, after the cancel;
-a halt or limit cancels the resting bid without re-posting it
-(`PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED`, with the `gate`). A
+remainder only, and never for a parent that filled during the cancel. After
+the cancel, a re-post passes the worker's halt state and the same safe-mode,
+circuit-breaker, kill-switch, drawdown-breaker and account-limit checks as a
+first entry, and, unlike a first entry, is blocked when the cycle has no usable
+account reading; a block ends the chain at the cancel
+(`PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED`, with the `gate`, for example
+`worker_halt` or `account_reading_unavailable`). A resting bid is cancelled by
+its 45 s timeout check at the start of a cycle, so after a halt it can rest for
+about one cycle (two if posted late in a cycle) and is then not re-posted. The
+price collar and buying power are not re-checked: a re-post is priced at the
+current bid within the sampling spread limit, and a buying-power shortfall is a
+broker rejection that ends the chain. A
 diagnostic entry gives its daily slot back when it ends with nothing filled:
 the submit fails, or the broker later reports it cancelled, expired or
 rejected with zero fill and no replacement follows
