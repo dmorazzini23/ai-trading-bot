@@ -3741,7 +3741,23 @@ class ExecutionEngine:
             "decision_spread_bps": quote_decision.spread_bps,
             "limit_price": quote_decision.limit_price,
         }
-        self._record_runtime_order_event(event_payload)
+        # After a restart only this row keeps the parent's slot while the
+        # replacement may be live, so no replacement goes out without it.
+        if self._record_runtime_order_event(event_payload) is False:
+            logger.warning(
+                "PAPER_SAMPLING_PASSIVE_REPRICE_PLAN_NOT_DURABLE",
+                extra={
+                    "symbol": symbol,
+                    "order_id": order_id,
+                    "replacement_client_order_id": child_client_order_id,
+                },
+            )
+            return {
+                "action_taken": True,
+                "replaced": False,
+                "action": "cancel",
+                "reason": "reprice_plan_not_durable",
+            }
         try:
             replacement = self._submit_order_to_alpaca(replacement_payload)
         except LIVE_TRADING_FALLBACK_EXC as exc:
@@ -16333,8 +16349,11 @@ class ExecutionEngine:
         default_relative: str,
         payload: Mapping[str, Any],
         failure_log: str,
-    ) -> None:
-        """Append one JSON payload to the configured runtime artifact path."""
+    ) -> bool:
+        """Append one JSON payload to the configured runtime artifact path.
+
+        Returns whether the row was written; most callers ignore it.
+        """
 
         configured_path = str(_runtime_env(env_key, default_relative) or default_relative)
         target_path = resolve_runtime_artifact_path(
@@ -16354,16 +16373,21 @@ class ExecutionEngine:
                 failure_log,
                 extra={"path": str(target_path), "error": str(exc)},
             )
+            return False
+        return True
 
-    def _record_runtime_order_event(self, payload: Mapping[str, Any]) -> None:
-        """Persist canonical runtime order event diagnostics."""
+    def _record_runtime_order_event(self, payload: Mapping[str, Any]) -> bool:
+        """Persist canonical runtime order event diagnostics.
+
+        Returns False only when the row was due and could not be written.
+        """
 
         if not self._runtime_exec_event_persistence_enabled():
-            return
+            return True
         row = dict(payload)
         row.setdefault("account_id", getattr(self, "_evidence_account_id", None))
         row.setdefault("trading_mode", str(getattr(self, "execution_mode", "") or "").lower())
-        self._append_runtime_jsonl(
+        return self._append_runtime_jsonl(
             env_key="AI_TRADING_ORDER_EVENTS_PATH",
             default_relative="runtime/order_events.jsonl",
             payload=row,
