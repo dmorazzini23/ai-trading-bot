@@ -350,7 +350,7 @@ def test_paper_evidence_review_reports_declared_net_cost_without_validating_cont
         row = {"client_order_id": str(i), "symbol": "AAPL", "side": "sell", "fill_qty": 2, "fill_price": 99, "reference_price": 100,
                "fee_amount": .0198, "fee_currency": "USD", "fee_basis": "per_fill_total", "fee_source": "simulated_notional_bps_v1", "fee_rate_bps": 1}
         simulated.append(row)
-        fills.append({**row, **_declared_row(fee_amount=.02), "fill_id": str(i), "fill_price": 98, "expected_price": 100,
+        fills.append({**row, **_declared_row(fee_amount=.02), "fill_id": str(i), "fill_price": 98, "expected_price": 100, "mid": 100,
                       "ts": f"2026-08-{3 + i % 5:02d}T15:00:00Z", "trading_mode": "paper", "account_id": "test"})
     result = compare_execution_costs({"replay_summary": {"markout_observations": simulated}}, fills, account_id="test")
     assert result["net_cost_validation"] != "validated"
