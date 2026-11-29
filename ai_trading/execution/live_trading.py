@@ -3479,7 +3479,9 @@ class ExecutionEngine:
                     "action": "cancel",
                     "reason": "cancel_status_unknown",
                 }
-            status_text = str(_extract_value(status_info, "status") or "").strip().lower()
+            # alpaca-py returns an OrderStatus enum whose str() is
+            # "OrderStatus.CANCELED"; compare its lowercase value.
+            status_text = _normalize_status(_extract_value(status_info, "status")) or ""
             if status_text in terminal_statuses:
                 break
             time.sleep(0.25)
@@ -3517,7 +3519,9 @@ class ExecutionEngine:
             0,
         )
         remaining_qty = max(requested_qty - filled_qty, 0)
-        if remaining_qty <= 0:
+        # A parent that filled during the cancel is never replaced, even when
+        # the broker payload carries no filled quantity (no double entry).
+        if status_text == "filled" or remaining_qty <= 0:
             return {
                 "action_taken": True,
                 "replaced": False,

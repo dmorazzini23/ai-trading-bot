@@ -520,7 +520,9 @@ locally verified diagnostic entries with a correlation ID and reservation
 token. A stale order may be canceled and replaced at the current best passive
 quote only when quote-age, spread, retry, cooldown, session, near-close,
 notional, risk, and OMS checks pass. The replacement uses a deterministic child
-client-order ID, remains a DAY limit, and never crosses the spread. Live mode,
+client-order ID, remains a DAY limit, and never crosses the spread. It is
+posted only after the broker reports the cancel final, for the unfilled
+remainder only, and never for a parent that filled during the cancel. Live mode,
 ungoverned symbols, missing metadata, stale or locked quotes, exhausted retries,
 and the end-of-day window fail closed to cancellation.
 
