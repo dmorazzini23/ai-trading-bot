@@ -1543,7 +1543,7 @@ def _extract_api_error_metadata(err: BaseException | None) -> dict[str, Any]:
     return {key: value for key, value in metadata.items() if value not in (None, "")}
 
 
-def _eod_exit_evidence_labels(metadata: Any) -> dict[str, Any]:
+def _eod_exit_stamped_labels(metadata: Any) -> dict[str, Any]:
     """Return the paper rule sampling labels an EOD exit's caller stamped."""
 
     if not isinstance(metadata, Mapping):
@@ -23239,7 +23239,7 @@ class ExecutionEngine:
                 if isinstance(metadata_raw, Mapping) else None,
                 decision_ts_basis=(str(metadata_raw.get("decision_ts_basis") or "").strip() or None)
                 if isinstance(metadata_raw, Mapping) else None,
-                evidence_labels=_eod_exit_evidence_labels(metadata_raw),
+                evidence_labels=_eod_exit_stamped_labels(metadata_raw),
                 strategy_id=(str(metadata_raw.get("strategy_id") or "").strip() or None)
                 if isinstance(metadata_raw, Mapping) else None,
                 session_regime=(
@@ -24259,7 +24259,7 @@ class ExecutionEngine:
                 "submit_price_reference": None, "benchmark": {},
                 "fees": None, "total_fee_verified": False,
                 "is_bps": None, "spread_paid_bps": None, "fill_latency_ms": None,
-                **_eod_exit_evidence_labels(metadata_raw),
+                **_eod_exit_stamped_labels(metadata_raw),
             }
             try:
                 tca_path = resolve_runtime_artifact_path(
@@ -36042,6 +36042,23 @@ class LiveTradingExecutionEngine(ExecutionEngine):
                 )
 
         return (open_orders_list, positions_list)
+
+    def refresh_broker_snapshot_read_only(self) -> BrokerSyncResult | None:
+        """Re-read open orders and positions into the engine cache, nothing more.
+
+        Unlike :meth:`synchronize_broker_state` this runs no intent
+        reconciliation and no exposure normalization, so it never submits or
+        cancels an order. Returns ``None`` when either broker read failed.
+        """
+
+        open_orders, positions = self._fetch_broker_state()
+        if (
+            getattr(self, "_broker_open_orders_unknown", True)
+            or getattr(self, "_broker_positions_unknown", True)
+            or not getattr(self, "_broker_positions_read", False)
+        ):
+            return None
+        return self._update_broker_snapshot(open_orders, positions)
 
     def synchronize_broker_state(self) -> BrokerSyncResult:
         """Refresh and return broker state snapshot."""

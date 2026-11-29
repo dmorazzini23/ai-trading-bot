@@ -148,6 +148,7 @@ def rule_paper_sampling_allowed(cfg: Any) -> bool:
 
 # Labels for a record made while paper rule sampling is allowed: research-only
 # evidence with no model, runtime, promotion or real-money authority.
+# Keep in step with the literal copies in netting_symbol_cycle.py, submit_runtime.py and decision_log.py.
 RULE_PAPER_SAMPLING_EVIDENCE: Mapping[str, Any] = MappingProxyType(
     {
         "evidence_partition": "rule_paper_sampling",

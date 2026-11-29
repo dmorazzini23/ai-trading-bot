@@ -2118,6 +2118,7 @@ def run_cycle() -> None:
                 if post_sync_enabled and cfg is not None:
                     try:
                         from ai_trading.core.bot_engine import BotState, get_ctx
+                        from ai_trading.core.execution_flow import check_eod_positions_after_close
                         from ai_trading.core.runtime import build_runtime, enhance_runtime_with_context
                     except MAIN_FALLBACK_EXC:
                         if _should_emit_info_log(
@@ -2221,6 +2222,9 @@ def run_cycle() -> None:
                                     getattr(engine_obj, "trading_client", None),
                                     getattr(runtime_obj, "api", None),
                                 )
+                            # Cycles stop at the close, so the EOD finalizer never
+                            # sees a position that was left open: check it here.
+                            check_eod_positions_after_close(runtime_obj)
                         except MAIN_FALLBACK_EXC:
                             if _should_emit_info_log(
                                 "MARKET_CLOSED_BROKER_SYNC_FAILED",
