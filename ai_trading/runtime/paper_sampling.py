@@ -937,23 +937,29 @@ def release_paper_sampling_order(
     consumes_daily_slot: bool = True,
     role: str | None = None,
     reservation_token: str | None = None,
-) -> None:
-    """Release a diagnostic paper-sampling slot when submit is not accepted."""
+) -> bool:
+    """Release a diagnostic paper-sampling slot that ended without a fill.
+
+    With ``reservation_token`` the release is idempotent: a token that is no
+    longer reserved (already released) changes nothing, and a reservation
+    marked filled (``mark_paper_sampling_reservation_filled``) is kept.
+    Returns whether a slot was released.
+    """
 
     active, _ = _is_paper_sampling_active(cfg)
     if not active:
-        return
+        return False
     today = _today_key(now)
     symbol_key = str(symbol).strip().upper()
     side_key = str(side).strip().lower()
     role_key = _sampling_role(role, consumes_daily_slot=consumes_daily_slot)
     if not symbol_key or not side_key:
-        return
+        return False
     path = _state_path()
     with _STATE_LOCK:
         state = _load_state(path)
         if str(state.get("date") or "") != today:
-            return
+            return False
         reservations = _reservation_rows(state)
         matched_index: int | None = None
         token_key = str(reservation_token or "").strip()
@@ -974,9 +980,14 @@ def release_paper_sampling_order(
                 matched_index = index
                 break
 
+        if matched_index is not None and bool(reservations[matched_index].get("filled")):
+            return False
         if matched_index is None:
+            if token_key:
+                # Already released (or never reserved today): nothing to undo.
+                return False
             if not consumes_daily_slot:
-                return
+                return False
             # Legacy v1 state has no reservation records. Retain its release
             # behavior while all v2 reservations use their original session.
             session = _session_bucket(now)
@@ -995,7 +1006,7 @@ def release_paper_sampling_order(
             )
             state["updated_at"] = datetime.now(UTC).isoformat()
             _write_state(path, state)
-            return
+            return True
 
         reservation = reservations.pop(matched_index)
         reserved_symbol = str(reservation.get("symbol") or symbol_key).strip().upper()
@@ -1084,6 +1095,45 @@ def release_paper_sampling_order(
         state["reservations"] = reservations
         state["updated_at"] = datetime.now(UTC).isoformat()
         _write_state(path, state)
+    return True
+
+
+def mark_paper_sampling_reservation_filled(
+    cfg: Any,
+    *,
+    reservation_token: str | None,
+    now: datetime | None = None,
+) -> bool:
+    """Record that a reserved sampling attempt has a fill, so it keeps its slot.
+
+    A passive replacement chain shares one reservation token; once any order
+    in the chain fills, a later unfilled end of the chain must not release
+    the slot. The mark lives in the persisted reservation row, so it
+    survives a restart the same way the reservation does. Returns whether a
+    reservation was marked.
+    """
+
+    active, _ = _is_paper_sampling_active(cfg)
+    token_key = str(reservation_token or "").strip()
+    if not active or not token_key:
+        return False
+    path = _state_path()
+    with _STATE_LOCK:
+        state = _load_state(path)
+        if str(state.get("date") or "") != _today_key(now):
+            return False
+        reservations = _reservation_rows(state)
+        for row in reservations:
+            if str(row.get("reservation_token") or "") != token_key:
+                continue
+            if bool(row.get("filled")):
+                return False
+            row["filled"] = True
+            state["reservations"] = reservations
+            state["updated_at"] = datetime.now(UTC).isoformat()
+            _write_state(path, state)
+            return True
+    return False
 
 
 __all__ = [
@@ -1091,6 +1141,7 @@ __all__ = [
     "PaperSamplingDecision",
     "RULE_PAPER_SAMPLING_EVIDENCE",
     "evaluate_paper_sampling_order",
+    "mark_paper_sampling_reservation_filled",
     "paper_sampling_deficit_snapshot",
     "paper_sampling_reservation_symbols",
     "qualified_strategy_available",

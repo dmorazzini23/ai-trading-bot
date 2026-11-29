@@ -41,7 +41,11 @@ from ai_trading.config import EXECUTION_MODE, SAFE_MODE_ALLOW_PAPER, get_trading
 from ai_trading.broker.adapters import build_broker_adapter, list_alpaca_orders
 from ai_trading.runtime.atomic_io import atomic_write_text
 from ai_trading.runtime.live_canary import evaluate_launch_profile_order
-from ai_trading.runtime.paper_sampling import RULE_PAPER_SAMPLING_EVIDENCE
+from ai_trading.runtime.paper_sampling import (
+    RULE_PAPER_SAMPLING_EVIDENCE,
+    mark_paper_sampling_reservation_filled,
+    release_paper_sampling_order,
+)
 from ai_trading.runtime.regime_entry_throttle import evaluate_regime_entry_throttle
 from ai_trading.execution.guards import (
     can_execute,
@@ -3327,6 +3331,71 @@ class ExecutionEngine:
             "client_order_id": client_order_id or None,
         }
 
+    def _release_unfilled_paper_sampling_slot(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        status: Any,
+        filled_qty: float,
+        order_id: str | None,
+    ) -> bool:
+        """Release the daily slot of a passive sampling entry that ended unfilled.
+
+        Called for a broker-reported terminal state of an order the pending
+        store still tracks. A parent the passive reprice replaced has already
+        left the store, so its replacement inherits the reservation and the
+        chain releases at most once, when its last order ends unfilled. A
+        chain with any fill keeps its slot (the reservation is marked filled),
+        and releasing an already released token changes nothing.
+        """
+
+        if not _safe_bool(entry.get("paper_sampling")):
+            return False
+        policy = str(entry.get("paper_sampling_policy") or "").strip().lower()
+        token = str(entry.get("paper_sampling_reservation_token") or "").strip()
+        status_token = _normalize_status(status) or ""
+        if (
+            policy != "passive_only"
+            or not token
+            or status_token not in {"canceled", "cancelled", "expired", "rejected", "done_for_day"}
+            or filled_qty > 0.0
+        ):
+            return False
+        symbol = str(entry.get("symbol") or "").strip().upper()
+        side = self._normalized_order_side(entry.get("side")) or "buy"
+        try:
+            released = release_paper_sampling_order(
+                _runtime_trading_config(),
+                symbol=symbol,
+                side=side,
+                reservation_token=token,
+            )
+        except OSError as exc:
+            logger.warning(
+                "PAPER_SAMPLING_SLOT_RELEASE_FAILED",
+                extra={
+                    "symbol": symbol,
+                    "order_id": order_id,
+                    "status": status_token,
+                    "error": str(exc),
+                },
+            )
+            return False
+        if released:
+            logger.info(
+                "PAPER_SAMPLING_SLOT_RELEASED",
+                extra={
+                    "symbol": symbol,
+                    "side": side,
+                    "order_id": order_id,
+                    "client_order_id": entry.get("client_order_id"),
+                    "root_client_order_id": entry.get("root_client_order_id"),
+                    "status": status_token,
+                    "reason": "terminal_unfilled",
+                },
+            )
+        return released
+
     def _paper_sampling_passive_reprice_manages_order(self, order: Any) -> bool:
         """Return whether passive sampling policy owns this broker-open order."""
 
@@ -3519,6 +3588,26 @@ class ExecutionEngine:
             0,
         )
         remaining_qty = max(requested_qty - filled_qty, 0)
+        if filled_qty > 0 or status_text == "filled":
+            # The attempt has a fill, so its slot is kept even if a
+            # replacement for the remainder later ends unfilled.
+            try:
+                mark_paper_sampling_reservation_filled(
+                    _runtime_trading_config(),
+                    reservation_token=context.get("paper_sampling_reservation_token"),
+                )
+            except OSError as exc:
+                logger.warning(
+                    "PAPER_SAMPLING_FILL_MARK_FAILED",
+                    extra={"symbol": symbol, "order_id": order_id, "error": str(exc)},
+                )
+                if status_text != "filled" and remaining_qty > 0:
+                    return {
+                        "action_taken": True,
+                        "replaced": False,
+                        "action": "cancel",
+                        "reason": "fill_mark_failed",
+                    }
         # A parent that filled during the cancel is never replaced, even when
         # the broker payload carries no filled quantity (no double entry).
         if status_text == "filled" or remaining_qty <= 0:
@@ -35280,6 +35369,9 @@ class ExecutionEngine:
             )
             checked += 1
             refreshed: Any | None = None
+            # A terminal state this loop synthesises for an order the broker
+            # no longer finds is not a broker-reported outcome.
+            synthesized_terminal = False
             if ref_order_id in open_refs:
                 refreshed = open_orders_by_ref.get(ref_order_id)
             if refreshed is None and ref_client_id and ref_client_id in open_refs:
@@ -35330,6 +35422,7 @@ class ExecutionEngine:
                             )
                         else:
                             lookup_stale_terminalized += 1
+                            synthesized_terminal = True
                             refreshed = {
                                 "id": ref_order_id,
                                 "client_order_id": ref_client_id,
@@ -35379,6 +35472,7 @@ class ExecutionEngine:
                                 and pending_age_s >= stale_lookup_terminalize_s
                             ):
                                 lookup_stale_terminalized += 1
+                                synthesized_terminal = True
                                 refreshed = {
                                     "id": ref_order_id,
                                     "client_order_id": ref_client_id,
@@ -35761,6 +35855,13 @@ class ExecutionEngine:
                         or None,
                     )
 
+                if not synthesized_terminal:
+                    self._release_unfilled_paper_sampling_slot(
+                        entry,
+                        status=refreshed_status,
+                        filled_qty=float(max(float(refreshed_filled_qty or 0.0), 0.0)),
+                        order_id=resolved_order_id,
+                    )
                 store.pop(key, None)
                 if resolved_order_id != key:
                     store.pop(resolved_order_id, None)

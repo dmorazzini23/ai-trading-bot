@@ -522,7 +522,12 @@ quote only when quote-age, spread, retry, cooldown, session, near-close,
 notional, risk, and OMS checks pass. The replacement uses a deterministic child
 client-order ID, remains a DAY limit, and never crosses the spread. It is
 posted only after the broker reports the cancel final, for the unfilled
-remainder only, and never for a parent that filled during the cancel. Live mode,
+remainder only, and never for a parent that filled during the cancel. A
+diagnostic entry gives its daily slot back when it ends with nothing filled:
+the submit fails, or the broker later reports it cancelled, expired or
+rejected with zero fill and no replacement follows
+(`PAPER_SAMPLING_SLOT_RELEASED`). A replacement chain holds one slot, any fill
+in the chain keeps it, and an order the broker no longer finds keeps it. Live mode,
 ungoverned symbols, missing metadata, stale or locked quotes, exhausted retries,
 and the end-of-day window fail closed to cancellation.
 
