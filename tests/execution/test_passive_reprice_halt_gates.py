@@ -3,9 +3,11 @@
 The passive-reprice manager cancels a stale paper-sampling bid and posts a
 replacement at the current bid. A replacement is a new opening bid, so after
 the parent's cancel is final it must pass the checks every first entry
-passes: the halt and safe-mode guard, the engine's circuit breaker, the kill
-switch, the drawdown breaker and the account loss limits (intraday drawdown,
-daily loss fraction, daily loss in dollars). When one blocks, nothing is
+passes: the worker's halt state, the halt and safe-mode guard, the engine's
+circuit breaker, the kill switch, the drawdown breaker and the account loss
+limits (intraday drawdown, daily loss fraction, daily loss in dollars), and,
+unlike a first entry, it is blocked without a usable account reading. When
+one blocks, nothing is
 planned or sent, the cancel still happens, one
 ``PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED`` warning names the gate, and the
 unfilled parent ends the chain and gives its daily slot back. These tests
@@ -266,24 +268,32 @@ def test_nothing_blocking_posts_the_replacement_at_the_current_bid(
     assert list(g.engine._pending_orders) == ["sampling-order-pr1"]
 
 
-def test_missing_cycle_account_reading_leaves_the_limits_unenforced_as_for_a_first_entry(
-    monkeypatch, tmp_path, caplog
+@pytest.mark.parametrize(
+    "account",
+    [
+        pytest.param(None, id="no-reading"),
+        pytest.param(SimpleNamespace(equity=None, last_equity="10000"), id="no-equity"),
+        pytest.param(SimpleNamespace(equity="0", last_equity="10000"), id="zero-equity"),
+        pytest.param(SimpleNamespace(equity="10000", last_equity=None), id="no-prior-close"),
+    ],
+)
+@pytest.mark.parametrize("limits", [_LIMITS, {}], ids=["limits-on", "limits-off"])
+def test_no_usable_account_reading_blocks_the_replacement(
+    monkeypatch, tmp_path, caplog, account, limits
 ):
-    # A first entry whose account read failed is not held by these limits
-    # (``PRETRADE_RISK_METRIC_UNAVAILABLE``); a replacement is treated alike.
-    g = _gated(monkeypatch, tmp_path, **_LIMITS)
-    g.engine._cycle_account = None
+    # A first entry whose account read failed is not held by the limits
+    # (``PRETRADE_RISK_METRIC_UNAVAILABLE``); a replacement fails closed.
+    g = _gated(monkeypatch, tmp_path, **limits)
+    g.engine._cycle_account = account
     monkeypatch.setattr(pretrade, "_UNAVAILABLE_RISK_METRICS_LOGGED", set())
     caplog.set_level(logging.INFO)
 
-    assert g.engine._apply_pending_new_timeout_policy() is True
+    blocked = _assert_blocked_at_the_cancel(g, caplog, "account_reading_unavailable")
 
-    assert g.submitted == [_EXPECTED_REPLACEMENT]
-    assert _blocked(caplog) == []
-    unavailable = [
-        r.metric for r in caplog.records if r.msg.startswith("PRETRADE_RISK_METRIC_UNAVAILABLE")
-    ]
-    assert unavailable == ["drawdown", "daily_loss_pct", "daily_loss_abs"]
+    assert blocked[0].detail is None
+    assert [
+        r for r in caplog.records if r.msg.startswith("PRETRADE_RISK_METRIC_UNAVAILABLE")
+    ] == []
 
 
 def test_a_halt_does_not_stop_the_cancel_of_the_resting_bid(monkeypatch, tmp_path, caplog):

@@ -3562,8 +3562,10 @@ class ExecutionEngine:
         sampling entry passes, through the same functions: the halt and safe
         mode guard, the engine's circuit breaker, the kill switch, the
         drawdown breaker and the account loss limits. The account limits judge
-        the cycle's account reading; with none they are not enforced, as for a
-        first entry whose account read failed.
+        the cycle's account reading. Unlike a first entry, whose limits go
+        unenforced when its account read fails, a replacement with no usable
+        reading (no account, or no daily loss or drawdown figure from it) is
+        blocked.
 
         The worker's halt state comes first: ``execute_run_all_trades_cycle``
         hands the worker's ``(halt_trading, halt_reason)`` to the engine for
@@ -3593,6 +3595,8 @@ class ExecutionEngine:
             self._get_account_snapshot(),
             now=datetime.now(UTC),
         )
+        if any(value is None for value in account_risk.values()):
+            return "account_reading_unavailable", None
         decision = account_loss_limit_block(
             cfg=cfg,
             ledger=None,
