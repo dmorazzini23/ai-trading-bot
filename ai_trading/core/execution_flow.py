@@ -1060,6 +1060,10 @@ def _eod_alert_open_positions(
         f"ALERT_EOD_FLATTEN_INCOMPLETE | stage={stage}",
         severity="error",
         details={
+            # Plain strings first: the journal alert poller forwards only
+            # scalar fields, and only the first few, to the operator.
+            "open_positions": ", ".join(f"{entry['symbol']}:{entry['qty']}" for entry in fresh),
+            "reasons": ", ".join(sorted({str(entry.get("reason", "")) for entry in fresh})),
             "stage": stage,
             "session_date": session_date,
             "seconds_to_close": round(seconds_to_close, 1) if seconds_to_close is not None else None,
@@ -1327,10 +1331,12 @@ def check_eod_positions_after_close(runtime: Any) -> None:
 
     from ai_trading.utils.market_calendar import is_trading_day
 
-    in_window, context = _should_trigger_eod_flatten()
+    # One clock reading decides both "after the close" and which day that is.
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+    in_window, context = _should_trigger_eod_flatten(now_et)
     if in_window or context.get("reason") != "after_close":
         return
-    session_day = datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
+    session_day = now_et.date()
     checked = getattr(runtime, "_eod_post_close_checked", None)
     if not isinstance(checked, set):
         checked = set()

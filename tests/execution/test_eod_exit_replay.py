@@ -874,6 +874,17 @@ def test_h3_rejected_close_with_no_later_run_in_the_window_alerts_after_close(re
     assert (event, severity) == (_AFTER_CLOSE_ALERT, "error")
     assert details["symbols"] == ["AAPL:30"]
     assert details["positions"][0]["reason"] == "open_after_close"
+    # The journal alert poller forwards only scalar fields, and only the first
+    # six; the operator must still see which symbols are open.
+    from ai_trading.monitoring import journal_alerts
+
+    forwarded = journal_alerts._error_event(
+        "ERROR", "ai_trading.monitoring.alerts", event, details, datetime(2026, 11, 30, 21, 0, tzinfo=UTC)
+    )["detail"]
+    assert list(forwarded.items())[:2] == [
+        ("open_positions", "AAPL:30"),
+        ("reasons", "open_after_close"),
+    ]
 
 
 def test_h4_flipped_position_alerts_and_sends_nothing(replay, caplog, alerts):
