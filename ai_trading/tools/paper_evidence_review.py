@@ -94,8 +94,11 @@ def compare_execution_costs(replay: dict[str, Any], fills: list[dict[str, Any]],
     pairs = []
     for identity, actual in observed.items():
         sim = simulated[identity]
-        # The replay reference is the arrival quote mid; the fill row's ``mid`` is
-        # that same quote, while ``expected_price`` is the submitted limit.
+        # The replay reference is the arrival quote mid when the cost record has
+        # one (otherwise a touch price, which then fails this check); the fill
+        # row's ``mid`` is that same quote, while ``expected_price`` is the
+        # submitted limit. Both come from the same submit record, so equality
+        # shows "same order, same arrival benchmark", not independent proof.
         references = [_number(row.get("reference_price")) for row in sim] + [_number(row.get("mid")) for row in actual]
         sides = {row.get("side") for row in [*sim, *actual]}
         symbols = {row.get("symbol") for row in [*sim, *actual]}
