@@ -761,7 +761,13 @@ health payload carries `decision_loop` (`monitored`, `thread_alive`,
 `stall_threshold_seconds`, `seconds_since_progress`, `stalled`, ...) and,
 while stalled, the attention flag `decision_loop_stalled`; neither changes
 `ok`, `status` or the HTTP code. `monitored: false` with `armed: true` means
-the watchdog thread has died: no stall alerts will come until a restart.
+the watchdog thread has died: no stall alerts will come until a restart. A
+death from an exception the check loop does not handle logs
+`ALERT_DECISION_LOOP_WATCHDOG_DIED` at ERROR (with `error_type`) as it ends;
+handled check errors log `DECISION_LOOP_WATCHDOG_CHECK_FAILED` (WARNING) and
+the loop keeps checking. A stall alert counts as sent (`alerts_sent`,
+`alert_number`) only once the send returns; a failed send is retried on the
+next check.
 
 Not alerted: the first threshold period after the loop starts; a hang during
 startup before the loop begins; and a stall that begins less than the

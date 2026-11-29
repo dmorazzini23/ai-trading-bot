@@ -14,6 +14,13 @@ regular NYSE session only, reports a stall:
 * ``DECISION_LOOP_RECOVERED`` (WARNING) once an iteration finishes again;
 * ``decision_loop_stalled`` in the health payload's ``attention_flags``.
 
+A stall alert counts as sent only once ``emit_runtime_alert`` returns: a send
+that raises is retried on the next check, and only one send is in flight at a
+time. The check loop logs ``DECISION_LOOP_WATCHDOG_CHECK_FAILED`` (WARNING) and
+keeps running through the exception types in ``_CHECK_LOOP_FAILURES``; any other
+exception ends the thread with ``ALERT_DECISION_LOOP_WATCHDOG_DIED`` (ERROR) and
+the health view reports ``monitored: false``.
+
 The watchdog is alert-only by design: it never halts trading, writes the kill
 switch or canary rollback flag, cancels orders, or blocks submissions. A loop
 that has stopped cycling cannot act on a halt anyway.
@@ -32,11 +39,14 @@ threshold is 900 s, about 7x the observed worst case.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from exchange_calendars.errors import CalendarError
 
 from ai_trading.exception_family import AI_TRADING_FALLBACK_EXCEPTIONS
 from ai_trading.logging import get_logger
@@ -53,6 +63,18 @@ _MIN_CHECK_SECONDS = 0.01
 STALL_EVENT = "ALERT_DECISION_LOOP_STALLED"
 RECOVERED_EVENT = "DECISION_LOOP_RECOVERED"
 HEALTH_ATTENTION_FLAG = "decision_loop_stalled"
+WATCHDOG_DIED_EVENT = "ALERT_DECISION_LOOP_WATCHDOG_DIED"
+
+# Exceptions the check loop logs and survives. Beyond the shared fallback
+# family: ``exchange_calendars.errors.CalendarError`` (an ``Exception``
+# subclass) is the calendar stack's own error base; the NYSE calendar that
+# ``ai_trading.utils.market_calendar`` loads from pandas_market_calendars is a
+# mirror of the exchange_calendars ``XNYS`` calendar, which raises it (for
+# example ``NoSessionsError`` while building its schedule).
+_CHECK_LOOP_FAILURES: tuple[type[Exception], ...] = (
+    *AI_TRADING_FALLBACK_EXCEPTIONS,
+    CalendarError,
+)
 
 _ET = ZoneInfo("America/New_York")
 
@@ -94,6 +116,11 @@ class _DecisionLoopWatchdog:
         self._stalled_since_at: datetime | None = None
         self._last_alert_mono: float | None = None
         self._alerts_sent = 0
+        # One stall alert send at a time; ``_stall_episode`` ties a finished
+        # send to the stall it was for (bumped whenever a stall begins).
+        self._alert_in_flight = False
+        self._stall_episode = 0
+        self._check_loop_dead = False
         self._session_cache: tuple[date, tuple[datetime, datetime] | None] | None = None
         self._calendar_error_day: date | None = None
         self._stop_event: threading.Event | None = None
@@ -159,7 +186,7 @@ class _DecisionLoopWatchdog:
     def _in_regular_session(self, now_utc: datetime) -> bool:
         try:
             bounds = self._session_bounds(now_utc)
-        except AI_TRADING_FALLBACK_EXCEPTIONS as exc:
+        except _CHECK_LOOP_FAILURES as exc:
             session_day = now_utc.astimezone(_ET).date()
             if self._calendar_error_day != session_day:
                 self._calendar_error_day = session_day
@@ -218,27 +245,43 @@ class _DecisionLoopWatchdog:
         with self._lock:
             if not self._stalled:
                 self._stalled = True
+                self._stall_episode += 1
                 self._stall_baseline_mono = baseline_mono
                 self._stalled_since_at = (
                     self._last_progress_at if progress_mono is not None else None
                 )
+            if self._alert_in_flight:
+                return None
             last_alert = self._last_alert_mono
             due = last_alert is None or (mono_now - last_alert) >= DECISION_LOOP_STALL_REPEAT_SECONDS
             if not due:
                 return None
-            self._last_alert_mono = mono_now
-            self._alerts_sent += 1
+            episode = self._stall_episode
             details: dict[str, Any] = {
                 "seconds_since_progress": round(age_seconds, 1),
                 "threshold_seconds": threshold_s,
                 "last_cycle_index": self._last_cycle_index,
                 "last_progress_ts": _iso(self._last_progress_at) if progress_mono is not None else None,
                 "reason": "no_cycle_since_start" if progress_mono is None else "no_cycle_progress",
-                "alert_number": self._alerts_sent,
+                "alert_number": self._alerts_sent + 1,
                 "repeat_seconds": DECISION_LOOP_STALL_REPEAT_SECONDS,
                 "alert_only": True,
             }
-        emit_runtime_alert(STALL_EVENT, severity="error", details=details)
+            # Set last, so nothing can raise between here and the try below
+            # and leave it set. Recorded as sent only after the send returns.
+            self._alert_in_flight = True
+        sent = False
+        try:
+            emit_runtime_alert(STALL_EVENT, severity="error", details=details)
+            sent = True
+        finally:
+            # A send that raised is not counted, so the next check retries it;
+            # its exception propagates to the caller unchanged.
+            with self._lock:
+                self._alert_in_flight = False
+                if sent and self._stalled and self._stall_episode == episode:
+                    self._last_alert_mono = mono_now
+                    self._alerts_sent += 1
         return details
 
     def snapshot(self, *, mono: float | None = None) -> dict[str, Any]:
@@ -251,8 +294,8 @@ class _DecisionLoopWatchdog:
             baseline = progress_mono if progress_mono is not None else armed_mono
             age_seconds = round(max(0.0, mono_now - baseline), 1) if baseline is not None else None
             return {
-                # Monitored only while armed AND the checking thread is alive.
-                "monitored": armed_mono is not None and thread_alive,
+                # Monitored only while armed AND the checking loop is running.
+                "monitored": armed_mono is not None and thread_alive and not self._check_loop_dead,
                 "armed": armed_mono is not None,
                 "thread_alive": thread_alive,
                 "stalled": bool(self._stalled) and armed_mono is not None,
@@ -266,14 +309,39 @@ class _DecisionLoopWatchdog:
             }
 
     def _run(self, stop_event: threading.Event, check_seconds: float) -> None:
-        while not stop_event.wait(check_seconds):
-            try:
-                self.evaluate()
-            except AI_TRADING_FALLBACK_EXCEPTIONS as exc:
-                logger.warning(
-                    "DECISION_LOOP_WATCHDOG_CHECK_FAILED",
-                    extra={"error": str(exc), "error_type": exc.__class__.__name__},
-                )
+        stopped = False
+        try:
+            while not stop_event.wait(check_seconds):
+                try:
+                    self.evaluate()
+                except _CHECK_LOOP_FAILURES as exc:
+                    logger.warning(
+                        "DECISION_LOOP_WATCHDOG_CHECK_FAILED",
+                        extra={"error": str(exc), "error_type": exc.__class__.__name__},
+                    )
+            stopped = True
+        finally:
+            if not stopped:
+                # An exception outside _CHECK_LOOP_FAILURES is ending the
+                # thread; it still propagates (and reaches threading.excepthook).
+                self._report_check_loop_death()
+
+    def _report_check_loop_death(self) -> None:
+        exc = sys.exc_info()[1]
+        with self._lock:
+            self._check_loop_dead = True
+            armed = self._armed_mono is not None
+        emit_runtime_alert(
+            WATCHDOG_DIED_EVENT,
+            severity="error",
+            details={
+                "error": str(exc) if exc is not None else None,
+                "error_type": exc.__class__.__name__ if exc is not None else None,
+                "armed": armed,
+                "monitored": False,
+                "alert_only": True,
+            },
+        )
 
     def start(
         self,
@@ -288,6 +356,7 @@ class _DecisionLoopWatchdog:
             if self._thread is not None and self._thread.is_alive():
                 return self._thread
             self._arm_locked(mono=_as_mono(None), loop_interval_seconds=loop_interval_seconds)
+            self._check_loop_dead = False
             threshold_s = self._threshold_s
             stop_event = threading.Event()
             thread = threading.Thread(
@@ -387,6 +456,7 @@ __all__ = [
     "HEALTH_ATTENTION_FLAG",
     "RECOVERED_EVENT",
     "STALL_EVENT",
+    "WATCHDOG_DIED_EVENT",
     "check_decision_loop_stall",
     "effective_stall_threshold",
     "get_decision_loop_snapshot",

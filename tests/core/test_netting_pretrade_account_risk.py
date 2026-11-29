@@ -82,6 +82,22 @@ def _cfg(**limits: float) -> SimpleNamespace:
     return SimpleNamespace(**payload)
 
 
+def _patch_bot_engine(
+    monkeypatch: pytest.MonkeyPatch, *, cfg: SimpleNamespace, engine: _Engine, quote: tuple[Any, ...]
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "paper")
+    monkeypatch.setenv("AI_TRADING_DAILY_RISK_BUDGET_ENABLED", "1")
+    monkeypatch.setattr(bot_engine.state, "running", False, raising=False)
+    monkeypatch.setattr(bot_engine.state, "pretrade_rate_limiter", None, raising=False)
+    monkeypatch.setattr(bot_engine.state, "auth_forbidden_cooldowns", {}, raising=False)
+    setattr(bot_engine.state, "_oms_ledger", None)
+    monkeypatch.setattr(bot_engine, "_exec_engine", engine)
+    monkeypatch.setattr(bot_engine, "market_is_open", lambda: True)
+    monkeypatch.setattr(bot_engine, "_kill_switch_active", lambda _cfg: (False, None))
+    monkeypatch.setattr(bot_engine, "_resolve_trading_config", lambda _ctx: cfg)
+    monkeypatch.setattr(bot_engine, "_resolve_order_quote_basis", lambda *_a, **_k: quote)
+
+
 def _run_netting_order(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -91,6 +107,9 @@ def _run_netting_order(
     delta_shares: int = 1,
     current_shares: int = 0,
     get_account: Callable[[], Any] | None = None,
+    urgent_exit: bool = False,
+    protective_exit: bool = False,
+    prelude_validate_func: Callable[..., Any] = safe_validate_pretrade,
 ) -> tuple[Any, Any, _Engine]:
     engine = _Engine()
     positions: dict[str, Any] = {}
@@ -110,17 +129,7 @@ def _run_netting_order(
     now = datetime.now(UTC)
     quote = ("broker_nbbo", 99.99, 100.01, 100.0, 100.0, now)
 
-    monkeypatch.setenv("EXECUTION_MODE", "paper")
-    monkeypatch.setenv("AI_TRADING_DAILY_RISK_BUDGET_ENABLED", "1")
-    monkeypatch.setattr(bot_engine.state, "running", False, raising=False)
-    monkeypatch.setattr(bot_engine.state, "pretrade_rate_limiter", None, raising=False)
-    monkeypatch.setattr(bot_engine.state, "auth_forbidden_cooldowns", {}, raising=False)
-    setattr(bot_engine.state, "_oms_ledger", None)
-    monkeypatch.setattr(bot_engine, "_exec_engine", engine)
-    monkeypatch.setattr(bot_engine, "market_is_open", lambda: True)
-    monkeypatch.setattr(bot_engine, "_kill_switch_active", lambda _cfg: (False, None))
-    monkeypatch.setattr(bot_engine, "_resolve_trading_config", lambda _ctx: cfg)
-    monkeypatch.setattr(bot_engine, "_resolve_order_quote_basis", lambda *_a, **_k: quote)
+    _patch_bot_engine(monkeypatch, cfg=cfg, engine=engine, quote=quote)
     rate_limiter = bot_engine._pretrade_rate_limiter(bot_engine.state)
     # The live cycle's state is the service's own BotState, not bot_engine.state.
     cycle_state = SimpleNamespace(halt_trading=False, halt_reason="")
@@ -156,11 +165,13 @@ def _run_netting_order(
         rate_limiter=rate_limiter,
         breakers=_Breakers(),
         kill_switch_active=False,
+        urgent_exit=urgent_exit,
+        protective_exit=protective_exit,
         gate_name_is_halt_noise_func=lambda gate: False,
         resolve_order_quote_basis_func=lambda *_a, **_k: quote,
         portfolio_optimizer_allows_trade_func=lambda **_k: (True, {}),
         auth_forbidden_cooldown_remaining_seconds_func=lambda *_a, **_k: 0.0,
-        safe_validate_pretrade_func=safe_validate_pretrade,
+        safe_validate_pretrade_func=prelude_validate_func,
         get_sector_func=lambda symbol: "TECH",
     )
     if prelude.blocked_reason:
@@ -201,6 +212,9 @@ def _run_netting_order(
                 "submit_ask_at_arrival": prelude.submit_ask_at_arrival,
                 "submit_mid_at_arrival": prelude.submit_mid_at_arrival,
                 "submit_quote_source": prelude.submit_quote_source,
+                "limit_price": prelude.exit_limit_price,
+                "urgent_exit": urgent_exit,
+                "protective_exit": protective_exit,
                 "candidate_expected_net_edge": {},
                 "candidate_expected_capture": {},
                 "ledger": None,

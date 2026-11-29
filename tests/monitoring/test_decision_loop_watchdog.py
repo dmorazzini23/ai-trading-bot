@@ -266,11 +266,13 @@ def test_stall_path_is_alert_only(alert_calls) -> None:
             imported.add(str(node.module))
     assert imported <= {
         "__future__",
+        "sys",
         "threading",
         "time",
         "datetime",
         "typing",
         "zoneinfo",
+        "exchange_calendars.errors",
         "ai_trading.exception_family",
         "ai_trading.logging",
         "ai_trading.monitoring.alerts",
@@ -386,6 +388,30 @@ def test_calendar_failure_does_not_alert_or_raise(monkeypatch, alert_calls, warn
 
     def _broken(_day):
         raise RuntimeError("calendar down")
+
+    monkeypatch.setattr(market_calendar, "is_trading_day", _broken)
+    _arm(SESSION_START)
+    now = SESSION_START + timedelta(seconds=THRESHOLD + 1)
+
+    assert _check(now) is None
+    assert _check(now + timedelta(seconds=30)) is None
+    assert alert_calls == []
+    assert [msg for msg, _ in warnings_logged] == ["DECISION_LOOP_WATCHDOG_CALENDAR_UNAVAILABLE"]
+
+
+def test_calendar_library_error_is_reported_once_a_day_not_every_check(
+    monkeypatch, alert_calls, warnings_logged
+) -> None:
+    """The calendar stack's own error base is outside the shared fallback family."""
+    from exchange_calendars.errors import CalendarError
+
+    from ai_trading.utils import market_calendar
+
+    class _CalendarDown(CalendarError):
+        msg = "calendar down"
+
+    def _broken(_day):
+        raise _CalendarDown()
 
     monkeypatch.setattr(market_calendar, "is_trading_day", _broken)
     _arm(SESSION_START)
