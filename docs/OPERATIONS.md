@@ -508,6 +508,12 @@ controlled-skip opportunities. Each row is explicitly marked
 `promotion_eligible=false`. Censored session-boundary or missing-bar outcomes
 remain visible instead of being silently dropped.
 
+A passive-only sampling entry goes to the broker as built, a DAY limit at the
+bid: the smart router (including its spread-driven and protective IOC) and the
+low fill-probability IOC or market conversion skip it and log
+`PAPER_SAMPLING_PASSIVE_ROUTER_SKIPPED`. A low fill-probability skip still
+skips it.
+
 Bounded passive repricing is opt-in with
 `AI_TRADING_PAPER_SAMPLING_PASSIVE_REPRICE_ENABLED=1`. It applies only to
 locally verified diagnostic entries with a correlation ID and reservation

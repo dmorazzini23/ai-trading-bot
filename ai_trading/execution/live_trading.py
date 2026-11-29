@@ -22237,7 +22237,31 @@ class ExecutionEngine:
         }
         fill_probability: float | None = None
         fill_probability_context: dict[str, Any] = {}
-        if not closing_position and order_type_normalized in {"limit", "stop_limit"}:
+        # An explicit passive paper-sampling entry (built by the sampling
+        # submit path as a DAY limit at the bid) goes out as built: neither the
+        # smart router nor the low fill-probability action may change its order
+        # type, time in force or limit.
+        paper_sampling_policy_token = str(
+            kwargs.get("paper_sampling_policy")
+            or annotations.get("paper_sampling_policy")
+            or (
+                metadata_raw.get("paper_sampling_policy")
+                if isinstance(metadata_raw, Mapping)
+                else None
+            )
+            or ""
+        ).strip().lower()
+        passive_sampling_entry = bool(
+            not closing_position and paper_sampling_policy_token == "passive_only"
+        )
+        passive_sampling_suppressed_action: str | None = None
+        if passive_sampling_entry and order_type_normalized in {"limit", "stop_limit"}:
+            smart_route_context = {
+                "enabled": False,
+                "applied": False,
+                "reason": "paper_sampling_passive_only",
+            }
+        elif not closing_position and order_type_normalized in {"limit", "stop_limit"}:
             smart_route_context = self._resolve_smart_order_route(
                 symbol=symbol,
                 side=mapped_side,
@@ -22569,6 +22593,9 @@ class ExecutionEngine:
                     adaptive_action_context["sample_formation_exploration"] = dict(
                         sample_exploration_context
                     )
+                if passive_sampling_entry and action_token in {"ioc", "market"}:
+                    passive_sampling_suppressed_action = action_token
+                    action_token = "none"
                 if action_token == "market":
                     order_type_normalized = "market"
                     resolved_limit_price = None
@@ -22647,7 +22674,20 @@ class ExecutionEngine:
                 )
                 annotations["execution_profile_context"] = execution_profile_context
                 annotations["queue_pressure_context"] = queue_pressure_context
-        if not closing_position and not manual_limit_requested:
+        if passive_sampling_entry and order_type_normalized in {"limit", "stop_limit"}:
+            logger.info(
+                "PAPER_SAMPLING_PASSIVE_ROUTER_SKIPPED",
+                extra={
+                    "symbol": symbol,
+                    "side": mapped_side,
+                    "order_type": order_type_normalized,
+                    "time_in_force": kwargs.get("time_in_force"),
+                    "limit_price": _safe_float(resolved_limit_price),
+                    "suppressed_low_fill_action": passive_sampling_suppressed_action,
+                    "reason": "paper_sampling_passive_only",
+                },
+            )
+        if not closing_position and not manual_limit_requested and not passive_sampling_entry:
             (
                 resolved_policy_type,
                 resolved_policy_tif,
