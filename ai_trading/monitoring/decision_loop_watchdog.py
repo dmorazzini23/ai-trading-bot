@@ -186,7 +186,7 @@ class _DecisionLoopWatchdog:
     def _in_regular_session(self, now_utc: datetime) -> bool:
         try:
             bounds = self._session_bounds(now_utc)
-        except AI_TRADING_FALLBACK_EXCEPTIONS as exc:
+        except _CHECK_LOOP_FAILURES as exc:
             session_day = now_utc.astimezone(_ET).date()
             if self._calendar_error_day != session_day:
                 self._calendar_error_day = session_day
@@ -256,8 +256,6 @@ class _DecisionLoopWatchdog:
             due = last_alert is None or (mono_now - last_alert) >= DECISION_LOOP_STALL_REPEAT_SECONDS
             if not due:
                 return None
-            # Recorded as sent only after the send returns (below).
-            self._alert_in_flight = True
             episode = self._stall_episode
             details: dict[str, Any] = {
                 "seconds_since_progress": round(age_seconds, 1),
@@ -269,6 +267,9 @@ class _DecisionLoopWatchdog:
                 "repeat_seconds": DECISION_LOOP_STALL_REPEAT_SECONDS,
                 "alert_only": True,
             }
+            # Set last, so nothing can raise between here and the try below
+            # and leave it set. Recorded as sent only after the send returns.
+            self._alert_in_flight = True
         sent = False
         try:
             emit_runtime_alert(STALL_EVENT, severity="error", details=details)
