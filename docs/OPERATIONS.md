@@ -640,10 +640,12 @@ Since the removal of the never-written `BotState.current_regime` field and its
 uncalled detector (`check_market_regime`), nothing reads
 `AI_TRADING_BLOCKED_REGIMES` any more; it can be deleted from `.env`. Decision
 records and shadow prerank snapshots still write `market_regime: "sideways"`,
-a fixed historical label rather than a detected regime, and adaptive mode
-switching (`update_bot_mode`) chooses only between `conservative` and
-`balanced`, as it already did in practice. This change touches no ConfigSpec
-or Settings field, so the resolved config hash is unchanged.
+a fixed historical label rather than a detected regime. The adaptive mode
+switch (`update_bot_mode`, which chose only between `conservative` and
+`balanced`) had no caller and has since been removed, so the runtime trading
+mode is never switched during a run; the `trading_mode_adaptive_enabled`
+setting remains declared but no longer has any effect. This change touches no
+ConfigSpec or Settings field, so the resolved config hash is unchanged.
 
 The follow-up removal of the `SignalManager` shell and the code only it
 reached also removed the six-hourly `update_signal_weights` job (it rewrote

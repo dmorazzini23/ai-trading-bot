@@ -996,20 +996,6 @@ SKLEARN_AVAILABLE = _has_module("sklearn")
 FINNHUB_AVAILABLE = _has_module("finnhub")
 
 
-def _bayesian_ridge():
-    if not SKLEARN_AVAILABLE:
-        raise RuntimeError("sklearn not available")
-    sklearn_linear = importlib.import_module("sklearn.linear_model")
-    return sklearn_linear.BayesianRidge
-
-
-def _ridge():
-    if not SKLEARN_AVAILABLE:
-        raise RuntimeError("sklearn not available")
-    sklearn_linear = importlib.import_module("sklearn.linear_model")
-    return sklearn_linear.Ridge
-
-
 trading_client = None
 data_client = None
 
@@ -1117,7 +1103,6 @@ from ai_trading.settings import (
     get_capital_cap,
     get_conf_threshold,
     get_daily_loss_limit,
-    get_disaster_dd_limit,
     get_dollar_risk_limit,
     get_regime_signal_profile,
     get_rebalance_interval_min,
@@ -5654,9 +5639,8 @@ else:  # pragma: no cover - executed only when SDK missing
 # Mirror config to maintain historical constant name
 # REMOVED: MIN_CYCLE = CFG.scheduler_sleep_seconds
 # AI-AGENT-REF: guard environment validation with explicit error logging
-# AI-AGENT-REF: Move config validation to runtime to prevent import crashes
-# Config validation moved to init_runtime_config()
-# This ensures imports don't fail due to missing environment variables
+# AI-AGENT-REF: Config validation happens at runtime, not import time, so missing
+# environment variables do not break imports.
 
 try:
     # Only import config module; defer hydration to runtime initializer
@@ -6078,9 +6062,6 @@ def get_default_feed() -> str:
 if hasattr(np, "nan"):
     setattr(np, "NaN", np.nan)
 
-from functools import cache
-
-
 # AI-AGENT-REF: lazy load heavy modules when first accessed
 class _LazyModule(types.ModuleType):
     ichimoku: Any
@@ -6338,15 +6319,6 @@ def timeout_protection(seconds: int = 30):
             yield
         finally:
             pass
-
-
-@cache
-def is_holiday(ts: pd.Timestamp) -> bool:
-    # Compare only dates, not full timestamps, to handle schedule timezones correctly
-    dt = pd.Timestamp(ts).date()
-    # Precompute set of valid trading dates (as dates) once
-    trading_dates = {d.date() for d in get_market_schedule().index}
-    return dt not in trading_dates
 
 
 # FutureWarning now filtered globally in pytest.ini
@@ -6633,42 +6605,6 @@ def _ensure_alpaca_env_or_raise():
     return k, s, b
 
 
-def init_runtime_config():
-    """Initialize runtime configuration and validate critical keys."""
-    from ai_trading.config import get_settings
-
-    cfg = get_settings()
-
-    # Validate critical keys at runtime, not import time
-    global ALPACA_API_KEY, ALPACA_SECRET_KEY, TRADING_MODE_ENV
-
-    # Use the new credential resolution functions
-    try:
-        ALPACA_API_KEY, ALPACA_SECRET_KEY, _ = _ensure_alpaca_env_or_raise()
-    except RuntimeError as e:
-        if not getattr(CFG, "testing", False):  # Allow missing credentials in test mode
-            raise e
-        # AI-AGENT-REF: Use environment variables even in test mode to avoid hardcoded secrets
-        ALPACA_API_KEY = str(get_env("TEST_ALPACA_API_KEY", "") or "")
-        ALPACA_SECRET_KEY = str(get_env("TEST_ALPACA_SECRET_KEY", "") or "")
-
-    TRADING_MODE_ENV = _normalize_runtime_trading_mode(
-        getattr(cfg, "trading_mode", DEFAULT_TRADING_MODE)
-    )
-
-    if not callable(validate_alpaca_credentials):
-        raise RuntimeError("validate_alpaca_credentials not found in config")
-
-    logger.info(
-        "Runtime config initialized",
-        extra={
-            "alpaca_key_set": bool(ALPACA_API_KEY and len(ALPACA_API_KEY) > 8),
-            "trading_mode": TRADING_MODE_ENV,
-        },
-    )
-    return cfg
-
-
 # Set module-level defaults that won't crash on import
 ALPACA_API_KEY = None
 ALPACA_SECRET_KEY = None
@@ -6723,13 +6659,11 @@ except ImportError:  # pragma: no cover - fallback
 
 # AI-AGENT-REF: optional prometheus_client dependency via adapter
 from ai_trading.metrics import (
-    PROMETHEUS_AVAILABLE,
     REGISTRY,
     get_counter,
     get_gauge,
     get_histogram,
     Summary,
-    start_http_server,
 )
 
 # Prometheus metrics - lazy initialization to prevent duplicates
@@ -9348,8 +9282,6 @@ MODEL_RF_PATH: str | None = None
 MODEL_XGB_PATH: str | None = None
 MODEL_LGB_PATH: str | None = None
 
-# (We keep a separate meta-model for signal-weight learning, if you use Bayesian/Ridge, etc.)
-META_MODEL_PATH = abspath_safe("meta_model.joblib")
 
 
 # Strategy mode
@@ -13281,78 +13213,6 @@ def audit_positions(ctx) -> None:
             )
 
 
-def validate_open_orders(ctx: Any) -> None:
-    logger = get_logger(__name__)
-    local = _parse_local_positions()
-    if not local:
-        logger.debug(
-            "No local positions parsed; skipping open-order audit"
-        )
-        return
-    try:
-        open_orders = list_open_orders(ctx.api)
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(
-            "bot_engine: failed to fetch open orders from broker", exc_info=e
-        )
-        return
-
-    now = datetime.now(UTC)
-    _ensure_alpaca_classes()
-    for od in open_orders:
-        created = pd.to_datetime(getattr(od, "created_at", now))
-        age = (now - created).total_seconds() / 60.0
-
-        if age > 5 and getattr(od, "status", "").lower() in {"new", "accepted"}:
-            try:
-                order_id = str(getattr(od, "id", "") or "")
-                cancel_order_by_id = getattr(ctx.api, "cancel_order_by_id", None)
-                cancel_order = getattr(ctx.api, "cancel_order", None)
-                if callable(cancel_order_by_id):
-                    cancel_order_by_id(order_id)
-                elif callable(cancel_order):
-                    cancel_order(order_id)
-                else:
-                    raise AttributeError("Alpaca client missing cancel_order_by_id")
-                logger.warning(
-                    "VALIDATE_OPEN_ORDERS_STALE_ORDER_CANCELLED",
-                    extra={
-                        "order_id": order_id,
-                        "symbol": getattr(od, "symbol", None),
-                        "status": getattr(od, "status", None),
-                        "age_minutes": age,
-                        "replacement_submitted": False,
-                        "reason": "cancel_only_legacy_open_order_validation",
-                    },
-                )
-            except (
-                FileNotFoundError,
-                PermissionError,
-                IsADirectoryError,
-                JSONDecodeError,
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-                APIError,
-                OSError,
-            ) as exc:  # AI-AGENT-REF: narrow exception
-                logger.exception("bot.py unexpected", exc_info=exc)
-                raise
-
-    # After canceling/replacing any stuck orders, fix any position mismatches
-    audit_positions(ctx)
-
-
 # ─── F. SIGNAL HELPER FUNCTIONS ───────────────────────────────────────────────
 # AI-AGENT-REF: Enhanced sentiment caching for rate limiting
 SENTIMENT_RATE_LIMITED_TTL_SEC = 3600  # 1 hour cache when rate limited
@@ -14133,79 +13993,6 @@ def get_ctx():
 
 
 # Central place to acquire the runtime context from the lazy singleton
-def _get_runtime_context_or_none():
-    """Get runtime context safely, returning None if not ready."""
-    try:
-        lbc = get_ctx()
-        lbc._ensure_initialized()
-        return lbc._context
-    except (AttributeError, RuntimeError, ValueError, TimeoutError) as e:  # AI-AGENT-REF: narrowed catch for safety
-        logger.warning("Runtime context unavailable for risk exposure update: %s", e)
-        return None
-
-
-def _emit_periodic_metrics():
-    """
-    Emit periodic metrics if enabled and runtime is ready.
-
-    AI-AGENT-REF: Periodic lightweight metrics emission via existing metrics_logger.
-    """
-    if not hasattr(S, "metrics_enabled") or not CFG.metrics_enabled:
-        return
-
-    if not is_runtime_ready():
-        logger.debug("Skipping metrics emission: runtime not ready")
-        return
-
-    runtime = _get_runtime_context_or_none()
-    if runtime is None:
-        return
-
-    try:
-        from ai_trading.monitoring import metrics as _metrics
-
-        account = getattr(runtime, "api", None)
-        if account:
-            account_obj = account.get_account()
-            positions = account.list_positions()
-            emit_account_health = getattr(_metrics, "emit_account_health", None)
-            if callable(emit_account_health):
-                emit_account_health(account_obj, positions)
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.debug("Metrics emission failed: %s", e)
-
-
-def _update_risk_engine_exposure():
-    """
-    Called by the scheduler/loop with runtime readiness gate.
-
-    AI-AGENT-REF: Enhanced with readiness gate to prevent early context access warnings.
-    """
-    runtime = _get_runtime_context_or_none()
-    if runtime is None:
-        return
-
-    risk_engine = getattr(runtime, "risk_engine", None)
-    if not risk_engine:
-        logger.debug("No risk_engine on runtime context; skipping exposure update.")
-        return
-
-    try:
-        risk_engine.update_exposure(runtime)
-        risk_engine.wait_for_exposure_update(timeout=0.5)
-    except (AttributeError, RuntimeError, ValueError, TimeoutError) as e:  # AI-AGENT-REF: narrowed catch for safety
-        logger.warning("Risk engine exposure update failed: %s", e)
-
-
 def data_source_health_check(ctx: Any, symbols: Sequence[str]) -> None:
     """Log warnings if no market data is available on startup."""
     data_fetcher = getattr(ctx, "data_fetcher", None)
@@ -14274,23 +14061,6 @@ def pre_trade_health_check(
     from ai_trading.core.runtime_services import pre_trade_health_check_runtime
 
     return pre_trade_health_check_runtime(ctx, symbols, min_rows=min_rows)
-
-
-# ─── H. MARKET HOURS GUARD ────────────────────────────────────────────────────
-
-
-def in_trading_hours(ts: pd.Timestamp) -> bool:
-    if is_holiday(ts):
-        logger.warning(
-            f"No NYSE market schedule for {ts.date()}; skipping market open/close check."
-        )
-        return False
-    cal = get_market_calendar()
-    try:
-        return bool(cal.open_at_time(get_market_schedule(), ts))
-    except (AttributeError, ValueError) as exc:
-        logger.warning(f"Invalid schedule time {ts}: {exc}; assuming market closed")
-        return False
 
 
 # ─── I. SENTIMENT & EVENTS ────────────────────────────────────────────────────
@@ -15937,170 +15707,6 @@ def load_model(path: str = MODEL_PATH) -> dict | EnsembleModel | None:
         return None
 
 
-def run_meta_learning_weight_optimizer(
-    trade_log_path: str = TRADE_LOG_FILE,
-    output_path: str = SIGNAL_WEIGHTS_FILE,
-    alpha: float = 1.0,
-):
-    if not meta_lock.acquire(blocking=False):
-        logger.warning("METALEARN_SKIPPED_LOCKED")
-        return
-    try:
-        df = _read_trade_log(
-            trade_log_path,
-            usecols=["entry_price", "exit_price", "signal_tags", "side", "confidence"],
-        )
-        if df is None:
-            logger.warning(
-                "METALEARN_NO_TRADES rows=%s path=%s",
-                0,
-                trade_log_path,
-                extra={"trade_log_path": trade_log_path, "rows": 0},
-            )
-            return
-        df = df.dropna(subset=["entry_price", "exit_price", "signal_tags"])
-        if df.empty:
-            logger.warning("METALEARN_NO_VALID_ROWS")
-            return
-
-        direction = np.where(df["side"] == "buy", 1, -1)
-        df["pnl"] = (df["exit_price"] - df["entry_price"]) * direction
-        df["confidence"] = df.get("confidence", 0.5)
-        df["reward"] = df["pnl"] * df["confidence"]
-        df["outcome"] = (df["pnl"] > 0).astype(int)
-
-        tags = sorted(
-            {
-                str(tag).strip()
-                for row in df["signal_tags"]
-                for tag in str(row).split("+")
-                if str(tag).strip()
-            }
-        )
-        if not tags:
-            logger.warning("METALEARN_NO_TAGS")
-            return
-        X = pd.DataFrame(
-            [[int(tag in str(row).split("+")) for tag in tags] for row in df["signal_tags"]],
-            columns=tags,
-            dtype=float,
-        )
-        y = df["outcome"].values
-
-        if len(y) < len(tags):
-            logger.warning("METALEARN_TOO_FEW_SAMPLES")
-            return
-
-        sample_w = df["reward"].abs() + 1e-3
-        model = _ridge()(alpha=alpha, fit_intercept=True)
-        if X.empty:
-            logger.warning("META_MODEL_TRAIN_SKIPPED_EMPTY")
-            return
-        model.fit(X, y, sample_weight=sample_w)
-        atomic_joblib_dump(model, META_MODEL_PATH)
-        logger.info("META_MODEL_TRAINED", extra={"samples": len(y)})
-        _get_metrics_logger().log_metrics(  # AI-AGENT-REF: lazy metrics import
-            {
-                "timestamp": utc_now_iso(),
-                "type": "meta_model_train",
-                "samples": len(y),
-                "hyperparams": json.dumps({"alpha": alpha}),
-                "seed": SEED,
-                "model": "Ridge",
-                "git_hash": get_git_hash(),
-            }
-        )
-
-        weights = {
-            tag: round(max(0, min(1, w)), 3)
-            for tag, w in zip(tags, model.coef_, strict=False)
-        }
-        out_df = pd.DataFrame(list(weights.items()), columns=["signal_name", "weight"])
-        out_df.to_csv(output_path, index=False)
-        logger.info("META_WEIGHTS_UPDATED", extra={"weights": weights})
-    finally:
-        meta_lock.release()
-
-
-def run_bayesian_meta_learning_optimizer(
-    trade_log_path: str = TRADE_LOG_FILE, output_path: str = SIGNAL_WEIGHTS_FILE
-):
-    if not meta_lock.acquire(blocking=False):
-        logger.warning("METALEARN_SKIPPED_LOCKED")
-        return
-    try:
-        df = _read_trade_log(
-            trade_log_path,
-            usecols=["entry_price", "exit_price", "signal_tags", "side"],
-        )
-        if df is None:
-            logger.warning(
-                "METALEARN_NO_TRADES rows=%s path=%s",
-                0,
-                trade_log_path,
-                extra={"trade_log_path": trade_log_path, "rows": 0},
-            )
-            return
-        df = df.dropna(subset=["entry_price", "exit_price", "signal_tags"])
-        if df.empty:
-            logger.warning("METALEARN_NO_VALID_ROWS")
-            return
-
-        direction = np.where(df["side"] == "buy", 1, -1)
-        df["pnl"] = (df["exit_price"] - df["entry_price"]) * direction
-        df["outcome"] = (df["pnl"] > 0).astype(int)
-
-        tags = sorted(
-            {
-                str(tag).strip()
-                for row in df["signal_tags"]
-                for tag in str(row).split("+")
-                if str(tag).strip()
-            }
-        )
-        if not tags:
-            logger.warning("METALEARN_NO_TAGS")
-            return
-        X = pd.DataFrame(
-            [[int(tag in str(row).split("+")) for tag in tags] for row in df["signal_tags"]],
-            columns=tags,
-            dtype=float,
-        )
-        y = df["outcome"].values
-
-        if len(y) < len(tags):
-            logger.warning("METALEARN_TOO_FEW_SAMPLES")
-            return
-
-        model = _bayesian_ridge()(fit_intercept=True, normalize=True)
-        if X.empty:
-            logger.warning("BAYES_MODEL_TRAIN_SKIPPED_EMPTY")
-            return
-        model.fit(X, y)
-        atomic_joblib_dump(model, abspath("meta_model_bayes.pkl"))
-        logger.info("META_MODEL_BAYESIAN_TRAINED", extra={"samples": len(y)})
-        _get_metrics_logger().log_metrics(  # AI-AGENT-REF: lazy metrics import
-            {
-                "timestamp": utc_now_iso(),
-                "type": "meta_model_bayes_train",
-                "samples": len(y),
-                "seed": SEED,
-                "model": "BayesianRidge",
-                "git_hash": get_git_hash(),
-            }
-        )
-
-        weights = {
-            tag: round(max(0, min(1, w)), 3)
-            for tag, w in zip(tags, model.coef_, strict=False)
-        }
-        out_df = pd.DataFrame(list(weights.items()), columns=["signal_name", "weight"])
-        out_df.to_csv(output_path, index=False)
-        logger.info("META_WEIGHTS_UPDATED", extra={"weights": weights})
-    finally:
-        meta_lock.release()
-
-
 @profile
 def prepare_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     """Add core technical indicators to ``frame``.
@@ -16405,92 +16011,7 @@ def load_candidate_universe(runtime, tickers: list[str] | None = None) -> list[s
     return list(tickers)
 
 
-def daily_summary() -> None:
-    try:
-        import pandas as pd  # type: ignore
-    except ImportError:
-        return
-    try:
-        df = _read_trade_log(
-            TRADE_LOG_FILE, usecols=["entry_price", "exit_price", "side"]
-        )
-        if df is None:
-            logger.info("DAILY_SUMMARY_NO_TRADES")
-            return
-        df = df.dropna(subset=["entry_price", "exit_price"])
-        direction = np.where(df["side"] == "buy", 1, -1)
-        df["pnl"] = (df.exit_price - df.entry_price) * direction
-        total_trades = len(df)
-        win_rate = (df.pnl > 0).mean() if total_trades else 0
-        total_pnl = df.pnl.sum()
-        max_dd = (df.pnl.cumsum().cummax() - df.pnl.cumsum()).max()
-        logger.info(
-            "DAILY_SUMMARY",
-            extra={
-                "trades": total_trades,
-                "win_rate": f"{win_rate:.2%}",
-                "pnl": total_pnl,
-                "max_drawdown": max_dd,
-            },
-        )
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(f"daily_summary failed: {e}")
-
-
 # ─── PCA-BASED PORTFOLIO ADJUSTMENT ─────────────────────────────────────────────
-
-
-def daily_reset(state: BotState) -> None:
-    """Reset daily counters and in-memory slippage logs."""
-    try:
-        _reload_env()
-        _slippage_log.clear()
-        logger.info("DAILY_STATE_RESET")
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(f"daily_reset failed: {e}")
-
-
-def _average_reward(n: int = 20) -> float:
-    if not os.path.exists(REWARD_LOG_FILE):
-        return 0.0
-    df = pd.read_csv(
-        REWARD_LOG_FILE,
-        on_bad_lines="skip",
-        engine="python",
-        usecols=["reward"],
-    ).tail(n)
-    if df.empty:
-        if _is_market_open_now():
-            logger.debug(
-                "Loaded DataFrame from %s is empty after parsing/fallback",
-                REWARD_LOG_FILE,
-            )
-        else:
-            logger.debug(
-                "Loaded DataFrame from %s is empty (market closed)",
-                REWARD_LOG_FILE,
-            )
-    if df.empty or "reward" not in df.columns:
-        return 0.0
-    return float(df["reward"].mean())
 
 
 def _current_drawdown() -> float:
@@ -16515,89 +16036,6 @@ def _current_drawdown() -> float:
     if peak <= 0:
         return 0.0
     return max(0.0, (peak - eq) / peak)
-
-
-def _adaptive_mode_switch_enabled(cfg: TradingConfig) -> tuple[bool, str]:
-    """Return whether adaptive mode switching is enabled and why."""
-
-    if not bool(getattr(cfg, "trading_mode_adaptive_enabled", False)):
-        return False, "adaptive_disabled"
-    precedence_policy = str(getattr(cfg, "trading_mode_precedence", "strict_mode") or "strict_mode").strip().lower()
-    if precedence_policy == "env_wins":
-        if get_env("AI_TRADING_TRADING_MODE") not in (None, ""):
-            return False, "env_wins_locked"
-    return True, "enabled"
-
-
-def update_bot_mode(state: BotState) -> None:
-    try:
-        cfg = _get_trading_config()
-        enabled, gate_reason = _adaptive_mode_switch_enabled(cfg)
-        if not enabled:
-            logger.debug("MODE_SWITCH_SKIPPED", extra={"reason": gate_reason})
-            return
-
-        avg_r = _average_reward()
-        dd = _current_drawdown()
-        if dd > 0.05 or avg_r < -0.01:
-            new_mode = "conservative"
-        else:
-            new_mode = "balanced"
-
-        current_mode = str(getattr(state.mode_obj, "mode", DEFAULT_TRADING_MODE)).lower()
-        if new_mode == current_mode:
-            return
-
-        state.mode_obj = BotMode(new_mode)
-        mode_obj = cast(Any, state.mode_obj)
-        params.update(mode_obj.get_config())
-        runtime_ctx = globals().get("ctx")
-        if runtime_ctx is not None and hasattr(runtime_ctx, "kelly_fraction"):
-            try:
-                runtime_ctx.kelly_fraction = float(params.get("KELLY_FRACTION", runtime_ctx.kelly_fraction))
-            except (TypeError, ValueError):
-                pass
-        logger.info(
-            "MODE_SWITCH",
-            extra={
-                "previous_mode": current_mode,
-                "new_mode": new_mode,
-                "avg_reward": avg_r,
-                "drawdown": dd,
-                "regime": RECORDED_MARKET_REGIME_LABEL,
-                "precedence_policy": str(getattr(cfg, "trading_mode_precedence", "strict_mode")),
-            },
-        )
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(f"update_bot_mode failed: {e}")
-
-
-def check_disaster_halt() -> None:
-    try:
-        dd = _current_drawdown()
-        if dd >= get_disaster_dd_limit():
-            set_halt_flag(f"DISASTER_DRAW_DOWN_{dd:.2%}")
-            logger.error("DISASTER_HALT_TRIGGERED", extra={"drawdown": dd})
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.exception(f"check_disaster_halt failed: {e}")
 
 
 # retrain_meta_learner is imported above if available
@@ -17180,84 +16618,6 @@ def on_market_close() -> None:
 
 
 # ─── M. MAIN LOOP & SCHEDULER ─────────────────────────────────────────────────
-
-def start_healthcheck() -> None:
-    from ai_trading.core.runtime_services import start_healthcheck_runtime
-
-    bootstrap_runtime_defaults()
-    start_healthcheck_runtime()
-
-
-def start_metrics_server(default_port: int = 9200) -> None:
-    """Start Prometheus metrics server handling port conflicts."""
-    if not PROMETHEUS_AVAILABLE:
-        logger.debug("Prometheus not available; skipping metrics server start")
-        return
-    try:
-        start_http_server(default_port)
-        logger.debug("Metrics server started on %d", default_port)
-        return
-    except OSError as exc:
-        if "Address already in use" in str(exc):
-            try:
-                resp = http.get(
-                    f"http://localhost:{default_port}",
-                    timeout=clamp_request_timeout(2),
-                )
-                if resp.ok:
-                    logger.info("Metrics port %d already serving; reusing", default_port)
-                    return
-            except (
-                FileNotFoundError,
-                PermissionError,
-                IsADirectoryError,
-                JSONDecodeError,
-                ValueError,
-                KeyError,
-                TypeError,
-                OSError,
-            ) as e:  # AI-AGENT-REF: narrow exception
-                # Metrics server connectivity check failed - continue with port search
-                logger.debug(
-                    "Metrics server check failed on port %d: %s", default_port, e
-                )
-            # Avoid NameError (no 'utils' alias imported here)
-            from ai_trading.utils import (
-                get_free_port,
-            )  # AI-AGENT-REF: local import avoids cycles
-
-            port = get_free_port(default_port + 1, default_port + 50)
-            if port is None:
-                logger.warning("No free port available for metrics server")
-                return
-            logger.warning("Metrics port %d busy; using %d", default_port, port)
-            try:
-                start_http_server(port)
-            except (
-                FileNotFoundError,
-                PermissionError,
-                IsADirectoryError,
-                JSONDecodeError,
-                ValueError,
-                KeyError,
-                TypeError,
-                OSError,
-            ) as exc2:  # AI-AGENT-REF: narrow exception
-                logger.warning("Failed to start metrics server on %d: %s", port, exc2)
-        else:
-            logger.warning("Failed to start metrics server on %d: %s", default_port, exc)
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as exc:  # pragma: no cover - unexpected error  # AI-AGENT-REF: narrow exception
-        logger.warning("Failed to start metrics server on %d: %s", default_port, exc)
-
 
 def _quote_to_mid(quote: Any | None) -> tuple[float | None, float, float]:
     """Return (mid, bid, ask) for ``quote`` when available."""

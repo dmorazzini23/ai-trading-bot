@@ -1,8 +1,7 @@
 """Behaviour-neutrality checks for the removal of ``BotState.current_regime``.
 
 The field was never written on the netting path, so every record carried its
-"sideways" default. These tests pin that the recorded values, and the
-reachable ``update_bot_mode`` outcomes, are unchanged.
+"sideways" default. These tests pin that the recorded values are unchanged.
 """
 
 from __future__ import annotations
@@ -37,74 +36,6 @@ def test_regime_state_field_and_uncalled_detector_are_gone() -> None:
         "_regime_allows_trading",
     ):
         assert not hasattr(bot_engine, name), name
-
-
-def _patch_mode_switch(monkeypatch: pytest.MonkeyPatch, *, avg_r: float, dd: float, enabled: bool = True) -> list[str]:
-    cfg = SimpleNamespace(
-        trading_mode_adaptive_enabled=enabled,
-        trading_mode_precedence="strict_mode",
-        trading_mode="balanced",
-    )
-    calls: list[str] = []
-
-    def _avg() -> float:
-        calls.append("avg")
-        return avg_r
-
-    monkeypatch.setattr(bot_engine, "_get_trading_config", lambda: cfg)
-    monkeypatch.setattr(bot_engine, "_trading_config_from_env", lambda **_kw: cfg)
-    monkeypatch.setattr(bot_engine, "_average_reward", _avg)
-    monkeypatch.setattr(bot_engine, "_current_drawdown", lambda: dd)
-    monkeypatch.setattr(bot_engine, "params", {})
-    monkeypatch.setattr(bot_engine, "ctx", None)
-    return calls
-
-
-# (start mode, drawdown, average reward, expected mode). Before the change the
-# third branch ("aggressive") also required regime == "trending", which the
-# always-"sideways" field never satisfied, so a high reward gave "balanced".
-@pytest.mark.parametrize(
-    ("start", "dd", "avg_r", "expected"),
-    [
-        ("balanced", 0.06, 0.10, "conservative"),
-        ("balanced", 0.00, -0.02, "conservative"),
-        ("balanced", 0.06, -0.02, "conservative"),
-        ("conservative", 0.00, 0.10, "balanced"),
-        ("conservative", 0.00, 0.00, "balanced"),
-        ("aggressive", 0.00, 0.10, "balanced"),
-        ("balanced", 0.05, -0.01, "balanced"),
-    ],
-)
-def test_update_bot_mode_reachable_truth_table(
-    monkeypatch: pytest.MonkeyPatch, start: str, dd: float, avg_r: float, expected: str
-) -> None:
-    _patch_mode_switch(monkeypatch, avg_r=avg_r, dd=dd)
-    state = SimpleNamespace(mode_obj=SimpleNamespace(mode=start))
-
-    bot_engine.update_bot_mode(state)  # type: ignore[arg-type]
-
-    assert state.mode_obj.mode == expected
-
-
-def test_update_bot_mode_never_selects_aggressive(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_mode_switch(monkeypatch, avg_r=1.0, dd=0.0)
-    # Even a state object carrying a "trending" attribute no longer matters.
-    state = SimpleNamespace(mode_obj=SimpleNamespace(mode="balanced"), current_regime="trending")
-
-    bot_engine.update_bot_mode(state)  # type: ignore[arg-type]
-
-    assert state.mode_obj.mode == "balanced"
-
-
-def test_update_bot_mode_returns_early_when_adaptive_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_mode_switch(monkeypatch, avg_r=-1.0, dd=1.0, enabled=False)
-    mode_obj = SimpleNamespace(mode="aggressive")
-    state = SimpleNamespace(mode_obj=mode_obj)
-
-    bot_engine.update_bot_mode(state)  # type: ignore[arg-type]
-
-    assert state.mode_obj is mode_obj
-    assert calls == []
 
 
 def test_prerank_shadow_snapshot_records_sideways_with_bot_state(monkeypatch: pytest.MonkeyPatch) -> None:
