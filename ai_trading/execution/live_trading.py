@@ -3331,7 +3331,7 @@ class ExecutionEngine:
             "client_order_id": client_order_id or None,
         }
 
-    def _release_unfilled_paper_sampling_slot(
+    def _settle_paper_sampling_slot(
         self,
         entry: Mapping[str, Any],
         *,
@@ -3339,14 +3339,15 @@ class ExecutionEngine:
         filled_qty: float,
         order_id: str | None,
     ) -> bool:
-        """Release the daily slot of a passive sampling entry that ended unfilled.
+        """Settle the daily slot of a passive sampling entry that ended.
 
         Called for a broker-reported terminal state of an order the pending
-        store still tracks. A parent the passive reprice replaced has already
-        left the store, so its replacement inherits the reservation and the
-        chain releases at most once, when its last order ends unfilled. A
-        chain with any fill keeps its slot (the reservation is marked filled),
-        and releasing an already released token changes nothing.
+        store tracks. Any fill marks the chain's reservation filled, so the
+        slot is kept for the day. A parent the passive reprice replaced
+        (``paper_sampling_replaced_by``, set when the store is rebuilt from
+        the order-event log) never releases: its replacement carries the same
+        token. Otherwise an unfilled end releases the slot; releasing an
+        already released token changes nothing. Returns whether it released.
         """
 
         if not _safe_bool(entry.get("paper_sampling")):
@@ -3357,11 +3358,35 @@ class ExecutionEngine:
         if (
             policy != "passive_only"
             or not token
-            or status_token not in {"canceled", "cancelled", "expired", "rejected", "done_for_day"}
-            or filled_qty > 0.0
+            or status_token not in _TERMINAL_ORDER_STATUSES
         ):
             return False
         symbol = str(entry.get("symbol") or "").strip().upper()
+        if filled_qty > 0.0 or status_token == "filled":
+            try:
+                mark_paper_sampling_reservation_filled(
+                    _runtime_trading_config(),
+                    reservation_token=token,
+                )
+            except OSError as exc:
+                logger.warning(
+                    "PAPER_SAMPLING_FILL_MARK_FAILED",
+                    extra={"symbol": symbol, "order_id": order_id, "error": str(exc)},
+                )
+            return False
+        replaced_by = str(entry.get("paper_sampling_replaced_by") or "").strip()
+        if replaced_by:
+            logger.info(
+                "PAPER_SAMPLING_SLOT_KEPT",
+                extra={
+                    "symbol": symbol,
+                    "order_id": order_id,
+                    "status": status_token,
+                    "replacement_client_order_id": replaced_by,
+                    "reason": "parent_replaced",
+                },
+            )
+            return False
         side = self._normalized_order_side(entry.get("side")) or "buy"
         try:
             released = release_paper_sampling_order(
@@ -22655,6 +22680,12 @@ class ExecutionEngine:
                         )
                     )
                     if bool(sample_exploration_context.get("applied")):
+                        logged_action_after = sample_exploration_context.get(
+                            "action_after"
+                        )
+                        if passive_sampling_entry and action_token in {"ioc", "market"}:
+                            # Suppressed below: the passive entry goes out as built.
+                            logged_action_after = "none"
                         logger.info(
                             "PASSIVE_FILL_SAMPLE_FORMATION_OVERRIDE",
                             extra={
@@ -22663,9 +22694,7 @@ class ExecutionEngine:
                                 "action_before": sample_exploration_context.get(
                                     "action_before"
                                 ),
-                                "action_after": sample_exploration_context.get(
-                                    "action_after"
-                                ),
+                                "action_after": logged_action_after,
                                 "execution_quality_state": sample_exploration_context.get(
                                     "execution_quality_state"
                                 ),
@@ -35124,6 +35153,11 @@ class ExecutionEngine:
         candidates: dict[str, dict[str, Any]] = {}
         seen_order_ids: set[str] = set()
         terminal_order_ids: set[str] = set()
+        # The passive reprice writes this row, naming the parent, after the
+        # parent's cancel is final and before its replacement is sent, and
+        # writes no terminal row for the parent. A parent named here is not
+        # the unfilled end of its sampling chain.
+        replaced_parent_ids: dict[str, str] = {}
         for raw_line in reversed(raw_lines):
             line = raw_line.strip()
             if not line:
@@ -35136,6 +35170,12 @@ class ExecutionEngine:
             if order_id_raw in (None, ""):
                 continue
             order_id = str(order_id_raw)
+            if row.get("event") == "paper_sampling_passive_reprice_planned":
+                replaced_parent_ids.setdefault(
+                    order_id,
+                    str(row.get("replacement_client_order_id") or "replaced"),
+                )
+                continue
             if order_id in seen_order_ids:
                 continue
             status = _normalize_status(row.get("status"))
@@ -35207,6 +35247,8 @@ class ExecutionEngine:
             ):
                 if row.get(key) not in (None, ""):
                     candidate[key] = row.get(key)
+            if order_id in replaced_parent_ids:
+                candidate["paper_sampling_replaced_by"] = replaced_parent_ids[order_id]
             candidates[order_id] = candidate
             if len(candidates) >= max_candidates:
                 break
@@ -35217,6 +35259,8 @@ class ExecutionEngine:
             if order_id in terminal_order_ids:
                 continue
             candidate = dict(durable_candidate)
+            if order_id in replaced_parent_ids:
+                candidate["paper_sampling_replaced_by"] = replaced_parent_ids[order_id]
             artifact_candidate = candidates.get(order_id)
             if isinstance(artifact_candidate, Mapping):
                 for key in (
@@ -35889,7 +35933,7 @@ class ExecutionEngine:
                     )
 
                 if not synthesized_terminal:
-                    self._release_unfilled_paper_sampling_slot(
+                    self._settle_paper_sampling_slot(
                         entry,
                         status=refreshed_status,
                         filled_qty=float(max(float(refreshed_filled_qty or 0.0), 0.0)),
