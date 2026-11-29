@@ -3421,6 +3421,71 @@ class ExecutionEngine:
             )
         return released
 
+    def _resolve_unconfirmed_paper_sampling_child(
+        self, store: dict[str, Any], key: str, entry: Mapping[str, Any], open_order: Any
+    ) -> None:
+        """Settle a passive replacement whose submit outcome was unknown.
+
+        One lookup by its client order id per reconcile. An order found is
+        tracked like any child (its submitted row is written); the broker's
+        own not-found answer means no replacement exists, so the unfilled
+        chain releases its slot; anything else keeps the slot.
+        """
+
+        from ai_trading.core.execution_flow import _eod_broker_order_not_found
+
+        child_client_order_id = str(entry.get("client_order_id") or key)
+        found = open_order
+        error = "client_order_id_mismatch"
+        lookup = getattr(self.trading_client, "get_order_by_client_id", None)
+        if found is None and not callable(lookup):
+            error = "lookup_unavailable"
+        elif found is None:
+            try:
+                found = lookup(child_client_order_id)
+            except BROKER_READ_EXC as exc:
+                if _eod_broker_order_not_found(exc):
+                    store.pop(key, None)
+                    self._settle_paper_sampling_slot(
+                        entry, status="canceled", filled_qty=0.0, order_id=None
+                    )
+                    return
+                error = str(exc)
+        if str(_extract_value(found, "client_order_id") or "") == child_client_order_id:
+            order_id = str(_extract_value(found, "id", "order_id") or child_client_order_id)
+            status = _normalize_status(_extract_value(found, "status")) or ""
+            adopted = dict(entry)
+            # A terminal child is settled by the next reconcile, like any.
+            adopted.update(
+                status=status if status not in _TERMINAL_ORDER_STATUSES else "submitted",
+                order_id=order_id,
+                paper_sampling_child_unconfirmed=False,
+                updated_at=datetime.now(UTC).isoformat(),
+            )
+            store.pop(key, None)
+            store[order_id] = adopted
+            self._record_runtime_order_event(
+                {
+                    **adopted,
+                    "event": "paper_sampling_passive_reprice_submitted",
+                    "quantity": adopted.get("qty"),
+                    "source": "broker_reconcile",
+                }
+            )
+            return
+        if entry.get("paper_sampling_child_unknown_logged") != child_client_order_id:
+            logger.warning(
+                "PAPER_SAMPLING_REPLACEMENT_OUTCOME_UNKNOWN",
+                extra={
+                    "symbol": entry.get("symbol"),
+                    "client_order_id": child_client_order_id,
+                    "root_client_order_id": entry.get("root_client_order_id"),
+                    "error": error,
+                    "slot": "kept",
+                },
+            )
+            store[key] = {**entry, "paper_sampling_child_unknown_logged": child_client_order_id}
+
     def _paper_sampling_passive_reprice_manages_order(self, order: Any) -> bool:
         """Return whether passive sampling policy owns this broker-open order."""
 
@@ -3758,41 +3823,67 @@ class ExecutionEngine:
                 "action": "cancel",
                 "reason": "reprice_plan_not_durable",
             }
+        # From here the parent is replaced: it never releases the chain's slot.
+        store = getattr(self, "_pending_orders", None)
+        mutable_store = dict(store) if isinstance(store, Mapping) else {}
+        parent_refs = [
+            ref
+            for ref in (order_id, client_order_id)
+            if ref and isinstance(mutable_store.get(ref), Mapping)
+        ]
+        for ref in parent_refs:
+            mutable_store[ref] = {
+                **mutable_store[ref],
+                "paper_sampling_replaced_by": child_client_order_id,
+            }
+        self._pending_orders = mutable_store
+        child_unconfirmed = False
         try:
             replacement = self._submit_order_to_alpaca(replacement_payload)
         except LIVE_TRADING_FALLBACK_EXC as exc:
-            recovered = self._lookup_order_by_client_order_id(
+            replacement = self._lookup_order_by_client_order_id(
                 child_client_order_id,
                 symbol=symbol,
                 max_wait_seconds=1.0,
             )
-            if recovered is None:
+            if replacement is None:
+                # The broker may still have accepted it: the reconcile looks
+                # it up by client order id before the slot can be released.
                 logger.error(
                     "PAPER_SAMPLING_PASSIVE_REPRICE_SUBMIT_FAILED",
                     extra={**event_payload, "error": str(exc)},
                 )
-                return {
-                    "action_taken": True,
-                    "replaced": False,
-                    "action": "cancel",
-                    "reason": "replacement_submit_failed",
-                }
-            replacement = recovered
+                child_unconfirmed = True
         replacement_status = _normalize_status(_extract_value(replacement, "status"))
-        if replacement_status in {"skipped", "rejected"}:
+        if replacement_status == "skipped" and (
+            _extract_value(replacement, "reason") == "duplicate_client_order_id"
+        ):
+            child_unconfirmed = True
+        elif replacement_status in {"skipped", "rejected"}:
+            # No replacement exists: the cancelled parent is the chain's end.
+            for ref in parent_refs:
+                self._pending_orders[ref] = {
+                    key: value
+                    for key, value in self._pending_orders[ref].items()
+                    if key != "paper_sampling_replaced_by"
+                }
             return {
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": f"replacement_{replacement_status}",
             }
-        replacement_order_id = str(
-            _extract_value(replacement, "id", "order_id") or child_client_order_id
+        replacement_order_id = (
+            child_client_order_id
+            if child_unconfirmed
+            else str(_extract_value(replacement, "id", "order_id") or child_client_order_id)
         )
         pending_entry = dict(context)
         pending_entry.update(
             {
-                "status": replacement_status or "submitted",
+                "status": (
+                    "pending_new" if child_unconfirmed else replacement_status or "submitted"
+                ),
                 "order_id": replacement_order_id,
                 "client_order_id": child_client_order_id,
                 "root_client_order_id": root_client_order_id,
@@ -3809,6 +3900,7 @@ class ExecutionEngine:
                 "decision_quote_age_ms": quote_decision.quote_age_ms,
                 "decision_spread_bps": quote_decision.spread_bps,
                 "updated_at": datetime.now(UTC).isoformat(),
+                "paper_sampling_child_unconfirmed": child_unconfirmed,
             }
         )
         store = getattr(self, "_pending_orders", None)
@@ -3817,6 +3909,18 @@ class ExecutionEngine:
         mutable_store.pop(client_order_id, None)
         mutable_store[replacement_order_id] = pending_entry
         self._pending_orders = mutable_store
+        if child_unconfirmed:
+            return {
+                "action_taken": True,
+                "replaced": False,
+                "action": "cancel",
+                "reason": (
+                    "replacement_submit_failed"
+                    if replacement is None
+                    else "replacement_skipped"
+                ),
+                "child_client_order_id": child_client_order_id,
+            }
         completed_payload = dict(event_payload)
         completed_payload.update(
             {
@@ -35458,6 +35562,17 @@ class ExecutionEngine:
             prev_status = _normalize_status(_extract_value(entry, "status")) or "pending_new"
             if prev_status in _TERMINAL_ORDER_STATUSES:
                 store.pop(key, None)
+                continue
+            if _safe_bool(entry.get("paper_sampling_child_unconfirmed")):
+                checked += 1
+                # A not-found this soon after the submit is not yet evidence.
+                child_age_s = _pending_entry_age_seconds(entry)
+                if child_age_s is not None and child_age_s < fresh_lookup_grace_s:
+                    lookup_deferred_fresh += 1
+                    continue
+                self._resolve_unconfirmed_paper_sampling_child(
+                    store, key, entry, open_orders_by_ref.get(key)
+                )
                 continue
 
             ref_order_id_raw = _extract_value(entry, "order_id")

@@ -533,7 +533,13 @@ diagnostic entry gives its daily slot back when it ends with nothing filled:
 the submit fails, or the broker later reports it cancelled, expired or
 rejected with zero fill and no replacement follows
 (`PAPER_SAMPLING_SLOT_RELEASED`). A replacement chain holds one slot, any fill
-in the chain keeps it, and an order the broker no longer finds keeps it. When
+in the chain keeps it, and an order the broker no longer finds keeps it. No
+replacement is sent unless its `paper_sampling_passive_reprice_planned` row was
+written (`PAPER_SAMPLING_PASSIVE_REPRICE_PLAN_NOT_DURABLE`). A replacement whose
+submit raised keeps the slot until the reconcile, after its fresh-lookup grace,
+looks it up once per cycle by client order id: found, it is tracked like any
+child; the broker's not-found (404 / 40410000) releases the slot; a failed
+lookup keeps it (`PAPER_SAMPLING_REPLACEMENT_OUTCOME_UNKNOWN`, logged once). When
 the pending store is rebuilt from `order_events.jsonl` (a restart, or an empty
 store), a parent named by a `paper_sampling_passive_reprice_planned` row is a
 replaced parent and never releases (`PAPER_SAMPLING_SLOT_KEPT`). Live mode,

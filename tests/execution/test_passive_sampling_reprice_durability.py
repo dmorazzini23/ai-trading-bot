@@ -108,6 +108,8 @@ def _submit_raises(engine: Any, sent: list[dict[str, Any]]) -> None:
 
 
 def _started(monkeypatch, sampling_cfg) -> tuple[_LookupBroker, Any, str, list[dict[str, Any]]]:
+    # The reconcile's fresh-lookup grace is waived; one test pins it.
+    monkeypatch.setenv("AI_TRADING_PENDING_RECONCILE_FRESH_LOOKUP_GRACE_SEC", "0")
     token = _reserve(sampling_cfg)
     broker = _LookupBroker()
     engine = _session(monkeypatch, broker)
@@ -173,3 +175,281 @@ def test_no_replacement_without_a_durable_plan_releases_once_after_a_restart(
     assert sent == []
     assert _state(tmp_path)["count"] == 0
     assert [record.order_id for record in _released(caplog)] == [_PARENT]
+
+
+# --- H2: a replacement whose submit outcome is unknown ----------------------
+
+
+def test_child_accepted_although_the_submit_raised_keeps_the_slot_and_is_tracked(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, sent = _started(monkeypatch, sampling_cfg)
+    outcome = _reprice(engine, broker)
+    assert outcome["replaced"] is False
+    assert len(sent) == 1
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    # The broker did accept it; the reconcile finds it by client order id.
+    broker.lookup = _child_at_broker()
+    broker.orders[_CHILD] = (OrderStatus.NEW, "0")
+
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    assert broker.lookups == [_CHILD_CLIENT]
+    assert list(engine._pending_orders) == [_CHILD]
+    assert _events(order_events)[-1] == "paper_sampling_passive_reprice_submitted"
+
+    # Tracked like any child: its unfilled end releases the slot once, and
+    # no further lookup by client order id is made.
+    broker.orders[_CHILD] = (OrderStatus.CANCELED, "0")
+    _reconcile(engine)
+    _reconcile(engine)
+    assert _state(tmp_path)["count"] == 0
+    assert [record.order_id for record in _released(caplog)] == [_CHILD]
+    assert broker.lookups == [_CHILD_CLIENT]
+
+
+def test_adopted_child_that_filled_keeps_the_slot(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = _child_at_broker(OrderStatus.FILLED, "2")
+    broker.orders[_CHILD] = (OrderStatus.FILLED, "2")
+
+    _reconcile(engine)
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _state(tmp_path)["reservations"][0]["filled"] is True
+    assert _released(caplog) == []
+
+
+def test_adopted_child_already_cancelled_unfilled_releases_once_and_survives_a_restart(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = _child_at_broker()
+    broker.orders[_CHILD] = (OrderStatus.NEW, "0")
+    _reconcile(engine)
+    # The adopted child is in the log, so a restart tracks it too.
+    restarted = _session(monkeypatch, broker)
+    _reconcile(restarted)
+    assert _state(tmp_path)["count"] == 1
+    assert list(restarted._pending_orders) == [_CHILD]
+
+    broker.orders[_CHILD] = (OrderStatus.CANCELED, "0")
+    _reconcile(restarted)
+    _reconcile(_session(monkeypatch, broker))
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.order_id for record in _released(caplog)] == [_CHILD]
+
+
+def test_duplicate_client_order_id_skip_waits_for_the_lookup(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    engine._submit_order_to_alpaca = lambda payload: {
+        "status": "skipped",
+        "reason": "duplicate_client_order_id",
+        "client_order_id": payload["client_order_id"],
+    }
+    assert _reprice(engine, broker)["reason"] == "replacement_skipped"
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = TimeoutError("read timed out")
+
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    assert broker.lookups == [_CHILD_CLIENT]
+
+
+@pytest.mark.parametrize(
+    "lookup_error",
+    (
+        TimeoutError("read timed out"),
+        APIError('{"code": 50010000, "message": "internal"}'),
+    ),
+)
+def test_unknown_child_outcome_keeps_the_slot_with_one_warning(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog, lookup_error
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = lookup_error
+
+    for _cycle in range(3):
+        _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    # One lookup per cycle, one warning in all.
+    assert broker.lookups == [_CHILD_CLIENT] * 3
+    assert [
+        r.msg for r in caplog.records if r.levelno == logging.WARNING
+    ] == ["PAPER_SAMPLING_REPLACEMENT_OUTCOME_UNKNOWN"]
+    assert list(engine._pending_orders) == [_CHILD_CLIENT]
+
+    # Once the broker answers "no such order", the slot is released once.
+    broker.lookup = _not_found()
+    _reconcile(engine)
+    _reconcile(engine)
+    assert _state(tmp_path)["count"] == 0
+    assert len(_released(caplog)) == 1
+    assert broker.lookups == [_CHILD_CLIENT] * 4
+
+
+def test_unconfirmed_child_is_not_looked_up_within_the_fresh_grace(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    monkeypatch.setenv("AI_TRADING_PENDING_RECONCILE_FRESH_LOOKUP_GRACE_SEC", "30")
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = _not_found()
+
+    _reconcile(engine)
+
+    # A not-found seconds after a timed-out submit is not evidence yet.
+    assert broker.lookups == []
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+
+
+def test_child_definitively_not_found_releases_the_slot_once(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(engine, broker)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker.lookup = _not_found()
+
+    _reconcile(engine)
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.client_order_id for record in _released(caplog)] == [_CHILD_CLIENT]
+    assert broker.lookups == [_CHILD_CLIENT]
+
+
+def test_unconfirmed_child_after_a_restart_keeps_the_slot(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    # The restarted store is rebuilt from the log: the parent is named by the
+    # planned row and kept, whatever happened to the child.
+    broker, _engine_before, _token, _sent = _started(monkeypatch, sampling_cfg)
+    _reprice(broker=broker, engine=_engine_before)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    restarted = _session(monkeypatch, broker)
+    _reconcile(restarted)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+
+
+# --- A definite rejection of the replacement --------------------------------
+
+
+def _rejected(
+    monkeypatch, sampling_cfg, order_events: Path
+) -> tuple[_LookupBroker, Any, list[dict[str, Any]]]:
+    token = _reserve(sampling_cfg)
+    broker = _LookupBroker()
+    engine = _session(monkeypatch, broker)
+    _submit_parent(engine, token)
+    sent: list[dict[str, Any]] = []
+    engine._submit_order_to_alpaca = lambda payload: (
+        sent.append(dict(payload))
+        or {"id": _CHILD, "client_order_id": _CHILD_CLIENT, "status": "rejected"}
+    )
+    outcome = _reprice(engine, broker)
+    assert outcome["reason"] == "replacement_rejected"
+    assert len(sent) == 1
+    assert _events(order_events)[-1] == "paper_sampling_passive_reprice_planned"
+    return broker, engine, sent
+
+
+def test_planned_then_rejected_replacement_releases_once_in_a_normal_run(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, _sent = _rejected(monkeypatch, sampling_cfg, order_events)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    _reconcile(engine)
+    _reconcile(engine)
+    # A later restart reloads nothing more to release.
+    _reconcile(_session(monkeypatch, broker))
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.order_id for record in _released(caplog)] == [_PARENT]
+    assert broker.lookups == []
+
+
+def test_planned_then_rejected_replacement_before_any_reconcile_holds_the_slot_after_a_restart(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    # Pinned safe side: the log names the parent as replaced and holds no
+    # row for the rejected child, so the restarted reconcile keeps the slot
+    # (until the day's state rolls over) rather than release on a guess.
+    broker, _engine_before, _sent = _rejected(monkeypatch, sampling_cfg, order_events)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    restarted = _session(monkeypatch, broker)
+    _reconcile(restarted)
+    _reconcile(restarted)
+
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+    assert broker.lookups == []
+
+
+# --- A generation-2 chain across a restart ----------------------------------
+
+
+def test_generation_two_chain_keeps_one_slot_across_a_restart_and_releases_once(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    other_token = _reserve(sampling_cfg)
+    token = _reserve(sampling_cfg)
+    broker = _LookupBroker()
+    engine = _session(monkeypatch, broker)
+    _submit_parent(engine, token)
+    ids = {_CHILD_CLIENT: _CHILD, _CHILD2_CLIENT: _CHILD2}
+    engine._submit_order_to_alpaca = lambda payload: {
+        "id": ids[payload["client_order_id"]],
+        "client_order_id": payload["client_order_id"],
+        "status": "accepted",
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": payload["quantity"],
+    }
+    assert _reprice(engine, broker, generation=1)["replaced"] is True
+    assert list(engine._pending_orders) == [_CHILD]
+    assert _reprice(engine, broker, generation=2)["replaced"] is True
+    assert list(engine._pending_orders) == [_CHILD2]
+    broker.orders[_CHILD2] = (OrderStatus.NEW, "0")
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    restarted = _session(monkeypatch, broker)
+    _reconcile(restarted)
+
+    assert _state(tmp_path)["count"] == 2
+    assert _released(caplog) == []
+    assert list(restarted._pending_orders) == [_CHILD2]
+
+    broker.orders[_CHILD2] = (OrderStatus.CANCELED, "0")
+    _reconcile(restarted)
+    _reconcile(_session(monkeypatch, broker))
+
+    state = _state(tmp_path)
+    assert state["count"] == 1
+    assert [row["reservation_token"] for row in state["reservations"]] == [other_token]
+    assert [record.order_id for record in _released(caplog)] == [_CHILD2]
