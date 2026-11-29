@@ -1247,7 +1247,8 @@ Safety backstops in the netting cycle, not strategy rules. Code:
     as before. Without a usable quote (missing, crossed or stale), or for a
     protective exit whose touch is more than 10% from the last bar close
     (`far_from_bar_close`), the price is the last bar close moved 50 bps the
-    same way. A normal full close whose touch is further from the bar close
+    same way; if that is less aggressive than the arrival touch, the order
+    goes out at the touch. A normal full close whose touch is further from the bar close
     than the price collar is held with `PRICE_COLLAR_BLOCK`
     (`basis=touch_vs_bar_close`). Both pretrade checks see this limit, so a
     move from the bar close inside those bounds does not trip the collar; a
@@ -1255,7 +1256,12 @@ Safety backstops in the netting cycle, not strategy rules. Code:
     or the bar close. `URGENT_EXIT_LIMIT_PRICE | symbol=SYM` logs the price,
     its basis (`quote` or `bar_close_fallback`) and why the quote was not
     used; the decision snapshot keeps it as `urgent_exit_pricing`. Trims, adds
-    and entries keep the bar-close limit.
+    and entries keep the bar-close limit. The urgent flag is carried by every
+    protective exit (including the position-backstop stop-loss and max-hold
+    exits) and every full close to flat, and such an order reaches the broker
+    at its urgent-exit limit, or at the arrival touch when that is more
+    aggressive. Trims, other non-urgent exits, `send_exit_order` and the
+    end-of-day market order are unchanged.
   - **Quote checks:** a protective exit is not held by `STALE_QUOTE_BLOCK`, a
     missing quote (`DERISK_DATA_QUALITY_BLOCK`), the execution-quality gate or
     `SLIPPAGE_CEILING_BLOCK`. A normal full close still meets the stale,

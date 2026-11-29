@@ -3,8 +3,8 @@
 Each test drives the real ``ExecutionEngine.submit_limit_order`` down to a fake
 Alpaca trading client and reads the order request handed to it. Opening
 orders go out at the caller's limit (a pre-execution check may still set a
-different ``limit_price``); orders that close a position keep going out at
-``price_hint``, as before.
+different ``limit_price``); orders that close a position without the
+``urgent_exit`` annotation keep going out at ``price_hint``, as before.
 """
 
 from __future__ import annotations
@@ -234,9 +234,9 @@ def test_pre_execution_check_limit_price_wins(monkeypatch, closing_position):
 
 
 def test_closing_exit_still_goes_out_at_price_hint(monkeypatch):
-    # Pins today's exit behaviour: an urgent netting exit priced at
-    # bid - 10 bps (244.93) with the arrival bid (245.18) as price_hint is
-    # sent at the price_hint. Exit pricing is deliberately left unchanged.
+    # A closing order without the urgent_exit annotation, priced below the
+    # arrival bid (245.18, its price_hint), is still sent at the price_hint.
+    # Urgent exits are covered in test_urgent_exit_reaches_broker.py.
     engine = _make_engine(monkeypatch)
 
     engine.submit_limit_order(
@@ -330,8 +330,8 @@ def test_execute_order_sampling_entry_reaches_broker_at_the_bid(monkeypatch):
 
 
 def test_execute_order_closing_exit_reaches_broker_at_price_hint(monkeypatch):
-    # The netting urgent exit: price is the bid - 10 bps limit, price_hint the
-    # arrival bid. Unchanged: the broker still gets the price_hint.
+    # A closing order without the urgent_exit annotation: price below the
+    # arrival bid, price_hint the bid. Unchanged: the broker gets the price_hint.
     engine = _make_engine(monkeypatch)
 
     engine.execute_order(

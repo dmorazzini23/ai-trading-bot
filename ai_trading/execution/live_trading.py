@@ -20395,6 +20395,24 @@ class ExecutionEngine:
             precheck_order["metadata"] = dict(metadata_raw)
         if isinstance(annotations_raw, Mapping):
             precheck_order["annotations"] = dict(annotations_raw)
+        if (
+            closing_position
+            and isinstance(annotations_raw, Mapping)
+            and _safe_bool(annotations_raw.get("urgent_exit"))
+        ):
+            # An urgent exit (the netting cycle's protective exit or full
+            # close) goes out at its urgent-exit limit, or at the arrival
+            # touch when that is more aggressive (a limit priced from a stale
+            # bar close). Every other closing order keeps the price_hint
+            # read-back.
+            urgent_limit = float(limit_price)
+            arrival_touch = _safe_float(price_hint)
+            if arrival_touch is not None and arrival_touch > 0.0:
+                if side_lower in {"buy", "cover"}:
+                    urgent_limit = max(urgent_limit, arrival_touch)
+                else:
+                    urgent_limit = min(urgent_limit, arrival_touch)
+            precheck_order["limit_price"] = urgent_limit
         if expected_edge_hint is not None:
             precheck_order["expected_net_edge_bps_raw"] = float(expected_edge_hint)
             precheck_order["expected_net_edge_bps"] = float(

@@ -531,8 +531,9 @@ def submit_order_runtime(
 
     be = importlib.import_module("ai_trading.core.bot_engine")
     exec_kwargs = dict(exec_kwargs)
-    # The netting cycle's urgent-exit decision (protective exit or full close);
-    # it only reaches the pretrade intent, never the broker call.
+    # The netting cycle's urgent-exit decision (protective exit or full close).
+    # It reaches the pretrade intent and, for an order that reduces the
+    # position, the broker call as the ``urgent_exit`` annotation.
     urgent_exit_requested = bool(exec_kwargs.pop("urgent_exit", False))
     protective_exit_requested = bool(exec_kwargs.pop("protective_exit", False))
     exit_reference_price = _safe_float(exec_kwargs.pop("exit_reference_price", None))
@@ -783,6 +784,10 @@ def submit_order_runtime(
         exec_kwargs.setdefault("reduce_only", True)
         annotations.setdefault("closing_position", True)
         annotations.setdefault("reduce_only", True)
+        if urgent_exit_requested:
+            # The broker call sends an urgent exit at its urgent-exit limit
+            # (the price passed here), not at the arrival touch.
+            annotations["urgent_exit"] = True
 
     sampling_decision = evaluate_paper_sampling_order(
         cfg,
