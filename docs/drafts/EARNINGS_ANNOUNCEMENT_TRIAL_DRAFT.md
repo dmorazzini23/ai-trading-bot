@@ -160,13 +160,13 @@ sessions follow the exchange calendar, with early closes treated as sessions.
 
 | Item | Fixed value | Why |
 | --- | --- | --- |
-| Universe | Rebuilt on the first session of each month from data through the prior session. Members: Sharadar TICKERS category *Domestic Common Stock* (primary listing NYSE, NASDAQ or NYSE American), delisted names included; unadjusted close ≥ $10 on the prior session; at least 63 sessions of history; the **500** with the highest median daily dollar volume (unadjusted close × volume) over the prior 63 sessions. Never re-ranked mid-month. | After 2004 the announcement premium survives in the 500 largest names and not in the full universe (OXY Table 1). No paper ranks by dollar volume; how closely this list matches a market-cap top 500 is reported. |
+| Universe | Rebuilt on the first session of each month from data through the prior session. Members: category *Domestic Common Stock* (primary listing NYSE, NASDAQ or NYSE American) as of the ranking date, delisted names included. `UNRESOLVED (owner decision):` per vendor documentation, unverified on real files, Sharadar TICKERS is a snapshot giving each security's current category and exchange only, with no dated history, so it cannot supply these as of a past date; the point-in-time source is open, and the runner refuses a snapshot; unadjusted close ≥ $10 on the prior session; at least 63 sessions of history; the **500** with the highest median daily dollar volume (unadjusted close × volume) over the prior 63 sessions. Never re-ranked mid-month. | After 2004 the announcement premium survives in the 500 largest names and not in the full universe (OXY Table 1). No paper ranks by dollar volume; how closely this list matches a market-cap top 500 is reported. |
 | Release events | SEC Form 8-K filings that list **Item 2.02**, per issuer CIK, with the EDGAR acceptance date-time. The first Item 2.02 filing per CIK in any 60-calendar-day span is the release; later ones in that span are ignored for **history**, but see the exit rule. | Public, time-stamped, and includes issuers that later delisted. |
-| Release session R (history) | The first session whose 16:00 close is after the acceptance time. **Acceptance-lag rule:** if the filing's period-of-report (event) date is earlier than its acceptance date, R = the first session on or after the period-of-report date. The time of day is then unknown, and such events are counted. | The first close that can reflect the news. The lag rule stops a late filing from moving the prediction one session late (settlement §5). |
+| Release session R (history) | The first session whose close is after the acceptance time; on an early-close session that is the actual close (13:00), not 16:00 (`APPROVED (Nov 26):` A9 = `actual_session_close`). **Acceptance-lag rule:** if the filing's period-of-report (event) date is earlier than its acceptance date, R = the first session on or after the period-of-report date. The time of day is then unknown, and such events are counted. | The first close that can reflect the news. The lag rule stops a late filing from moving the prediction one session late (settlement §5). |
 | Predicted session P | From the firm's own past release sessions known before the 15:45 decision on P−6: **(1)** P₀ = the first session on or after R(k−4) + 364 calendar days. **(2)** If 56 ≤ P₀ − R(k−1) ≤ 119 calendar days, P = P₀. **(3)** Otherwise, or if R(k−4) is missing, P = the first session on or after R(k−1) + G, where G = the median of the firm's last up to four inter-release gaps (calendar days). Fewer than two gaps: not traded, counted. Steps 1–3 never use a release accepted at or after the decision time. | Savor–Wilson steps 1 and 3 with fixed bounds instead of fitted size-peer percentiles (settlement §3). P is a predicted **reaction** session, because the history uses R. |
-| Ticker mapping | CIK → ticker from Sharadar TICKERS as of the entry date. A CIK that is missing, or that maps to more than one ticker that day, is not traded (counted). | Reused tickers broke earlier probes. `PENDING DATA:` whether the tier's TICKERS carries a CIK. |
+| Ticker mapping | CIK → ticker from a point-in-time securities master as of the entry date. A CIK that is missing, or that maps to more than one ticker that day, is not traded (counted). `UNRESOLVED (owner decision):` per vendor documentation, unverified on real files, Sharadar TICKERS has no CIK column (only a `secfilings` link whose content is undocumented) and no dated history (one row per security, current values), so it cannot give the mapping as of the entry date; which source does is open. | Reused tickers broke earlier probes. |
 | **Entry** | Market-on-close at the close of session **P−6**, decided at 15:45 ET from information available then. | Six sessions of lead time put a release up to five sessions earlier than predicted inside the hold; it is not lost. Returns were positive from t−6 in 1993–2012 (J&S Table 4). `APPROVED (Nov 26):` P−6 (OD6 = 6). The alternative was P−3. |
-| **Exit (hold through the release)** | At 15:45 ET on each session D after the entry session, check whether an Item 2.02 8-K by the CIK has been **accepted after the 15:45 entry decision and no later than 15:45 ET on D**. If yes, sell market-on-close at the close of D. If none has been accepted by 15:45 ET on **P+5**, sell market-on-close at the close of P+5 (**time stop**). At most one entry per CIK per predicted event; no re-entry. | Uses only releases that have **publicly occurred** on EDGAR by the decision time. See "How the exit works" below. |
+| **Exit (hold through the release)** | At 15:45 ET on each session D after the entry session, check whether an Item 2.02 8-K by the CIK has been **accepted at or after the 15:45 entry decision and before 15:45 ET on D** (a filing stamped exactly 15:45:00 is seen at the next session's decision; `APPROVED (Nov 26):` A2 = `accepted_strictly_before_decision_time`, one rule for prediction, no-entry and exit; this replaces the earlier wording "no later than 15:45"). If yes, sell market-on-close at the close of D. If none has been accepted by 15:45 ET on **P+5**, sell market-on-close at the close of P+5 (**time stop**). At most one entry per CIK per predicted event; no re-entry. | Uses only releases that have **publicly occurred** on EDGAR by the decision time. See "How the exit works" below. |
 | Exit session relative to R | Release accepted before 09:30 on D (before the open): exit at the close of D = **R**. Accepted 09:30–15:45 on D: exit at the close of D = R. Accepted after 16:00 on D, or on a non-session day (after the close): R is the next session D′; known at 15:45 on D′; exit at the close of D′ = **R**. Accepted 15:45–16:00 on D: R = D, but it is not known at 15:45, so exit at the close of D+1 = R+1 (counted). Acceptance later than the press release: exit at R+1 or later (counted). | Johnson & So: the reaction-corrected day t is insignificant pooled and positive in low-volatility stocks. Days t+1 and t+2 are negative against non-announcers (−6.7 bps, t = −4.8; −5.3 bps, t = −4.4). So the exit is at the close of R, not R+1. `APPROVED (Nov 26):` close of R (OD4 = `close_of_R`); R+1 is reported only. |
 | Prediction misses | **Early** (release accepted after the P−6 decision but before P): the exit rule fires at that release's R. The hold is shorter, and the release is captured. **Late** within P+5: hold until R, at most 11 close-to-close intervals; captured. **Late beyond P+5**: time stop at P+5, release missed (counted as `time_stopped`). **Released before the P−6 decision:** no entry (no-entry rule below). | Mechanical in every case. Early releases carry good news on average and late ones bad news (Cohen et al.; Savor–Wilson). Both are kept, and the timing classes are reported. `APPROVED (Nov 26):` time stop P+5 (OD5 = 5; matches the ±5-session support band). |
 | Scheduled dates | **Not used.** Neither entry nor exit uses a company-announced or vendor "expected/confirmed" date. | No point-in-time record of announced dates is in the planned data, and vendor calendars can be back-filled. Using only EDGAR acceptance times keeps the exit causal. |
@@ -276,8 +276,8 @@ applies.
 | Threshold | Window A (10-year tier) | Window B (full history) |
 | --- | --- | --- |
 | Scoring sessions | ≥ 2,000 | ≥ 4,800 |
-| Supported years (≥ 230 sessions and ≥ 1,200 predicted events) | ≥ 8 | ≥ 19 |
-| Predicted events eligible by dates and universe | ≥ 12,000 | ≥ 30,000 |
+| Supported years (≥ 230 sessions and ≥ 1,200 eligible events, counted by entry-session year) | ≥ 8 | ≥ 19 |
+| Eligible events: entered in the dates-only schedule with positive weight after the gross cap (`APPROVED (Nov 26):` A22 = `entered_with_positive_weight`) | ≥ 12,000 | ≥ 30,000 |
 | Median universe size | ≥ 480 | ≥ 480 |
 | Releases accepted within [P−5, P+5] (the capture band) | ≥ 60% | ≥ 60% |
 | Releases accepted within [P−1, P+1] | Reported only, no threshold (`APPROVED (Nov 26):` OD10 = null) | same |
@@ -764,11 +764,33 @@ are in the JSON draft); A8 and A23 stay `PENDING DATA:`.
 | A37 | `reported_only.cluster_quarter_of` | Which session's quarter clusters the event t-statistic | `entry_session`, `exit_session` |
 | A38 | `annualization` | Sessions per year for Sharpe and turnover (reported only) | an integer |
 
-The data manifest must also declare `accepted_at_basis: utc_instant`, the
-price and volume adjustment basis (`as_traded` for the unadjusted close and
-volume), `securities_master_basis: point_in_time_history` and the event
-provider. These are declarations; the owner verifies the vendor's time basis
-and adjustment basis at acquisition.
+What each input file is comes from the provenance record its parser writes,
+not from the data manifest: `accepted_at_basis: utc_instant` and the event
+provider for filings; `as_traded` unadjusted close, volume rebuilt from SEP's
+split-adjusted volume by the method in `input_readings.as_traded_volume_rebuild`,
+and the contract's return basis for prices;
+`securities_master_basis: point_in_time_history` for securities (the Sharadar
+TICKERS parser always writes `static_snapshot`, which the runner refuses); the
+benchmark symbol and the stock return basis for the benchmark. The runner
+checks each record against the running parser's code hash, the contract hash,
+the contract's `input_readings` and the file's hash, and checks the securities
+master's structure itself. A record is still a file the owner must keep
+honest; the owner verifies the vendor's time basis and adjustment basis at
+acquisition. No parser exists yet for the benchmark (its source is open), for
+market caps, or for a point-in-time master (its source is open).
+
+Readings that change how the inputs are built are contract fields
+(`input_readings`), all open: IR1 the EDGAR acceptance-time basis
+(`utc_instant` or `new_york_wall_time`); IR2 EDGAR rows dated after
+development end (`refuse`, which also serves files bounded by date at
+acquisition, or `drop_after_loading_whole_file`, which parses every field of
+every row with `json.loads` and then drops the late rows by date before any
+other field of theirs is used); IR3 the SEP column names (per vendor
+documentation, unverified on real files; the adjusted close follows OD13); IR4
+how as-traded volume is rebuilt (implemented:
+`split_adjusted_rescaled_by_close_ratio`). The runner refuses
+`event_source.provider: sharadar_events`: per vendor documentation that table
+carries a date only.
 
 ## What changed from the first draft
 
