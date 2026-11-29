@@ -11,15 +11,19 @@ fixtures, and must be verified against real files before registration: ``SUBMISS
 names), ``submission_columns`` (where the per-filing arrays sit), ``acceptance_instants`` (the
 acceptance-time text) and ``runner_items`` (how items are separated).
 
-Three settings are open owner decisions, so they are required and have no default:
+Two readings are open owner decisions; they are read from the contract's ``input_readings`` (no
+default) and recorded in ``filings_provenance.json``, which the runner checks against the contract:
 
-* ``acceptance_time_basis``: whether the acceptance time's trailing ``Z`` is a true UTC instant
-  (``utc_instant``) or New York wall time labelled ``Z`` (``new_york_wall_time``);
-* ``rows_after_development_end``: a submissions file runs to the day it was fetched, so it holds
-  filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must be
-  trimmed before it reaches this parser); ``drop_by_date_before_reading_other_fields`` reads only
-  those rows' dates and drops them before any other field of theirs is parsed;
-* ``sec_user_agent``: the User-Agent the files were fetched with; only its hash is recorded.
+* ``edgar_acceptance_time_basis``: whether the acceptance time's trailing ``Z`` is a true UTC
+  instant (``utc_instant``) or New York wall time labelled ``Z`` (``new_york_wall_time``);
+* ``edgar_rows_after_development_end``: a submissions file runs to the day it was fetched, so it
+  holds filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must
+  be bounded by date at acquisition or trimmed before it reaches this parser);
+  ``drop_after_loading_whole_file`` loads the whole file with ``json.loads``, so every field of
+  every row, the late ones included, is parsed into memory; the late rows are then dropped by date
+  before any other field of theirs is used, and counted.
+
+``--sec-user-agent`` is the User-Agent the files were fetched with; only its hash is recorded.
 """
 from __future__ import annotations
 
@@ -43,7 +47,7 @@ from ai_trading.tools.registered_strategy_trial import digest, write_json
 LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 ACCEPTANCE_BASES = ("utc_instant", "new_york_wall_time")
-LATE_ROW_RULES = ("refuse", "drop_by_date_before_reading_other_fields")
+LATE_ROW_RULES = ("refuse", "drop_after_loading_whole_file")
 # MUST BE VERIFIED AGAINST REAL FILES: a company's main file, and the overflow pages its ``filings.files`` lists.
 MAIN_FILE = re.compile(r"CIK(\d{10})\.json")
 OVERFLOW_PAGE = re.compile(r"CIK(\d{10})-submissions-\d{3}\.json")
@@ -56,7 +60,7 @@ ACCEPTANCE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0{1,6})?Z
 
 @dataclass(frozen=True)
 class EdgarSettings:
-    """What the parser needs; the three open readings have no default."""
+    """What the parser needs; the open readings have no default."""
 
     forms: tuple[str, ...]
     release_history_start: str
@@ -65,6 +69,7 @@ class EdgarSettings:
     acceptance_time_basis: str
     rows_after_development_end: str
     sec_user_agent: str
+    contract_sha256: str
 
     def __post_init__(self) -> None:
         if self.acceptance_time_basis not in ACCEPTANCE_BASES:
@@ -76,23 +81,22 @@ class EdgarSettings:
                              "there is no default")
         if not self.forms or not all(isinstance(f, str) and f for f in self.forms):
             raise ValueError("forms must be a nonempty list of form types")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.contract_sha256):
+            raise ValueError("contract_sha256 must be the sha256 of the contract the filings are parsed for")
         if not self.release_history_start <= self.development_end < self.holdout[0]:
             raise ValueError("release_history_start must not follow development_end, which must fall before the holdout")
 
 
-def settings_from_contract(contract: dict[str, Any], root: Path, *, acceptance_time_basis: str,
-                           rows_after_development_end: str, sec_user_agent: str) -> EdgarSettings:
-    """Forms and dates from the contract, the holdout from ``<root>/config/research_reset.json``."""
+def settings_from_contract(contract: dict[str, Any], root: Path, *, sec_user_agent: str) -> EdgarSettings:
+    """Forms, dates and the input readings from the validated contract, the holdout from
+    ``<root>/config/research_reset.json``."""
     holdout = trial.policy_holdout(root)
     trial.check_contract_holdout(contract, holdout)
-    forms = trial._get(contract, "event_source.forms")
-    if not isinstance(forms, list):
-        raise ValueError("event_source.forms must be a list")
-    return EdgarSettings(forms=tuple(str(f) for f in forms),
-                         release_history_start=str(trial._get(contract, "release_history_start")),
-                         development_end=str(trial._get(contract, "development_end")), holdout=holdout,
-                         acceptance_time_basis=acceptance_time_basis,
-                         rows_after_development_end=rows_after_development_end, sec_user_agent=sec_user_agent)
+    spec = trial.contract_spec(contract)
+    return EdgarSettings(forms=spec.forms, release_history_start=spec.release_history_start,
+                         development_end=spec.development_end, holdout=holdout,
+                         acceptance_time_basis=spec.acceptance_time_basis, rows_after_development_end=spec.late_row_rule,
+                         sec_user_agent=sec_user_agent, contract_sha256=trial.contract_hash(contract))
 
 
 def submission_files(data_dir: Path) -> tuple[dict[str, Path], dict[str, Path]]:
@@ -196,8 +200,8 @@ def _late_rows(late: pd.Series, dated: list[pd.Series], settings: EdgarSettings,
         return
     for days in dated:
         trial.refuse_holdout_rows(days[late], settings.holdout, label)
-    raise ValueError(f"EDGAR rows dated after development_end {settings.development_end}:{label}; trim the file or choose "
-                     "drop_by_date_before_reading_other_fields")
+    raise ValueError(f"EDGAR rows dated after development_end {settings.development_end}:{label}; bound the file by date "
+                     "at acquisition or trim it (input_readings.edgar_rows_after_development_end is refuse)")
 
 
 def _date_texts(values: list[Any]) -> pd.Series:
@@ -327,38 +331,35 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
     finally:
         if not finished:
             partial.unlink(missing_ok=True)
-    provenance = dict(adapter="ai_trading/tools/earnings_trial_edgar.py", source_format="sec_edgar_submissions_json",
-                      network_used=False, files=len(hashes),
-                      files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(),
-                      acceptance_time_basis=settings.acceptance_time_basis,
-                      rows_after_development_end=settings.rows_after_development_end, forms=list(settings.forms),
-                      release_history_start=settings.release_history_start, development_end=settings.development_end,
-                      holdout=list(settings.holdout),
-                      sec_user_agent_sha256=hashlib.sha256(settings.sec_user_agent.encode()).hexdigest(),
-                      output_sha256=digest(target), declarations=dict(accepted_at_basis="utc_instant", event_provider="sec_edgar"),
-                      files_read=counts["files_read"], rows_read=counts["rows_read"], rows_written=counts["rows_written"],
-                      rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS})
+    provenance = trial.input_provenance(
+        adapter=trial.EDGAR_ADAPTER, contract_sha256=settings.contract_sha256, outputs={"filings": target},
+        declarations={"filings": dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")},
+        readings=dict(edgar_acceptance_time_basis=settings.acceptance_time_basis,
+                      edgar_rows_after_development_end=settings.rows_after_development_end),
+        details=dict(source_format="sec_edgar_submissions_json", files=len(hashes),
+                     files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(), forms=list(settings.forms),
+                     release_history_start=settings.release_history_start, development_end=settings.development_end,
+                     holdout=list(settings.holdout),
+                     sec_user_agent_sha256=hashlib.sha256(settings.sec_user_agent.encode()).hexdigest(),
+                     files_read=counts["files_read"], rows_read=counts["rows_read"], rows_written=counts["rows_written"],
+                     rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}))
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repository-root", type=Path, required=True, help="holds config/research_reset.json (the holdout)")
+    parser.add_argument("--repository-root", type=Path, required=True, help="the git top-level of the running code; holds config/research_reset.json (the holdout)")
     parser.add_argument("--contract", type=Path, required=True, help="the contract: forms and the release history window")
     parser.add_argument("--data-dir", type=Path, required=True, help="local submissions JSON files (git-ignored)")
     parser.add_argument("--output-dir", type=Path, required=True, help="where filings.csv is written (git-ignored)")
-    parser.add_argument("--acceptance-time-basis", choices=ACCEPTANCE_BASES, required=True)
-    parser.add_argument("--rows-after-development-end", choices=LATE_ROW_RULES, required=True)
     parser.add_argument("--sec-user-agent", required=True, help="the User-Agent the files were fetched with (owner supplied)")
     args = parser.parse_args(argv)
-    root = args.repository_root.resolve()
+    root = trial.require_repository_root(args.repository_root)
     contract = json.loads((root / args.contract).resolve().read_text())
-    settings = settings_from_contract(contract, root, acceptance_time_basis=args.acceptance_time_basis,
-                                      rows_after_development_end=args.rows_after_development_end,
-                                      sec_user_agent=args.sec_user_agent)
+    settings = settings_from_contract(contract, root, sec_user_agent=args.sec_user_agent)
     provenance = write_filings(args.data_dir, args.output_dir, settings, root=root)
-    LOGGER.info("EARNINGS_TRIAL_EDGAR_PARSED", extra={k: v for k, v in provenance.items() if isinstance(v, int | str)})
+    LOGGER.info("EARNINGS_TRIAL_EDGAR_PARSED", extra={k: v for k, v in provenance["details"].items() if isinstance(v, int | str)})
     return 0
 
 

@@ -22,14 +22,28 @@ EXAMPLE = REPO / "tests/fixtures/earnings_preannouncement_trial/example_contract
 DRAFT = REPO / "docs/drafts/EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json"
 HOLDOUT = trial.policy_holdout(REPO)
 OPEN_FIELDS = {"campaign_id", "development_start", "price_history_start", "event_source.plausible_acceptance_window_new_york",
-               "prices.return_basis", "support_thresholds.acceptance_hours"}
+               "prices.return_basis", "support_thresholds.acceptance_hours", "input_readings.edgar_acceptance_time_basis",
+               "input_readings.edgar_rows_after_development_end", "input_readings.sharadar_sep_columns",
+               "input_readings.as_traded_volume_rebuild"}
 # Test-only stand-ins for the open items, so the approved values can be checked against the runner; none is a choice.
 STAND_INS = {"campaign_id": "earnings_announcement_trial_test", "development_start": "2004-08-02",
              "price_history_start": "2004-08-02", "prices.return_basis": "total_return_adjusted_close",
              "event_source.plausible_acceptance_window_new_york": {"start": "06:00", "end": "22:00"},
              "support_thresholds.acceptance_hours": {"expected_window": ["16:00", "18:00"], "minimum_share_in_expected_window": 0.1,
                                                      "implausible_window": ["11:00", "14:00"],
-                                                     "maximum_share_in_implausible_window": 0.5}}
+                                                     "maximum_share_in_implausible_window": 0.5},
+             "input_readings.edgar_acceptance_time_basis": "utc_instant",
+             "input_readings.edgar_rows_after_development_end": "refuse",
+             "input_readings.sharadar_sep_columns": dict(close_unadjusted="closeunadj", split_adjusted_close="close",
+                                                         split_adjusted_volume="volume", close_adjusted="closeadj"),
+             "input_readings.as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio"}
+REAL_ROOT_CHECK = trial.require_repository_root
+
+
+@pytest.fixture(autouse=True)
+def _temporary_repository_roots(monkeypatch):
+    """The parsers' CLIs and the runner run against temporary roots here; the real check has its own tests."""
+    monkeypatch.setattr(trial, "require_repository_root", lambda root: Path(root).resolve())
 
 
 def _set(payload, path, value):
@@ -60,8 +74,9 @@ def _policy(root: Path, **fields):
     (root / "config/research_reset.json").write_text(json.dumps({k: v for k, v in policy.items() if v is not None}))
 
 
-def _reader(directory: Path, frames: dict[str, pd.DataFrame | Path], payload=None):
-    """A manifest reader over the given frames (or files); missing inputs are header-only files."""
+def _reader(directory: Path, frames: dict[str, pd.DataFrame | Path], payload=None, provenance=None):
+    """A manifest reader over the given frames (or parser output files with their ``provenance`` records); missing
+    inputs are header-only files with synthetic provenance."""
     payload = payload or example()
     spec = trial.contract_spec(payload)
     directory.mkdir(parents=True, exist_ok=True)
@@ -77,9 +92,14 @@ def _reader(directory: Path, frames: dict[str, pd.DataFrame | Path], payload=Non
         else:
             (source if source is not None else pd.DataFrame(columns=header)).to_csv(path, index=False)
         files[name] = path
-    manifest = trial._manifest_for(directory, files, payload, spec)
-    canonical = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return trial.ManifestReader(manifest, payload, canonical, spec, holdout=HOLDOUT), spec
+    records = {}
+    for name, record in (provenance or {}).items():
+        records[name] = directory / record.name
+        if record.resolve() != records[name].resolve():
+            shutil.copyfile(record, records[name])
+    manifest = trial._manifest_for(directory, files, payload, spec, provenance=records)
+    return trial.ManifestReader(manifest, payload, trial.contract_hash(payload), spec, holdout=HOLDOUT,
+                                synthetic_inputs=True), spec
 
 
 # --- task 2: the holdout guard --------------------------------------------------------------------------
@@ -284,8 +304,8 @@ def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001", liste
 
 def _edgar_settings(**changes):
     values = dict(forms=("8-K",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
-                  acceptance_time_basis="utc_instant", rows_after_development_end="drop_by_date_before_reading_other_fields",
-                  sec_user_agent="synthetic-test-agent")
+                  acceptance_time_basis="utc_instant", rows_after_development_end="drop_after_loading_whole_file",
+                  sec_user_agent="synthetic-test-agent", contract_sha256=trial.contract_hash(example()))
     return edgar.EdgarSettings(**(values | changes))
 
 
@@ -312,14 +332,43 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
              period_of_report="2016-05-03"),
         dict(accession="0001-15-000007", cik="1001", form="8-K", items="5.02;2.02", accepted_at="2015-08-04T11:30:00+00:00",
              period_of_report="2015-07-31")]
-    assert provenance["rows_dropped"] == dict(after_development_end=2, other_forms=2, before_release_history_start=1)
-    assert provenance["rows_read"] == 7 and provenance["rows_written"] == 2 and provenance["files_read"] == 2
+    details = provenance["details"]
+    assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, before_release_history_start=1)
+    assert details["rows_read"] == 7 and details["rows_written"] == 2 and details["files_read"] == 2
     assert provenance["network_used"] is False
     assert "synthetic-test-agent" not in (tmp_path / "out/filings_provenance.json").read_text()
-    reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"})
+    assert provenance["adapter"] == trial.EDGAR_ADAPTER and provenance["contract_sha256"] == trial.contract_hash(example())
+    assert provenance["readings"] == dict(edgar_acceptance_time_basis="utc_instant",
+                                          edgar_rows_after_development_end="drop_after_loading_whole_file")
+    reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"},
+                           provenance={"filings": tmp_path / "out/filings_provenance.json"})
+    assert reader.declarations()["filings"] == dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")
     parsed = reader.filings(spec)
     assert sorted(parsed.accession) == ["0001-15-000007", "0001-16-000001"]
     assert str(parsed.accepted_at.iloc[0].tz) == "America/New_York"
+
+
+def test_the_runner_refuses_parser_output_whose_readings_differ_from_the_contract(tmp_path):
+    edgar.write_filings(_edgar_dir(tmp_path / "edgar", MAIN_ROWS, PAGE_ROWS), tmp_path / "out", _edgar_settings())
+    record_path = tmp_path / "out/filings_provenance.json"
+    record = json.loads(record_path.read_text())
+    record["readings"]["edgar_acceptance_time_basis"] = "new_york_wall_time"  # hash and files untouched
+    record_path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="parsed with edgar_acceptance_time_basis='new_york_wall_time'; the contract says"):
+        _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"}, provenance={"filings": record_path})
+    # Parsed under one contract, read under another (a different reading changes the contract hash too).
+    edgar.write_filings(_edgar_dir(tmp_path / "edgar2", MAIN_ROWS, PAGE_ROWS), tmp_path / "out2", _edgar_settings())
+    other = example()
+    other["input_readings"]["edgar_rows_after_development_end"] = "refuse"
+    with pytest.raises(ValueError, match="parsed for another contract"):
+        _reader(tmp_path / "inputs2", {"filings": tmp_path / "out2/filings.csv"}, other,
+                provenance={"filings": tmp_path / "out2/filings_provenance.json"})
+    # A parser whose code changed since it wrote the record.
+    record = json.loads((tmp_path / "out2/filings_provenance.json").read_text())
+    (tmp_path / "out2/filings_provenance.json").write_text(json.dumps(record | {"adapter_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="different version of ai_trading/tools/earnings_trial_edgar.py"):
+        _reader(tmp_path / "inputs3", {"filings": tmp_path / "out2/filings.csv"},
+                provenance={"filings": tmp_path / "out2/filings_provenance.json"})
 
 
 def test_edgar_refuse_mode_stops_on_holdout_and_late_rows(tmp_path):
@@ -349,6 +398,8 @@ def test_edgar_acceptance_time_basis_is_explicit_and_unknowable_wall_times_are_r
     ({"sec_user_agent": " "}, "sec_user_agent is required"),
     ({"acceptance_time_basis": "assume_utc"}, "acceptance_time_basis is an open owner decision"),
     ({"rows_after_development_end": "keep"}, "rows_after_development_end is an open owner decision"),
+    ({"rows_after_development_end": "drop_by_date_before_reading_other_fields"}, "open owner decision"),  # renamed
+    ({"contract_sha256": ""}, "contract_sha256"),
     ({"development_end": HOLDOUT[0]}, "before the holdout"),
 ])
 def test_edgar_open_settings_are_required(changes, match):
@@ -358,20 +409,22 @@ def test_edgar_open_settings_are_required(changes, match):
 
 def test_edgar_cli_requires_the_user_agent_and_reads_the_holdout_from_the_policy(tmp_path):
     source, out = tmp_path / "data/edgar", tmp_path / "artifacts/out"
+    base = ["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source)]
     with pytest.raises(SystemExit):
-        edgar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
-                    "--output-dir", str(out), "--acceptance-time-basis", "utc_instant",
-                    "--rows-after-development-end", "refuse"])
+        edgar.main([*base, "--output-dir", str(out)])
+    with pytest.raises(SystemExit):  # the readings come from the contract, never from the command line
+        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent", "synthetic-test-agent",
+                    "--acceptance-time-basis", "utc_instant"])
     _policy(tmp_path)
     _edgar_dir(source, MAIN_ROWS[:3])
     with pytest.raises(ValueError, match="data/ or artifacts/"):
-        edgar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
-                    "--output-dir", str(tmp_path / "out"), "--acceptance-time-basis", "utc_instant",
-                    "--rows-after-development-end", "refuse", "--sec-user-agent", "synthetic-test-agent"])
-    assert edgar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
-                       "--output-dir", str(out), "--acceptance-time-basis", "utc_instant",
-                       "--rows-after-development-end", "refuse", "--sec-user-agent", "synthetic-test-agent"]) == 0
-    assert json.loads((out / "filings_provenance.json").read_text())["holdout"] == list(HOLDOUT)
+        edgar.main([*base, "--output-dir", str(tmp_path / "out"), "--sec-user-agent", "synthetic-test-agent"])
+    assert edgar.main([*base, "--output-dir", str(out), "--sec-user-agent", "synthetic-test-agent"]) == 0
+    written = json.loads((out / "filings_provenance.json").read_text())
+    assert written["details"]["holdout"] == list(HOLDOUT)
+    assert written["readings"]["edgar_rows_after_development_end"] == example()["input_readings"]["edgar_rows_after_development_end"]
+    with pytest.raises(ValueError, match="not the git top-level"):
+        REAL_ROOT_CHECK(tmp_path)
 
 
 def test_edgar_refuses_co_registrant_accessions_missing_report_dates_and_stray_files(tmp_path):
@@ -448,9 +501,12 @@ def _sharadar_dir(directory: Path, sep_rows=SEP_ROWS, tickers=TICKERS):
 
 
 def _sharadar_settings(**changes):
+    basis = changes.get("return_basis", "total_return_adjusted_close")
+    columns = trial.SHARADAR_SEP_COLUMNS | {"close_adjusted": trial.SHARADAR_RETURN_COLUMN.get(basis, "closeadj")}
     values = dict(price_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
-                  return_basis="total_return_adjusted_close", volume_reading="split_adjusted_rescaled_by_close_ratio",
-                  volume_column="volume", tickers_file="tickers.csv", prices_file="sep.csv")
+                  return_basis="total_return_adjusted_close", volume_rebuild="split_adjusted_rescaled_by_close_ratio",
+                  sep_columns=tuple(sorted(columns.items())), tickers_file="tickers.csv", prices_file="sep.csv",
+                  contract_sha256=trial.contract_hash(example()))
     return sharadar.SharadarSettings(**(values | changes))
 
 
@@ -464,30 +520,49 @@ def test_sharadar_exports_become_runner_securities_and_prices_the_runner_reads(t
     assert list(prices.columns) == trial.PRICE_COLUMNS
     assert prices.values.tolist() == [[101, "2015-01-02", 100.0, 1000.0, 49.0], [102, "2015-01-05", 20.0, 500.0, 20.0],
                                       [103, "2015-01-06", 30.0, 900.0, 29.0]]
-    assert provenance["sep_rows_dropped"] == dict(before_price_history_start=1) and provenance["price_rows_written"] == 3
-    assert provenance["tickers_rows_dropped"] == dict(first_priced_after_development_end=1, other_tables=1, without_price_dates=0)
-    assert provenance["securities_without_cik"] == 1 and provenance["securities_written"] == 3
-    assert provenance["securities_by_label"] == dict(category={"Domestic Common Stock": 3}, exchange={"NASDAQ": 2, "NYSE": 1})
-    assert provenance["declarations"] == dict(price_basis=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded",
-                                                               close_adjusted="total_return_adjusted_close"),
-                                              securities_master_basis="static_snapshot")
-    reader, _ = _reader(tmp_path / "inputs", {"prices": tmp_path / "out/prices.csv",
-                                              "securities": tmp_path / "out/securities.csv"})
-    assert len(reader.securities()) == 3
+    details = provenance["details"]
+    assert details["sep_rows_dropped"] == dict(before_price_history_start=1) and details["price_rows_written"] == 3
+    assert details["tickers_rows_dropped"] == dict(first_priced_after_development_end=1, other_tables=1, without_price_dates=0)
+    assert details["securities_without_cik"] == 1 and details["securities_written"] == 3
+    assert details["securities_by_label"] == dict(category={"Domestic Common Stock": 3}, exchange={"NASDAQ": 2, "NYSE": 1})
+    assert provenance["declarations"] == dict(
+        prices=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded_rebuilt_by:split_adjusted_rescaled_by_close_ratio",
+                    close_adjusted="total_return_adjusted_close"),
+        securities=dict(securities_master_basis="static_snapshot"))
+    records = {"prices": tmp_path / "out/sharadar_provenance.json"}
+    reader, _ = _reader(tmp_path / "inputs", {"prices": tmp_path / "out/prices.csv"}, provenance=records)
     present, arrays = reader.price_matrices(["close_unadjusted"], ["2015-01-02", "2015-01-05", "2015-01-06"],
                                             ["101", "102", "103"])
     assert present.sum() == 3 and arrays["close_unadjusted"][0, 0] == 100.0
 
 
-def test_sharadar_column_choices_follow_the_open_settings(tmp_path):
+def test_sharadar_volume_is_always_rebuilt_and_never_declared_as_traded(tmp_path):
     sharadar.write_inputs(_sharadar_dir(tmp_path / "s"), tmp_path / "out", _sharadar_settings(
-        return_basis="price_return_dividends_omitted", volume_reading="column_is_as_traded"))
+        return_basis="price_return_dividends_omitted"))
     prices = pd.read_csv(tmp_path / "out/prices.csv")
-    assert prices.close_adjusted.tolist() == [50.0, 20.0, 30.0] and prices.volume_unadjusted.tolist() == [2000.0, 500.0, 900.0]
-    for changes, match in (({"return_basis": None}, "OD13"), ({"volume_reading": "guess"}, "volume basis"),
+    # SEP volume is split-adjusted (vendor documentation): 2000 x close 50 / closeunadj 100 is 1000 as traded.
+    assert prices.close_adjusted.tolist() == [50.0, 20.0, 30.0] and prices.volume_unadjusted.tolist() == [1000.0, 500.0, 900.0]
+    declared = json.loads((tmp_path / "out/sharadar_provenance.json").read_text())["declarations"]["prices"]
+    assert declared["volume_unadjusted"] == "as_traded_rebuilt_by:split_adjusted_rescaled_by_close_ratio"
+    assert not hasattr(sharadar, "VOLUME_READINGS") and sharadar.VOLUME_REBUILDS == ("split_adjusted_rescaled_by_close_ratio",)
+    for changes, match in (({"return_basis": None}, "OD13"), ({"volume_rebuild": "column_is_as_traded"}, "open owner decision"),
+                           ({"volume_rebuild": ""}, "open owner decision"),
+                           ({"sep_columns": (("close_adjusted", "close"),)}, "sharadar_sep_columns"),
                            ({"development_end": HOLDOUT[0]}, "before the holdout")):
         with pytest.raises(ValueError, match=match):
             _sharadar_settings(**changes)
+    with pytest.raises(SystemExit):  # the old command-line readings are gone
+        sharadar.main(["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(tmp_path / "s"),
+                       "--output-dir", str(tmp_path / "o"), "--tickers-file", "tickers.csv", "--prices-file", "sep.csv",
+                       "--volume-reading", "column_is_as_traded", "--volume-column", "volume"])
+    # A hand edit declaring the split-adjusted volume as traded is refused by the runner.
+    sharadar.write_inputs(_sharadar_dir(tmp_path / "t"), tmp_path / "out2", _sharadar_settings())
+    record_path = tmp_path / "out2/sharadar_provenance.json"
+    record = json.loads(record_path.read_text())
+    record["declarations"]["prices"]["volume_unadjusted"] = "as_traded"
+    record_path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="the contract needs"):
+        _reader(tmp_path / "inputs", {"prices": tmp_path / "out2/prices.csv"}, provenance={"prices": record_path})
 
 
 def test_sharadar_refuses_holdout_and_late_rows_before_reading_any_price(tmp_path):
@@ -508,11 +583,16 @@ def test_sharadar_refuses_ambiguous_joins_and_its_snapshot_master_is_refused_by_
                               tmp_path / "out", _sharadar_settings())
     assert sharadar.cik_from_secfilings("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193") == "320193"
     assert sharadar.cik_from_secfilings(None) == sharadar.cik_from_secfilings("https://example.invalid/") == ""
-    reader_dir = tmp_path / "inputs"
-    _reader(reader_dir, {})
-    manifest = json.loads((reader_dir / "manifest.json").read_text())
-    (reader_dir / "manifest.json").write_text(json.dumps(manifest | {"securities_master_basis": sharadar.MASTER_BASIS}))
-    payload = example()
+    # The TICKERS snapshot is refused by the runner whatever the manifest says: the manifest cannot declare it.
+    sharadar.write_inputs(_sharadar_dir(tmp_path / "c"), tmp_path / "out", _sharadar_settings())
+    records = {name: tmp_path / "out/sharadar_provenance.json" for name in ("prices", "securities")}
+    files = {"prices": tmp_path / "out/prices.csv", "securities": tmp_path / "out/securities.csv"}
     with pytest.raises(ValueError, match="static securities snapshot"):
-        trial.ManifestReader(reader_dir / "manifest.json", payload, manifest["contract_hash"], trial.contract_spec(payload),
-                             holdout=HOLDOUT)
+        _reader(tmp_path / "inputs", files, provenance=records)
+    record = json.loads(records["securities"].read_text())
+    record["declarations"]["securities"] = dict(securities_master_basis="point_in_time_history")
+    (tmp_path / "forged.json").write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="contradicts what ai_trading/tools/earnings_trial_sharadar.py writes"):
+        _reader(tmp_path / "inputs2", files, provenance=dict(records, securities=tmp_path / "forged.json"))
+    with pytest.raises(ValueError, match="no dated history"):  # the same rows under a synthetic history declaration
+        _reader(tmp_path / "inputs3", {"securities": tmp_path / "out/securities.csv"})[0].securities()

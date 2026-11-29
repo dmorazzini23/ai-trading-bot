@@ -112,6 +112,18 @@
   "prices": {
     "return_basis": "total_return_adjusted_close"
   },
+  "input_readings": {
+    "note": "Synthetic placeholders for the tests; the owner has decided none of these.",
+    "edgar_acceptance_time_basis": "utc_instant",
+    "edgar_rows_after_development_end": "drop_after_loading_whole_file",
+    "sharadar_sep_columns": {
+      "close_unadjusted": "closeunadj",
+      "split_adjusted_close": "close",
+      "split_adjusted_volume": "volume",
+      "close_adjusted": "closeadj"
+    },
+    "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio"
+  },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [
     {
