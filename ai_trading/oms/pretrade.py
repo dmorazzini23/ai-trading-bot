@@ -1700,8 +1700,10 @@ def _risk_metric_value(intent_value: float | None, ledger: Any, metric: str) -> 
     value = _ledger_metric_value(ledger, metric)
     if value is None and metric not in _UNAVAILABLE_RISK_METRICS_LOGGED:
         _UNAVAILABLE_RISK_METRICS_LOGGED.add(metric)
+        # The metric is in the message so the per-message log throttle cannot
+        # fold one metric's warning into another's.
         logger.warning(
-            "PRETRADE_RISK_METRIC_UNAVAILABLE",
+            f"PRETRADE_RISK_METRIC_UNAVAILABLE | metric={metric}",
             extra={"metric": metric, "effect": "gate_not_enforced_for_order"},
         )
     return value

@@ -199,6 +199,14 @@ def execute_netting_submission(
     if closing_short or closing_long:
         submit_extra["closing_position"] = True
         submit_extra["reduce_only"] = True
+    # The prelude's account reading, so the submit check judges the same one;
+    # without a reading the submit check reads the account itself.
+    account_risk = {
+        key: getattr(intent, key, None)
+        for key in ("daily_loss_pct", "daily_loss_abs", "intraday_drawdown")
+    }
+    if any(value is not None for value in account_risk.values()):
+        submit_extra["account_risk"] = account_risk
     if urgent_exit:
         submit_extra["urgent_exit"] = True
         submit_extra["protective_exit"] = bool(protective_exit)
