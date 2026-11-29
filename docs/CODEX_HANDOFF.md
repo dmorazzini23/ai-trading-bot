@@ -1,6 +1,55 @@
 # Current handoff
 
-## November 29: account loss and drawdown limits applied at the netting prelude, deployed (`b845686f2`) (start here)
+## November 29 (afternoon): watchdog and end-of-day exit fixes deployed (`fdf9d523b`) (start here)
+
+- **Running bot:** `fdf9d523b` since 15:54 UTC November 29 (Sunday, market
+  closed, flat at deploy). Config hash unchanged (`043df350…`). Full suite on
+  `fdf9d523b`: 6,972 passed, 2 skipped. Release check passes both phases.
+  First four minutes: no restarts, health `healthy`, no errors, no
+  end-of-day or watchdog alert while the market is closed.
+- **Watchdog (`decision_loop_watchdog.py`):** a stall alert counts as sent
+  only after the send returns, so a failed send is retried on the next check;
+  the check loop catches the listed runtime failures plus `CalendarError`;
+  any other failure ends the thread with `ALERT_DECISION_LOOP_WATCHDOG_DIED`
+  and health reports `monitored: false`. No blanket catch, by owner decision.
+- **End-of-day exit (`execution_flow.py`):** a closing order that ends
+  unfilled is retried under a numbered id (`eod-{date}-{sym}-{side}-2`, …),
+  counted from durable state and capped at ceil(lead/60) attempts; a retry
+  subtracts open closing orders; a position that flipped side raises an
+  alert. `check_eod_positions_after_close` runs from the closed-market branch
+  of `run_cycle` and emits `ALERT_EOD_FLATTEN_INCOMPLETE | stage=window|after_close`
+  once, with `open_positions` and `reasons` as the first fields. End-of-day
+  exits carry the paper-sampling evidence label.
+- **Tests added:** `tests/execution/test_eod_exit_replay.py`,
+  `tests/monitoring/test_decision_loop_watchdog_cadence.py`,
+  `tests/core/test_netting_exit_account_limits.py`.
+- **Reviews:** watchdog, merge as is. End-of-day, merge after fixes (twice);
+  all confirmed defects fixed. The last two small edits (alert field order,
+  single clock read) are covered by tests but were not re-reviewed.
+- **Known gaps, not fixed:** a restart after midnight or over a weekend is
+  not picked up by the post-close check; broker reads failing all evening
+  give warnings only; a narrow over-cover when the engine's own cover order
+  is not yet listed; a halted bot alerts every evening. Unproven against the
+  real broker: Alpaca "order not found" payloads, and order/position
+  consistency straight after a fill.
+- **Check on Monday November 30:** no `PRETRADE_RISK_METRIC_UNAVAILABLE`
+  after the first order attempt; no `ALERT_DECISION_LOOP_WATCHDOG_DIED`; any
+  `ALERT_EOD_FLATTEN_INCOMPLETE` or numbered `eod-…-2` order id means the
+  new path ran and should be read in full.
+- **Rollback:** stop, `git checkout --detach b845686f2`, restore
+  `runtime/release_spec.b845686f2.bak.json`, start.
+- **Not yet exercised:** none of `768800ff5`, `541e4b1bf`, `9cf38e878`,
+  `b845686f2` or `fdf9d523b` has traded a session.
+- **Findings from the November 29 read-only reports (no code changed):**
+  paper evidence review has 0 pairs because records are rejected as
+  `paper_account_identity_unverified`; sampling orders are submitted
+  300–390 s after bar close; some fills sit outside the recorded limits; one
+  TCA row never finalised; sampling symbols are hard-coded AAPL/AMZN/MSFT at
+  about 2.5 round trips a session.
+- **Parked, not merged:** `claude/earnings-trial-runner` (`9404afaff`, local
+  only, nothing registered) until Sharadar data is available.
+
+## November 29: account loss and drawdown limits applied at the netting prelude, deployed (`b845686f2`)
 
 - **Running bot:** `b845686f2` since 04:45:18 UTC November 29 (Sunday, market
   closed, flat at deploy), no restarts, health `healthy`, no errors in the
@@ -32,12 +81,6 @@
   `runtime/release_spec.9cf38e878.bak.json`, start.
 - **Not yet exercised:** none of `768800ff5`, `541e4b1bf`, `9cf38e878` or
   `b845686f2` has traded a session.
-- **In progress (not merged), November 29:** `claude/earnings-trial-runner`
-  (holdout guard, next-open fill, offline EDGAR and Sharadar parsers);
-  `claude/eod-exit-replay` (offline proof of the end-of-day exit);
-  `claude/exit-limit-tests` (urgent and protective exits against the loss
-  limits; watchdog test gaps). Read-only reports under way: paper execution
-  costs, sampling duration, vendor facts for the earnings decision sheet.
 
 ## November 28 (evening): legacy `bot_engine.main()` path and callerless code removed and deployed (`9cf38e878`)
 
