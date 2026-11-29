@@ -266,11 +266,13 @@ def test_stall_path_is_alert_only(alert_calls) -> None:
             imported.add(str(node.module))
     assert imported <= {
         "__future__",
+        "sys",
         "threading",
         "time",
         "datetime",
         "typing",
         "zoneinfo",
+        "exchange_calendars.errors",
         "ai_trading.exception_family",
         "ai_trading.logging",
         "ai_trading.monitoring.alerts",

@@ -8,6 +8,7 @@ is sent: the alert sender is replaced by a recorder.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -15,8 +16,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from exchange_calendars.errors import NoSessionsError
 
-from ai_trading.monitoring import decision_loop_watchdog as watchdog
+from ai_trading.monitoring import alerts, decision_loop_watchdog as watchdog
 
 THRESHOLD = watchdog.DECISION_LOOP_STALL_THRESHOLD_SECONDS
 REPEAT = watchdog.DECISION_LOOP_STALL_REPEAT_SECONDS
@@ -260,20 +262,13 @@ def test_alert_sender_failure_is_logged_and_the_check_loop_keeps_running(
     assert failures[0] == {"error": "alert sender down", "error_type": "RuntimeError"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "defect: evaluate() records the alert as sent (_last_alert_mono, _alerts_sent) before "
-        "emit_runtime_alert runs, so a failed send is not retried until the next repeat window"
-    ),
-)
 def test_alert_that_failed_to_send_is_retried_on_the_next_check(
     monkeypatch: pytest.MonkeyPatch, clock: _Clock
 ) -> None:
-    attempts: list[float] = []
+    attempts: list[dict[str, Any]] = []
 
-    def _flaky_sender(_event: str, **_kwargs: Any) -> None:
-        attempts.append(clock.mono)
+    def _flaky_sender(_event: str, **kwargs: Any) -> None:
+        attempts.append({"mono": clock.mono, **kwargs["details"]})
         if len(attempts) == 1:
             raise RuntimeError("alert sender down")
 
@@ -281,39 +276,225 @@ def test_alert_that_failed_to_send_is_retried_on_the_next_check(
     _arm(clock)
     _progress(clock, 1)
 
-    _run(clock, int(THRESHOLD // CHECK) + 5)
+    first_alert_check = int(THRESHOLD // CHECK) + 1
+    _run(clock, first_alert_check)
+    assert len(attempts) == 1
+    assert watchdog.get_decision_loop_snapshot(mono=clock.mono)["alerts_sent"] == 0
 
-    # The operator must hear about the stall within a few checks, not 30 minutes on.
-    assert len(attempts) >= 2
+    # The very next check retries; the retry is alert 1 because nothing was sent.
+    _run(clock, 1)
+    assert len(attempts) == 2
+    assert attempts[1]["mono"] - attempts[0]["mono"] == CHECK
+    assert [a["alert_number"] for a in attempts] == [1, 1]
+    assert watchdog.get_decision_loop_snapshot(mono=clock.mono)["alerts_sent"] == 1
+
+    # Once it got through, the repeat window applies from the successful send.
+    _run(clock, int(REPEAT // CHECK) - 1)
+    assert len(attempts) == 2
+    _run(clock, 1)
+    assert [a["alert_number"] for a in attempts] == [1, 1, 2]
+
+
+def test_a_sender_that_keeps_failing_is_retried_every_check_and_never_counted(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _Clock,
+    warnings_logged: list[tuple[str, dict[str, Any]]],
+) -> None:
+    attempts: list[int] = []
+
+    def _broken_sender(_event: str, **kwargs: Any) -> None:
+        attempts.append(kwargs["details"]["alert_number"])
+        raise RuntimeError("alert sender down")
+
+    monkeypatch.setattr(watchdog, "emit_runtime_alert", _broken_sender)
+    _arm(clock)
+    _progress(clock, 1)
+
+    _run(clock, int(THRESHOLD // CHECK) + 10)
+
+    assert attempts == [1] * 10  # one try per check once stalled, all "alert 1"
+    failures = [msg for msg, _ in warnings_logged if msg == "DECISION_LOOP_WATCHDOG_CHECK_FAILED"]
+    assert len(failures) == 10  # the send's exception is still logged, every time
+    snapshot = watchdog.get_decision_loop_snapshot(mono=clock.mono)
+    assert (snapshot["stalled"], snapshot["alerts_sent"]) == (True, 0)
+
+
+def test_a_check_while_a_send_is_in_flight_does_not_send_again(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    sends: list[int] = []
+    overlapping: list[dict[str, Any] | None] = []
+
+    def _slow_sender(_event: str, **kwargs: Any) -> None:
+        sends.append(kwargs["details"]["alert_number"])
+        if len(sends) == 1:
+            # Another caller checks while this send has not returned yet (the
+            # watchdog lock is not held here, so it does not deadlock).
+            overlapping.append(watchdog.check_decision_loop_stall(now=clock.now, mono=clock.mono))
+            overlapping.append(
+                watchdog.check_decision_loop_stall(now=clock.now, mono=clock.mono + REPEAT)
+            )
+
+    monkeypatch.setattr(watchdog, "emit_runtime_alert", _slow_sender)
+    _arm(clock)
+    _progress(clock, 1)
+    clock.advance(THRESHOLD + 1)
+
+    details = watchdog.check_decision_loop_stall(now=clock.now, mono=clock.mono)
+
+    assert details is not None and details["alert_number"] == 1
+    assert overlapping == [None, None]
+    assert sends == [1]
+    assert watchdog.get_decision_loop_snapshot(mono=clock.mono)["alerts_sent"] == 1
+
+
+def test_a_send_that_finishes_after_recovery_is_not_counted_for_the_next_stall(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    sends: list[int] = []
+
+    def _sender(_event: str, **kwargs: Any) -> None:
+        sends.append(kwargs["details"]["alert_number"])
+        if len(sends) == 1:
+            # The loop resumes and the recovery is seen while the send is in flight.
+            _progress(clock, 2)
+            assert watchdog.check_decision_loop_stall(now=clock.now, mono=clock.mono) is None
+
+    monkeypatch.setattr(watchdog, "emit_runtime_alert", _sender)
+    _arm(clock)
+    _progress(clock, 1)
+    clock.advance(THRESHOLD + 1)
+    assert watchdog.check_decision_loop_stall(now=clock.now, mono=clock.mono) is not None
+
+    snapshot = watchdog.get_decision_loop_snapshot(mono=clock.mono)
+    assert (snapshot["stalled"], snapshot["alerts_sent"]) == (False, 0)
+    clock.advance(THRESHOLD + 1)
+    assert watchdog.check_decision_loop_stall(now=clock.now, mono=clock.mono)["alert_number"] == 1
 
 
 class _UnlistedFailure(Exception):
-    """An exception outside AI_TRADING_FALLBACK_EXCEPTIONS (for example a client library's own)."""
+    """An exception outside the check loop's handled types (for example a client library's own)."""
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "defect: _run only catches AI_TRADING_FALLBACK_EXCEPTIONS, so any other Exception "
-        "(an alert-sender or calendar library error) ends the thread; stall alerts stop silently"
-    ),
-)
-def test_check_loop_survives_an_exception_outside_the_fallback_family(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
-) -> None:
+@pytest.fixture
+def errors_logged(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    """Records the real alert function's ERROR lines without logging them."""
+
+    records: list[tuple[str, dict[str, Any]]] = []
+
+    def _spy(msg: str, *_args: Any, **kwargs: Any) -> None:
+        records.append((msg, dict(kwargs.get("extra") or {})))
+
+    monkeypatch.setattr(alerts.logger, "error", _spy)
+    return records
+
+
+def _raise_on_first_check(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> dict[str, int]:
     calls = {"n": 0}
 
     def _evaluate(**_kwargs: Any) -> None:
         calls["n"] += 1
         if calls["n"] == 1:
-            raise _UnlistedFailure("library error")
+            raise exc
 
     monkeypatch.setattr(watchdog._WATCHDOG, "evaluate", _evaluate)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(RuntimeError("alert sender down"), id="fallback-family"),
+        pytest.param(KeyError("America/New_York"), id="zoneinfo-not-found-is-a-keyerror"),
+        pytest.param(ValueError("bad json"), id="json-decode-is-a-valueerror"),
+        pytest.param(
+            NoSessionsError(calendar_name="XNYS", start="2026-11-25", end="2026-11-25"),
+            id="exchange-calendars-error",
+        ),
+    ],
+)
+def test_check_loop_survives_the_handled_exception_types(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _Clock,
+    warnings_logged: list[tuple[str, dict[str, Any]]],
+    errors_logged: list[tuple[str, dict[str, Any]]],
+    exc: Exception,
+) -> None:
+    calls = _raise_on_first_check(monkeypatch, exc)
 
     ticks = _run(clock, 3)
 
-    assert ticks.index == 3
-    assert calls["n"] == 3
+    assert (ticks.index, calls["n"]) == (3, 3)
+    failures = [extra for msg, extra in warnings_logged if msg == "DECISION_LOOP_WATCHDOG_CHECK_FAILED"]
+    assert [f["error_type"] for f in failures] == [type(exc).__name__]
+    assert errors_logged == []
+
+
+def test_an_unlisted_exception_ends_the_check_loop_loudly_and_health_says_unmonitored(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _Clock,
+    errors_logged: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """The loop cannot survive arbitrary exceptions: a blanket ``except Exception``
+    is forbidden in runtime code. An exception outside the handled types therefore
+    still ends the thread, but never silently: an ERROR alert names the exception
+    type, the exception keeps propagating (to ``threading.excepthook``), and the
+    health view reports ``monitored: false`` until the watchdog is started again.
+    """
+
+    calls = _raise_on_first_check(monkeypatch, _UnlistedFailure("library error"))
+    thread = watchdog.start_decision_loop_watchdog(check_seconds=3600.0)
+    try:
+        assert watchdog.get_decision_loop_snapshot(mono=clock.mono)["monitored"] is True
+
+        with pytest.raises(_UnlistedFailure):
+            _run(clock, 3)
+
+        assert calls["n"] == 1
+        died = [extra for msg, extra in errors_logged if msg == watchdog.WATCHDOG_DIED_EVENT]
+        assert len(died) == 1
+        assert died[0]["error_type"] == "_UnlistedFailure"
+        assert died[0]["error"] == "library error"
+        assert died[0]["monitored"] is False
+        assert died[0]["severity"] == "error"
+        snapshot = watchdog.get_decision_loop_snapshot(mono=clock.mono)
+        # The real thread is still alive here (it only waits), yet the loop died.
+        assert (snapshot["armed"], snapshot["thread_alive"], snapshot["monitored"]) == (True, True, False)
+    finally:
+        watchdog.stop_decision_loop_watchdog()
+        thread.join(timeout=2.0)
+
+
+def test_an_unlisted_exception_kills_the_real_thread_with_the_death_alert(
+    monkeypatch: pytest.MonkeyPatch, errors_logged: list[tuple[str, dict[str, Any]]]
+) -> None:
+    hooked: list[type[BaseException] | None] = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: hooked.append(args.exc_type))
+    _raise_on_first_check(monkeypatch, _UnlistedFailure("library error"))
+
+    thread = watchdog.start_decision_loop_watchdog(check_seconds=0.01)
+    thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    assert hooked == [_UnlistedFailure]
+    assert [msg for msg, _ in errors_logged] == [watchdog.WATCHDOG_DIED_EVENT]
+    snapshot = watchdog.get_decision_loop_snapshot()
+    assert (snapshot["armed"], snapshot["monitored"]) == (True, False)
+
+
+def test_a_normal_stop_is_quiet(
+    clock: _Clock,
+    sent: list[dict[str, Any]],
+    warnings_logged: list[tuple[str, dict[str, Any]]],
+    errors_logged: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _arm(clock)
+    _progress(clock, 1)
+
+    ticks = _run(clock, 5)
+
+    assert ticks.index == 5
+    assert (sent, warnings_logged, errors_logged) == ([], [], [])
 
 
 # --- market session edges -------------------------------------------------------
