@@ -7,6 +7,15 @@
 > scored. A runner exists and has been tested on synthetic data only.
 > `config/research_reset.json` is unchanged.
 >
+> **Owner approvals written in, November 29, 2026.** The owner approved the
+> recommendations on November 26, 2026
+> ([decision sheet](EARNINGS_TRIAL_DECISION_SHEET.md), sections 1 and 2). Each
+> approved choice is marked `APPROVED (Nov 26):` below, and the values are
+> also in the unregistered JSON draft
+> [`EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json`](EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json),
+> whose null fields are the items still open. The approval fixes values; it
+> does not register this draft or claim the trial. This file is still a draft.
+>
 > Fields marked `OWNER DECISION:` or `PENDING DATA:` must be settled before
 > registration. Once the contract is registered, every rule below is frozen,
 > and any change needs a new campaign id (precedent: the opening-range
@@ -69,11 +78,21 @@ consumed and the real-money gate is unchanged.
 - Runner: `ai_trading/tools/earnings_preannouncement_trial.py`. Written and
   tested on synthetic data only (`tests/tools/test_earnings_preannouncement_trial.py`);
   it has read no market, vendor or EDGAR data. Its contract must also set the
-  fields listed under "Contract fields the runner adds" below.
+  fields listed under "Contract fields the runner adds" below. It reads the
+  holdout window from `config/research_reset.json`, requires the contract to
+  repeat it, and refuses any input file with a row dated inside it after
+  reading only the file's date columns.
+- Input parsers (offline, no download code):
+  `ai_trading/tools/earnings_trial_edgar.py` (EDGAR submissions JSON to the
+  `filings` input) and `ai_trading/tools/earnings_trial_sharadar.py` (TICKERS
+  and SEP exports to `securities` and `prices`). They read local files from a
+  git-ignored directory and were tested on synthetic fixtures only; each
+  assumption about the real file layout must be checked against real files.
 - Ledger: `artifacts/earnings_announcement_trial_<YYYYMMDD>/campaign_state.json`
   (gitignored), created with `experiment_ledger.register_campaign` before any
   data is acquired.
-- `OWNER DECISION:` the campaign id's date suffix is the registration date.
+- `APPROVED (Nov 26):` the campaign id's date suffix is the registration date
+  (OD0); the date itself is set at registration.
 
 ## Hypothesis
 
@@ -146,14 +165,14 @@ sessions follow the exchange calendar, with early closes treated as sessions.
 | Release session R (history) | The first session whose 16:00 close is after the acceptance time. **Acceptance-lag rule:** if the filing's period-of-report (event) date is earlier than its acceptance date, R = the first session on or after the period-of-report date. The time of day is then unknown, and such events are counted. | The first close that can reflect the news. The lag rule stops a late filing from moving the prediction one session late (settlement §5). |
 | Predicted session P | From the firm's own past release sessions known before the 15:45 decision on P−6: **(1)** P₀ = the first session on or after R(k−4) + 364 calendar days. **(2)** If 56 ≤ P₀ − R(k−1) ≤ 119 calendar days, P = P₀. **(3)** Otherwise, or if R(k−4) is missing, P = the first session on or after R(k−1) + G, where G = the median of the firm's last up to four inter-release gaps (calendar days). Fewer than two gaps: not traded, counted. Steps 1–3 never use a release accepted at or after the decision time. | Savor–Wilson steps 1 and 3 with fixed bounds instead of fitted size-peer percentiles (settlement §3). P is a predicted **reaction** session, because the history uses R. |
 | Ticker mapping | CIK → ticker from Sharadar TICKERS as of the entry date. A CIK that is missing, or that maps to more than one ticker that day, is not traded (counted). | Reused tickers broke earlier probes. `PENDING DATA:` whether the tier's TICKERS carries a CIK. |
-| **Entry** | Market-on-close at the close of session **P−6**, decided at 15:45 ET from information available then. | Six sessions of lead time put a release up to five sessions earlier than predicted inside the hold; it is not lost. Returns were positive from t−6 in 1993–2012 (J&S Table 4). `OWNER DECISION:` P−6 (recommended) or P−3 (less pre-release variance; loses releases 3–5 sessions early). |
+| **Entry** | Market-on-close at the close of session **P−6**, decided at 15:45 ET from information available then. | Six sessions of lead time put a release up to five sessions earlier than predicted inside the hold; it is not lost. Returns were positive from t−6 in 1993–2012 (J&S Table 4). `APPROVED (Nov 26):` P−6 (OD6 = 6). The alternative was P−3. |
 | **Exit (hold through the release)** | At 15:45 ET on each session D after the entry session, check whether an Item 2.02 8-K by the CIK has been **accepted after the 15:45 entry decision and no later than 15:45 ET on D**. If yes, sell market-on-close at the close of D. If none has been accepted by 15:45 ET on **P+5**, sell market-on-close at the close of P+5 (**time stop**). At most one entry per CIK per predicted event; no re-entry. | Uses only releases that have **publicly occurred** on EDGAR by the decision time. See "How the exit works" below. |
-| Exit session relative to R | Release accepted before 09:30 on D (before the open): exit at the close of D = **R**. Accepted 09:30–15:45 on D: exit at the close of D = R. Accepted after 16:00 on D, or on a non-session day (after the close): R is the next session D′; known at 15:45 on D′; exit at the close of D′ = **R**. Accepted 15:45–16:00 on D: R = D, but it is not known at 15:45, so exit at the close of D+1 = R+1 (counted). Acceptance later than the press release: exit at R+1 or later (counted). | Johnson & So: the reaction-corrected day t is insignificant pooled and positive in low-volatility stocks. Days t+1 and t+2 are negative against non-announcers (−6.7 bps, t = −4.8; −5.3 bps, t = −4.4). So the exit is at the close of R, not R+1. `OWNER DECISION:` close of R (recommended) or close of R+1. |
-| Prediction misses | **Early** (release accepted after the P−6 decision but before P): the exit rule fires at that release's R. The hold is shorter, and the release is captured. **Late** within P+5: hold until R, at most 11 close-to-close intervals; captured. **Late beyond P+5**: time stop at P+5, release missed (counted as `time_stopped`). **Released before the P−6 decision:** no entry (no-entry rule below). | Mechanical in every case. Early releases carry good news on average and late ones bad news (Cohen et al.; Savor–Wilson). Both are kept, and the timing classes are reported. `OWNER DECISION:` time stop P+5 (recommended; matches the ±5-session support band) or P+10. |
+| Exit session relative to R | Release accepted before 09:30 on D (before the open): exit at the close of D = **R**. Accepted 09:30–15:45 on D: exit at the close of D = R. Accepted after 16:00 on D, or on a non-session day (after the close): R is the next session D′; known at 15:45 on D′; exit at the close of D′ = **R**. Accepted 15:45–16:00 on D: R = D, but it is not known at 15:45, so exit at the close of D+1 = R+1 (counted). Acceptance later than the press release: exit at R+1 or later (counted). | Johnson & So: the reaction-corrected day t is insignificant pooled and positive in low-volatility stocks. Days t+1 and t+2 are negative against non-announcers (−6.7 bps, t = −4.8; −5.3 bps, t = −4.4). So the exit is at the close of R, not R+1. `APPROVED (Nov 26):` close of R (OD4 = `close_of_R`); R+1 is reported only. |
+| Prediction misses | **Early** (release accepted after the P−6 decision but before P): the exit rule fires at that release's R. The hold is shorter, and the release is captured. **Late** within P+5: hold until R, at most 11 close-to-close intervals; captured. **Late beyond P+5**: time stop at P+5, release missed (counted as `time_stopped`). **Released before the P−6 decision:** no entry (no-entry rule below). | Mechanical in every case. Early releases carry good news on average and late ones bad news (Cohen et al.; Savor–Wilson). Both are kept, and the timing classes are reported. `APPROVED (Nov 26):` time stop P+5 (OD5 = 5; matches the ±5-session support band). |
 | Scheduled dates | **Not used.** Neither entry nor exit uses a company-announced or vendor "expected/confirmed" date. | No point-in-time record of announced dates is in the planned data, and vendor calendars can be back-filled. Using only EDGAR acceptance times keeps the exit causal. |
 | No entry | Not in that month's universe; an Item 2.02 release by the same CIK accepted in the 45 calendar days before the 15:45 decision on P−6 (it already reported); no valid daily bar on P−6; the CIK is already held; P+5 after the last development session; P−6 before the first scoring session. | All causal at the decision time. |
 | Delisting while held | Exit at the last available close. In a required stress case, −30% replaces that exit return. | As in the swing contract. |
-| Sizing | Each new position gets 1% of equity, held at that weight (no drift), never resized. Gross exposure is capped at 100%: if a session's new entries would exceed the cap, all of that session's new entries are scaled down equally to fit. No leverage. | No sizing parameter to fit. `OWNER DECISION:` 1% (recommended) or 2%. |
+| Sizing | Each new position gets 1% of equity, held at that weight (no drift), never resized. Gross exposure is capped at 100%: if a session's new entries would exceed the cap, all of that session's new entries are scaled down equally to fit. No leverage. | No sizing parameter to fit. `APPROVED (Nov 26):` 1% (OD8, `sizing.slot_weight: 0.01`). |
 | Costs | **2 bps per side decides.** At 5 bps per side the strategy must still beat the control (stress). 1 bp and 10 bps are reported. Costs apply to every entry and exit. | Auction fills pay no spread against the auction price; the SEC fee on sales is about 0.28 bps. |
 | Deciding control | **Exposure-matched equal-weight universe:** each session, the strategy's gross weight spread equally over all current universe members, at no cost. | Closest analogue to the literature's non-announcer benchmark; removes market, size and earnings-season drift. |
 | Second control | **Exposure-matched SPY**, at no cost. | The owner's practical question and the real-money gate's benchmark. `PENDING DATA:` SPY daily bars (Alpaca). |
@@ -251,7 +270,8 @@ for example fewer executed events than the threshold below.
 ### Support thresholds
 
 Checked from dates only before the claim (`--support-audit`; no price or
-return is read). `PENDING DATA:` the final numbers depend on the window.
+return is read). `APPROVED (Nov 26):` window B (OD2), so the window B column
+applies.
 
 | Threshold | Window A (10-year tier) | Window B (full history) |
 | --- | --- | --- |
@@ -260,8 +280,8 @@ return is read). `PENDING DATA:` the final numbers depend on the window.
 | Predicted events eligible by dates and universe | ≥ 12,000 | ≥ 30,000 |
 | Median universe size | ≥ 480 | ≥ 480 |
 | Releases accepted within [P−5, P+5] (the capture band) | ≥ 60% | ≥ 60% |
-| Releases accepted within [P−1, P+1] | Reported. `OWNER DECISION:` threshold or report only | same |
-| Item 2.02 filings whose period-of-report date is earlier than the acceptance date | Reported. `PENDING DATA:` ceiling (recommended 10%) | same |
+| Releases accepted within [P−1, P+1] | Reported only, no threshold (`APPROVED (Nov 26):` OD10 = null) | same |
+| Item 2.02 filings whose period-of-report date is earlier than the acceptance date | At most 10% (`APPROVED (Nov 26):` OD11 = 0.10); the measured share comes from the audit | same |
 | Events whose universe-ranking window contains that event's own release session | **0** | **0** |
 | Universe members with a resolved CIK | ≥ 95% | ≥ 95% |
 
@@ -309,7 +329,7 @@ The second part of the overlap diagnostic therefore becomes a pass condition:
 entries outside the reversal loser basket must meet the primary criterion on
 their own. If they do not, the trial fails with the label
 `overlaps_consumed_reversal`, and the budget is consumed. The owner can
-overrule this before registration.
+overrule this before registration. **Approved (Nov 26): kept.**
 
 ### Overlap diagnostic (pre-registered; the out-of-basket test is a pass condition)
 
@@ -347,7 +367,8 @@ on its own evidence of overlap.
 
 ## Usable date range
 
-`OWNER DECISION:` depends on the Sharadar tier chosen on December 3.
+`APPROVED (Nov 26):` window B (OD2 = B, full history). The tier itself is
+bought on the owner's word; its first price date is still `PENDING DATA:`.
 
 - **Window A (Prices, 10 years):** prices from about December 2016
   (`PENDING DATA:` the tier's exact first date). Scoring sessions
@@ -518,8 +539,11 @@ stocks). Costs (4 bps per round trip) matter, but they do not decide this.
   retired.
 - The holdout is never re-scored, and a fail is never followed by a variant
   on the same window.
-- `OWNER DECISION:` adopt this check as written. It reads 2026 data outside
-  the holdout for the warm-up; earlier contracts did not need that.
+- `APPROVED (Nov 26):` adopted as written (OD12). It reads 2026 data outside
+  the holdout for the warm-up; earlier contracts did not need that. The
+  runner only records the flag: it refuses any holdout run, and its readers
+  refuse any input row dated inside the holdout that `config/research_reset.json`
+  states. The check needs its own reviewed code.
 
 ## Safeguards (how this test could fool us)
 
@@ -643,46 +667,61 @@ exit-session cases and `time_stop: P+5`), `no_entry`, `sizing`,
    `swing_reversal_trial_20261115` was ruled on November 25, 2026.
    *Recommendation:* approve only if a pass chance of roughly 5–15% is
    acceptable for one budget. Weigh the mechanism-overlap finding first.
+   **Approved (Nov 26), with window B.**
 2. **Sharadar tier: window A or B.** *Recommendation:* B. Its power is about
    1.5× better (needed mean 10–14 bps against 16–20), it is wholly
-   post-2004, and it has the 2016–2025 decay check.
+   post-2004, and it has the 2016–2025 decay check. **Approved (Nov 26): B.**
 3. **Release-date source.** *Recommendation:* EDGAR, with the owner
    supplying the User-Agent string. The exit rule needs acceptance
-   time-of-day, which EVENTS may lack.
+   time-of-day, which EVENTS may lack. **Approved (Nov 26): `sec_edgar`.**
+   The User-Agent string itself is still the owner's to supply.
 4. **Exit session.** *Recommendation:* the close of R. The alternative is
    R+1; Johnson & So find t+1 and t+2 negative against non-announcers.
+   **Approved (Nov 26): `close_of_R`.**
 5. **Time stop.** *Recommendation:* P+5, which matches the ±5 support band.
    The alternative is P+10: more late releases captured, more non-event
-   exposure.
+   exposure. **Approved (Nov 26): 5.**
 6. **Entry session.** *Recommendation:* P−6, which captures releases up to
    five sessions early. The alternative is P−3: less pre-release variance,
-   but releases 3–5 sessions early are lost.
+   but releases 3–5 sessions early are lost. **Approved (Nov 26): 6.**
 7. **Execution.** *Recommendation:* MOC on both legs at 2 bps per side. The
-   alternative is next-open at 5 bps.
-8. **Slot size.** *Recommendation:* 1%. The alternative is 2%: fewer cap
-   events, coarser whole-share rounding.
+   alternative is next-open at 5 bps. **Approved (Nov 26): MOC on both legs,
+   `primary_per_side_cost_bps: 2`.** No approved decision uses a next-open
+   fill, so the runner does not build one and refuses `next_open`.
+8. **Slot size.** *Recommendation:* 1%. The alternative is 2%: more cap
+   events (the 100% cap binds above 50 open positions instead of 100) and
+   finer whole-share rounding. **Approved (Nov 26): 1%
+   (`sizing.slot_weight: 0.01`).** (Corrected: the earlier wording had the
+   2% trade-off reversed.)
 9. **Deciding control.** *Recommendation:* the exposure-matched equal-weight
-   universe, with SPY as the second control.
+   universe, with SPY as the second control. **Approved (Nov 26).**
 10. **P±1 accuracy.** *Recommendation:* report only, with no threshold. The
-    ±5 capture band is what the hold-through rule needs.
+    ±5 capture band is what the hold-through rule needs. **Approved (Nov 26):
+    report only (null).**
 11. **Acceptance-lag ceiling.** *Recommendation:* refuse in the support audit
     if more than 10% of Item 2.02 filings are accepted after their
-    period-of-report date. The value is pending data.
+    period-of-report date. **Approved (Nov 26): 0.10**, fixed before the audit
+    sees data; the measured share comes from the audit.
 12. **Holdout consistency check.** *Recommendation:* adopt as written.
+    **Approved (Nov 26): adopted** (recorded only by the runner).
 13. **Dividend handling.** *Recommendation:* a total-return adjusted close if
     the tier has one; otherwise price return, with omission reported.
+    **Still open:** it depends on the tier's documentation.
 14. **Item 12 filings (2003–2004) for window B.** *Recommendation:* no. Keep
     the 2005 start; it is post-break and needs no unverified source.
+    **Approved (Nov 26): `["2.02"]` only.**
 15. **Reported-only So–Wang split** (each entry's own prior 3-session return,
     by quintile). *Recommendation:* add it. It does not change the overlap
-    diagnostic and helps read it.
+    diagnostic and helps read it. **Approved (Nov 26): `true`.**
 
 ### Contract fields the runner adds (readings the draft leaves open)
 
 The runner has no defaults. Besides the decisions above, the contract must
 set each field below, where the draft is silent or can be read two ways. A
 field with one supported value asks the owner to confirm the runner's only
-implemented reading; any other value is refused.
+implemented reading; any other value is refused. **Approved (Nov 26):** every
+row below except A8 and A23, at the decision sheet's section 2 values (they
+are in the JSON draft); A8 and A23 stay `PENDING DATA:`.
 
 | No. | Contract field | What it decides | Supported values |
 | --- | --- | --- | --- |

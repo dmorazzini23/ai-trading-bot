@@ -1,0 +1,222 @@
+{
+  "campaign_id": null,
+  "status": "draft_not_registered",
+  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2). Every null field is still open: campaign_id waits for the registration date (OD0); price_history_start and development_start wait for the tier's first price date; prices.return_basis is OD13; event_source.plausible_acceptance_window_new_york is A8; support_thresholds.acceptance_hours is A23. Registration, the claim and the single fit each need the owner's word.",
+  "run_kind": "development_trial",
+  "runner": "ai_trading/tools/earnings_preannouncement_trial.py",
+  "max_trials": 1,
+  "hypotheses": [
+    "earnings_announcement_p6_through_release_top500_moc_long_only_v1"
+  ],
+  "versions": [
+    "long_only"
+  ],
+  "promotion_authority": false,
+  "runtime_authority": false,
+  "owner_decisions": {
+    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); OD13 stays open.",
+    "approved_on": "2026-11-26",
+    "hypothesis_approved": true,
+    "window": "B"
+  },
+  "development_start": null,
+  "price_history_start": null,
+  "release_history_start": "2004-08-23",
+  "scoring_start": "2005-04-01",
+  "development_end": "2025-12-31",
+  "holdout_start": "2026-09-09",
+  "holdout_end": "2026-12-08",
+  "annualization": 252,
+  "session_rules": {
+    "timezone": "America/New_York",
+    "calendar": "exchange_calendar",
+    "decision_lead_minutes_before_close": 15,
+    "decision_time_on_early_close": "lead_minutes_before_actual_close",
+    "filing_visibility": "accepted_strictly_before_decision_time"
+  },
+  "universe": {
+    "size": 500,
+    "categories": [
+      "Domestic Common Stock"
+    ],
+    "exchanges": [
+      "NYSE",
+      "NASDAQ",
+      "NYSE American"
+    ],
+    "minimum_unadjusted_close": 10,
+    "minimum_history_sessions": 63,
+    "dollar_volume_window_sessions": 63,
+    "missing_bar_rule": "median_over_available_bars_in_window",
+    "tie_break": "security_id_ascending"
+  },
+  "event_source": {
+    "provider": "sec_edgar",
+    "forms": [
+      "8-K"
+    ],
+    "items": [
+      "2.02"
+    ],
+    "acceptance_time_of_day_required": true,
+    "dedupe_days": 60,
+    "dedupe_anchor": "last_kept_release",
+    "dedupe_boundary": "ignore_if_fewer_days_than_dedupe_days",
+    "plausible_acceptance_window_new_york": null
+  },
+  "release_session_rule": {
+    "close_time_basis": "actual_session_close",
+    "acceptance_lag_rule": "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it"
+  },
+  "prediction_rule": {
+    "year_ago_days": 364,
+    "year_ago_lag_releases": 4,
+    "bound_min_days": 56,
+    "bound_max_days": 119,
+    "median_gap_count": 4,
+    "minimum_gaps": 2,
+    "fractional_median_gap": "ceil"
+  },
+  "ticker_mapping": {
+    "ambiguous": "not_traded",
+    "ambiguity_scope": "securities_in_universe_categories_and_exchanges"
+  },
+  "entry": {
+    "offset_sessions_before_P": 6,
+    "execution": "market_on_close"
+  },
+  "exit_rule": {
+    "public_information_basis": "edgar_acceptance_only",
+    "exit_session": "close_of_R",
+    "time_stop_sessions_after_P": 5,
+    "execution": "market_on_close"
+  },
+  "no_entry": {
+    "recent_release_days": 45,
+    "recent_release_basis": "any_qualifying_filing"
+  },
+  "delisting": {
+    "exit": "last_available_close",
+    "stress_return": -0.3,
+    "stress_mode": "replace_final_interval_return",
+    "missing_bar_while_held": "carry_at_last_close"
+  },
+  "sizing": {
+    "slot_weight": 0.01,
+    "gross_cap": 1.0,
+    "same_close_exits_free_capacity": true,
+    "zero_weight_entries_block_reentry": false
+  },
+  "prices": {
+    "return_basis": null
+  },
+  "primary_per_side_cost_bps": 2,
+  "cost_tiers": [
+    {
+      "name": "primary",
+      "per_side_bps": 2,
+      "role": "decision"
+    },
+    {
+      "name": "stress",
+      "per_side_bps": 5,
+      "role": "required_positive_at_stress"
+    },
+    {
+      "name": "one",
+      "per_side_bps": 1,
+      "role": "reported_only"
+    },
+    {
+      "name": "ten",
+      "per_side_bps": 10,
+      "role": "reported_only"
+    }
+  ],
+  "costs": {
+    "entry_cost_interval": "first_held_interval"
+  },
+  "controls": {
+    "deciding": "exposure_matched_equal_weight_universe",
+    "second": "exposure_matched_spy",
+    "benchmark_symbol": "SPY",
+    "equal_weight_universe_month": "month_of_interval_start_session",
+    "missing_member_return": "carry_at_last_close"
+  },
+  "folds": "calendar_year_of_session",
+  "bootstrap": {
+    "unit": "circular_blocks_of_observations",
+    "block_sessions": 21,
+    "replicates": 10000,
+    "seed": 20261124,
+    "lower_quantile": 0.0125,
+    "quantile_method": "linear"
+  },
+  "support_thresholds": {
+    "minimum_scoring_sessions": 4800,
+    "minimum_supported_years": 19,
+    "minimum_sessions_per_supported_year": 230,
+    "minimum_events_per_supported_year": 1200,
+    "minimum_eligible_events": 30000,
+    "minimum_median_universe_size": 480,
+    "capture_band_sessions": 5,
+    "minimum_capture_band_share": 0.6,
+    "capture_band_basis": "detection_session",
+    "within_one_session_band": 1,
+    "minimum_share_within_one_session": null,
+    "maximum_acceptance_lag_share": 0.1,
+    "maximum_events_with_own_release_in_ranking_window": 0,
+    "minimum_resolved_cik_share": 0.95,
+    "minimum_executed_events": 25000,
+    "eligible_event_definition": "entered_with_positive_weight",
+    "acceptance_hours": null
+  },
+  "support_audit": {
+    "required_before_claim": true,
+    "kind": "event_and_session_date_only",
+    "universe_basis": "unadjusted_close_and_volume_no_returns"
+  },
+  "acceptance": {
+    "positive_lower_bound_vs_equal_weight_at_primary": true,
+    "positive_lower_bound_vs_cash_at_primary": true,
+    "positive_mean_vs_spy_at_primary": true,
+    "positive_mean_vs_equal_weight_at_stress": true,
+    "minimum_positive_years": 14,
+    "positive_mean_vs_equal_weight_under_delisting_stress": true,
+    "decay_check_period": {
+      "start": "2016-01-01",
+      "end": "2025-12-31"
+    }
+  },
+  "overlap_diagnostic": {
+    "basket_size": 30,
+    "second_variant_universe_size": 300,
+    "second_variant_ranking": "this_contract_dollar_volume_rank",
+    "lookback_sessions": 5,
+    "minimum_group_size": 5,
+    "return_window_end": "entry_session_close",
+    "unranked_entries": "out_of_basket",
+    "pass_condition": "out_of_basket_lower_bound_vs_equal_weight_at_primary",
+    "subset_weights": "full_run_weights",
+    "label_rule": "only_when_other_criteria_pass",
+    "notice_ratio": 2
+  },
+  "reported_only": {
+    "alternative_versions": [
+      "close_of_R_plus_1",
+      "close_of_P_minus_1_or_earlier_detection"
+    ],
+    "trailing_window_end": "prior_session_close",
+    "split_breakpoints": "universe_cross_section_on_entry_session",
+    "volatility_sessions": 63,
+    "prior_return_sessions": 252,
+    "so_wang_split": true,
+    "so_wang_sessions": 3,
+    "event_abnormal_benchmark": "universe_members_without_release_within_window",
+    "non_announcer_window_sessions": 5,
+    "cluster_quarter_of": "exit_session"
+  },
+  "holdout_policy": {
+    "consistency_check_adopted": true
+  }
+}
