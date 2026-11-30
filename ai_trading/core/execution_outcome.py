@@ -23,6 +23,7 @@ class SubmittedOrderState:
     fill_fees: float
     persistable_fill: bool
     submitted_qty: float | None = None
+    submitted_limit_price: float | None = None
 
 
 def normalize_submitted_order(
@@ -55,6 +56,8 @@ def normalize_submitted_order(
     if requested_qty is None:
         requested_qty = float(abs(delta_shares))
     submitted_qty = safe_float(extract_order_value(order, "qty", "quantity"))
+    # The broker's record of the limit actually sent (None for a market order).
+    submitted_limit_price = safe_float(extract_order_value(order, "limit_price"))
     fill_price = safe_float(
         extract_order_value(
             order,
@@ -93,6 +96,7 @@ def normalize_submitted_order(
         fill_fees=float(fill_fees),
         persistable_fill=bool(persistable_fill),
         submitted_qty=submitted_qty,
+        submitted_limit_price=submitted_limit_price,
     )
 
 
@@ -110,19 +114,30 @@ def record_successful_submission(
     order_state: SubmittedOrderState,
     proposals: Sequence[Any],
 ) -> None:
-    """Persist ledger/runtime state for a submitted order."""
+    """Persist ledger/runtime state for a submitted order.
+
+    The ledger row records the order as the broker accepted it: the sent
+    quantity and limit price from the broker's order, never the decision bar
+    close (``price``) or the pre-clamp request (kept as ``requested_qty``).
+    ``price`` still prices the turnover bookkeeping below, as before.
+    """
     if ledger is not None:
+        sent_limit_price = order_state.submitted_limit_price
         ledger.record(
             LedgerEntry(
                 client_order_id=client_order_id,
                 symbol=symbol,
                 bar_ts=bar_ts.isoformat(),
-                qty=float(abs(delta_shares)),
+                qty=order_state.submitted_qty,
                 side=side,
-                limit_price=price,
+                limit_price=sent_limit_price,
                 ts=now.isoformat(),
                 broker_order_id=order_state.broker_order_id,
                 status=order_state.status_text or None,
+                requested_qty=float(abs(delta_shares)),
+                limit_price_source=(
+                    "broker_order" if sent_limit_price is not None else None
+                ),
             )
         )
     state.last_order_bar_ts[symbol] = bar_ts

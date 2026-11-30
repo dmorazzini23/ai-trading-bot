@@ -32,6 +32,31 @@ def test_ledger_idempotency(tmp_path):
     assert reloaded.seen_client_order_id(client_order_id)
 
 
+def test_ledger_row_carries_sent_order_fields(tmp_path):
+    import json
+
+    path = tmp_path / "ledger.jsonl"
+    ledger = OrderLedger(str(path), lookback_hours=24.0)
+    ledger.record(
+        LedgerEntry(
+            client_order_id="cid-sent",
+            symbol="MSFT",
+            bar_ts="2026-11-20T15:00:00+00:00",
+            qty=1.0,
+            side="buy",
+            limit_price=484.47,
+            ts=datetime.now(UTC).isoformat(),
+            requested_qty=32.0,
+            limit_price_source="broker_order",
+        )
+    )
+    row = json.loads(path.read_text(encoding="utf-8").strip())
+    assert row["qty"] == 1.0
+    assert row["limit_price"] == 484.47
+    assert row["requested_qty"] == 32.0
+    assert row["limit_price_source"] == "broker_order"
+
+
 def test_ledger_record_permission_error_is_logged(monkeypatch, tmp_path, caplog):
     path = tmp_path / "ledger.jsonl"
     ledger = OrderLedger(str(path), lookback_hours=24.0)

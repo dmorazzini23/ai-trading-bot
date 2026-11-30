@@ -90,3 +90,91 @@ def test_record_successful_submission_updates_state_and_turnover() -> None:
     assert len(recorded) == 1
     assert state.last_order_client_id["AAPL"] == "coid-aapl-1"
     assert len(state.turnover_dollars) == 2
+
+
+def test_normalize_submitted_order_reads_sent_limit_from_wrapped_broker_order() -> None:
+    from ai_trading.core.bot_engine import _extract_order_value
+
+    broker_order = SimpleNamespace(
+        id="broker-2", status="pending_new", qty="1", limit_price="484.47"
+    )
+    wrapper = SimpleNamespace(order=broker_order, status="pending_new")
+
+    result = normalize_submitted_order(
+        wrapper,
+        delta_shares=32,
+        extract_order_value=_extract_order_value,
+        extract_order_fill_timestamp=lambda _obj: None,
+        normalize_order_status_token=lambda value: str(value).strip().lower(),
+        safe_float=lambda value: float(value) if value is not None else None,
+        has_persistable_fill=lambda **_kwargs: False,
+    )
+
+    assert result.submitted_qty == 1.0
+    assert result.submitted_limit_price == 484.47
+
+
+def _ledger_order_state(**overrides: object) -> SubmittedOrderState:
+    fields: dict[str, object] = {
+        "status_text": "pending_new",
+        "status_token": "pending_new",
+        "broker_order_id": "broker-1",
+        "filled_qty": 0.0,
+        "requested_qty": 1.0,
+        "fill_price": None,
+        "fill_timestamp": None,
+        "fill_fees": 0.0,
+        "persistable_fill": False,
+        "submitted_qty": 1.0,
+        "submitted_limit_price": 484.47,
+    }
+    fields.update(overrides)
+    return SubmittedOrderState(**fields)  # type: ignore[arg-type]
+
+
+def _record_with(order_state: SubmittedOrderState) -> tuple[list[object], SimpleNamespace]:
+    recorded: list[object] = []
+
+    class _Ledger:
+        def record(self, entry) -> None:
+            recorded.append(entry)
+
+    state = SimpleNamespace(last_order_bar_ts={}, last_order_client_id={}, turnover_dollars={})
+    record_successful_submission(
+        ledger=_Ledger(),
+        state=state,
+        symbol="MSFT",
+        client_order_id="coid-msft-1",
+        bar_ts=datetime(2026, 11, 20, 15, 0, tzinfo=UTC),
+        delta_shares=32,
+        side="buy",
+        price=483.125,
+        now=datetime(2026, 11, 20, 15, 5, tzinfo=UTC),
+        order_state=order_state,
+        proposals=[SimpleNamespace(sleeve="day", target_dollars=100.0)],
+    )
+    return recorded, state
+
+
+def test_record_successful_submission_ledger_holds_sent_limit_and_qty() -> None:
+    recorded, state = _record_with(_ledger_order_state())
+
+    entry = recorded[0]
+    assert entry.limit_price == 484.47
+    assert entry.limit_price_source == "broker_order"
+    assert entry.qty == 1.0
+    assert entry.requested_qty == 32.0
+    # Turnover bookkeeping still prices the requested delta at the decision price.
+    assert sum(state.turnover_dollars.values()) == 32 * 483.125
+
+
+def test_record_successful_submission_never_labels_bar_close_as_limit() -> None:
+    recorded, _ = _record_with(
+        _ledger_order_state(submitted_limit_price=None, submitted_qty=None)
+    )
+
+    entry = recorded[0]
+    assert entry.limit_price is None
+    assert entry.limit_price_source is None
+    assert entry.qty is None
+    assert entry.requested_qty == 32.0

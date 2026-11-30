@@ -805,3 +805,179 @@ def test_account_risk_metrics_are_empty_when_account_unavailable():
     metrics = account_risk_metrics(be, ctx, now=datetime(2026, 11, 9, 15, 0, tzinfo=UTC))
 
     assert metrics == {"daily_loss_pct": None, "daily_loss_abs": None, "intraday_drawdown": None}
+
+
+class _WrappedBrokerOrderEngine(_DummyExecEngine):
+    """Returns the broker order wrapped the way the live engine's result is."""
+
+    def execute_order(
+        self,
+        symbol: str,
+        side: object,
+        qty: int,
+        *,
+        price: float | None = None,
+        **kwargs: object,
+    ) -> object:
+        super().execute_order(symbol, side, qty, price=price, **kwargs)
+        from ai_trading.execution.engine import ExecutionResult
+
+        broker_order = SimpleNamespace(
+            id="broker-order-9",
+            client_order_id=kwargs.get("client_order_id"),
+            status="pending_new",
+            qty=str(qty),
+            limit_price=str(kwargs.get("limit_price")),
+        )
+        return ExecutionResult(broker_order, "pending_new", 0.0, float(qty), None)
+
+
+def _run_passive_limit_entry(monkeypatch, tmp_path) -> tuple[_WrappedBrokerOrderEngine, list[object]]:
+    recorded: list[object] = []
+
+    class _Ledger:
+        def seen_client_order_id(self, _client_order_id: str) -> bool:
+            return False
+
+        def record(self, entry: object) -> None:
+            recorded.append(entry)
+
+    engine = _WrappedBrokerOrderEngine()
+    ctx = SimpleNamespace(market_data=None, api=SimpleNamespace(list_positions=lambda: []))
+    cfg = _base_cfg(
+        ledger_enabled=True,
+        paper_sampling_enabled=True,
+        paper_sampling_allowed_symbols=("AAPL", "AMZN", "MSFT"),
+        paper_sampling_max_trades_per_day=12,
+        paper_sampling_max_notional_per_order=750.0,
+        paper_sampling_passive_only=True,
+        execution_mode="paper",
+        paper=True,
+        alpaca_base_url="https://paper-api.alpaca.markets",
+        launch_profile="paper_trade",
+    )
+    monkeypatch.setenv("AI_TRADING_DATA_DIR", str(tmp_path))
+    _reset_submit_state(monkeypatch)
+    setattr(bot_engine.state, "_oms_ledger", _Ledger())
+    monkeypatch.setattr(bot_engine, "_exec_engine", engine)
+    monkeypatch.setattr(bot_engine, "market_is_open", lambda: True)
+    monkeypatch.setattr(bot_engine, "_kill_switch_active", lambda _cfg: (False, None))
+    monkeypatch.setattr(bot_engine, "_resolve_trading_config", lambda _ctx: cfg)
+    monkeypatch.setattr(
+        bot_engine,
+        "_resolve_order_quote_basis",
+        lambda *_args, **_kwargs: (
+            "broker_nbbo",
+            99.9,
+            100.1,
+            100.0,
+            100.0,
+            datetime.now(UTC),
+        ),
+    )
+
+    order = bot_engine.submit_order(
+        ctx,
+        "MSFT",
+        3,
+        "buy",
+        price=100.0,
+        source_timestamp="2026-11-20T15:00:00+00:00",
+    )
+    assert order is not None
+    return engine, recorded
+
+
+def test_passive_limit_entry_broker_call_is_unchanged_by_ledger_recording(
+    monkeypatch, tmp_path
+) -> None:
+    # Pins every argument of the order handed to the execution engine for a
+    # representative opening limit entry; the same assertions hold on the
+    # commit before the recording fixes (5ab134e86).
+    engine, _ = _run_passive_limit_entry(monkeypatch, tmp_path)
+
+    assert len(engine.calls) == 1
+    call = engine.calls[0]
+    assert call["symbol"] == "MSFT"
+    assert call["side"] == bot_engine.CoreOrderSide.BUY
+    assert call["qty"] == 1
+    assert call["price"] == 100.0
+    kwargs = call["kwargs"]
+    assert sorted(kwargs) == [
+        "annotations",
+        "client_order_id",
+        "correlation_id",
+        "decision_trace_id",
+        "decision_ts",
+        "limit_price",
+        "metadata",
+        "order_type",
+        "paper_sampling_reservation_token",
+        "price_hint",
+        "quote_timestamp",
+        "source_timestamp",
+        "time_in_force",
+    ]
+    assert kwargs["order_type"] == "limit"
+    assert kwargs["limit_price"] == 99.9
+    assert kwargs["time_in_force"] == "day"
+    assert kwargs["price_hint"] == 100.0
+    assert kwargs["source_timestamp"] == "2026-11-20T15:00:00+00:00"
+    assert kwargs["client_order_id"] == kwargs["decision_trace_id"]
+    assert kwargs["client_order_id"] == "88ba2e10e3fa1e1c"
+
+
+def test_submit_runtime_ledger_row_records_the_sent_order(monkeypatch, tmp_path) -> None:
+    engine, recorded = _run_passive_limit_entry(monkeypatch, tmp_path)
+
+    assert len(recorded) == 1
+    entry = recorded[0]
+    assert entry.client_order_id == engine.calls[0]["kwargs"]["client_order_id"]
+    assert entry.broker_order_id == "broker-order-9"
+    assert entry.qty == 1.0
+    assert entry.requested_qty == 3.0
+    assert entry.limit_price == 99.9
+    assert entry.limit_price_source == "broker_order"
+
+
+def test_submit_runtime_ledger_limit_is_intent_or_null_never_reference_price() -> None:
+    from ai_trading.core.execution_intent import ExecutionIntentContext
+
+    recorded: list[object] = []
+
+    class _Ledger:
+        def record(self, entry: object) -> None:
+            recorded.append(entry)
+
+    intent = SimpleNamespace(
+        symbol="AAPL",
+        side="buy",
+        bar_ts=datetime(2026, 11, 20, 15, 0, tzinfo=UTC),
+        limit_price=348.985,
+    )
+    context = ExecutionIntentContext(
+        client_order_id="cid-1",
+        decision_trace_id="cid-1",
+        correlation_id="opp-1",
+        decision_timestamp=datetime(2026, 11, 20, 15, 5, tzinfo=UTC),
+        source_timestamp=datetime(2026, 11, 20, 15, 0, tzinfo=UTC),
+        quote_timestamp=None,
+        pretrade_intent=intent,  # type: ignore[arg-type]
+        order_lineage_metadata={},
+        order_annotations={},
+    )
+    for intended, expected, source in ((349.0, 349.0, "intent"), (None, None, None)):
+        submit_runtime._record_order_ledger_submission(
+            _Ledger(),
+            intent_context=context,
+            order=SimpleNamespace(id="broker-1", status="new"),
+            qty=1,
+            requested_qty=2,
+            intended_limit_price=intended,
+            now=datetime(2026, 11, 20, 15, 5, 1, tzinfo=UTC),
+        )
+        entry = recorded[-1]
+        assert entry.limit_price == expected
+        assert entry.limit_price_source == source
+        assert entry.qty == 1.0
+        assert entry.requested_qty == 2.0

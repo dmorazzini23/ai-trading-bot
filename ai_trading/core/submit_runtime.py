@@ -252,9 +252,18 @@ def _attach_order_evidence(order: Any, evidence: Mapping[str, Any]) -> None:
 
 
 def _order_field(order: Any, name: str) -> Any:
-    if isinstance(order, dict):
-        return order.get(name)
-    return getattr(order, name, None)
+    """Return ``name`` from the order, else from the broker order it wraps."""
+
+    for candidate in (order, getattr(order, "order", None)):
+        if candidate is None:
+            continue
+        if isinstance(candidate, dict):
+            value = candidate.get(name)
+        else:
+            value = getattr(candidate, name, None)
+        if value not in (None, ""):
+            return value
+    return None
 
 
 def _record_order_ledger_submission(
@@ -263,21 +272,36 @@ def _record_order_ledger_submission(
     intent_context: ExecutionIntentContext,
     order: Any,
     qty: int,
+    requested_qty: int,
+    intended_limit_price: float | None,
     now: datetime,
 ) -> None:
+    """Record the order as sent: the broker's quantity and limit price.
+
+    Falls back to the quantity handed to the execution engine and to the
+    limit the submit path was told to send; with neither, ``limit_price`` is
+    ``None``. The intent's reference price (often the decision bar close) is
+    never recorded as the limit price.
+    """
     if ledger is None:
         return
     broker_order_id_raw = _order_field(order, "id")
     broker_status_raw = _order_field(order, "status")
+    sent_qty = _safe_float(_order_field(order, "qty"))
+    sent_limit_price = _safe_float(_order_field(order, "limit_price"))
+    limit_price_source: str | None = "broker_order" if sent_limit_price is not None else None
+    if sent_limit_price is None and intended_limit_price is not None:
+        sent_limit_price = float(intended_limit_price)
+        limit_price_source = "intent"
     try:
         ledger.record(
             LedgerEntry(
                 client_order_id=intent_context.client_order_id,
                 symbol=str(intent_context.pretrade_intent.symbol),
                 bar_ts=intent_context.pretrade_intent.bar_ts.isoformat(),
-                qty=float(qty),
+                qty=sent_qty if sent_qty is not None else float(qty),
                 side=str(intent_context.pretrade_intent.side),
-                limit_price=intent_context.pretrade_intent.limit_price,
+                limit_price=sent_limit_price,
                 ts=now.isoformat(),
                 broker_order_id=(
                     str(broker_order_id_raw).strip()
@@ -289,6 +313,8 @@ def _record_order_ledger_submission(
                     if broker_status_raw not in (None, "")
                     else None
                 ),
+                requested_qty=float(requested_qty),
+                limit_price_source=limit_price_source,
             )
         )
     except AI_TRADING_FALLBACK_EXCEPTIONS:
@@ -542,6 +568,8 @@ def submit_order_runtime(
         )
         return None
     qty = validated_qty
+    # The quantity asked for, before the paper-sampling clamp below.
+    requested_qty = validated_qty
 
     annotations = _mapping_dict(exec_kwargs.get("annotations"))
     metadata = _mapping_dict(exec_kwargs.get("metadata"))
@@ -1131,6 +1159,8 @@ def submit_order_runtime(
         intent_context=intent_context,
         order=order,
         qty=int(qty),
+        requested_qty=int(requested_qty),
+        intended_limit_price=_safe_float(engine_kwargs.get("limit_price")),
         now=datetime.now(UTC),
     )
     broker_ready_reason = broker_snapshot.get("broker_ready_reason")

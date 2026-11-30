@@ -17,15 +17,29 @@ logger = get_logger(__name__)
 
 @dataclass
 class LedgerEntry:
+    """One ledger row.
+
+    ``qty`` and ``limit_price`` describe the order as sent to the broker
+    (``None`` when unknown or, for ``limit_price``, when no limit was sent).
+    ``requested_qty`` is the quantity asked for before any submit-time clamp.
+    ``limit_price_source`` says where ``limit_price`` came from:
+    ``"broker_order"`` (the broker's record of the sent order) or ``"intent"``
+    (the limit the submit path was told to send). Rows written before
+    2026-11-30 lack both keys; their ``limit_price`` is the decision bar
+    close (or the urgent-exit limit) and their ``qty`` may be pre-clamp.
+    """
+
     client_order_id: str
     symbol: str
     bar_ts: str
-    qty: float
+    qty: float | None
     side: str
     limit_price: float | None
     ts: str
     broker_order_id: str | None = None
     status: str | None = None
+    requested_qty: float | None = None
+    limit_price_source: str | None = None
 
 
 class OrderLedger:
@@ -83,6 +97,8 @@ class OrderLedger:
             "ts": entry.ts,
             "broker_order_id": entry.broker_order_id,
             "status": entry.status,
+            "requested_qty": entry.requested_qty,
+            "limit_price_source": entry.limit_price_source,
         }
         with self._lock:
             try:
