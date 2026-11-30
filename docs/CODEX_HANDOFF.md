@@ -1,6 +1,36 @@
 # Current handoff
 
-## November 29 (afternoon): watchdog and end-of-day exit fixes deployed (`fdf9d523b`) (start here)
+## November 30: paper evidence review accepts allocated broker fees (`main` = `5c4368394`) (start here)
+
+- **Merged, offline only, not deployed:** the running bot stays on
+  `fdf9d523b`; nothing in this change is on a runtime path. Full suite on
+  `5c4368394`: 7,005 passed, 2 skipped. Release check passes both phases,
+  config hash unchanged (`043df350…`).
+- **Why:** the paper broker posts fees only as daily activities (about 01:10
+  UTC the next day), so no paper fill ever carried a fee and no session
+  reconciled. `paper_evidence_review.py` now attaches the broker's allocated
+  daily fee per order, in memory only, under the label
+  `broker_activity_allocation`, and only when accounting is compared, the
+  allocation is complete and broker and local quantities match. Rule dated
+  2026-11-30 in `docs/OPERATIONS.md`.
+- **Result on a copy of real data:** `evidence_pending` to `review_complete`;
+  33 of 33 paired orders net-validated; 18 of 18 sessions reconciled. The
+  net-cost check covers paired orders only (224 account fills unpaired).
+- **Scorecard, by owner decision (November 30):** a fresh completed paper
+  review may clear `paper_session_evidence_pending`. The scorecard status
+  stays `evidence_pending`; `untouched_evaluation_not_performed`,
+  `verified_total_execution_costs_unavailable` and
+  `complete_causal_execution_chains_unverified` still hold. The real-money
+  gate is unchanged.
+- **Limits:** a review run before about 01:20 UTC the next day shows that
+  session pending; `scheduled_evidence_verification.py` reconciles raw fills
+  and still reports the fee gap.
+- **Waiting, not merged:** `claude/cleanup-batch5` + `claude/cleanup-batch6`
+  (deploy approved for after the November 30 close if the session is clean),
+  `claude/slippage-placeholder-removal` and `claude/passive-limit-fix`
+  (deploy decisions pending). All need a rebase onto this `main`.
+
+## November 29 (afternoon): watchdog and end-of-day exit fixes deployed (`fdf9d523b`)
 
 - **Running bot:** `fdf9d523b` since 15:54 UTC November 29 (Sunday, market
   closed, flat at deploy). Config hash unchanged (`043df350…`). Full suite on
