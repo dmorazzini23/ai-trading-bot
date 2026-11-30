@@ -114,16 +114,27 @@ def record_successful_submission(
     now: datetime,
     order_state: SubmittedOrderState,
     proposals: Sequence[Any],
+    intended_limit_price: float | None = None,
 ) -> None:
     """Persist ledger/runtime state for a submitted order.
 
     The ledger row records the order as the broker accepted it: the sent
     quantity and limit price from the broker's order, never the decision bar
     close (``price``) or the pre-clamp request (kept as ``requested_qty``).
-    ``price`` still prices the turnover bookkeeping below, as before.
+    When the broker reply carries no limit (a dict reply loses it in
+    normalization), the limit this caller asked for (``intended_limit_price``,
+    set only for an urgent exit) is recorded with source ``"intent"``;
+    otherwise the limit is null. ``price`` still prices the turnover
+    bookkeeping below, as before.
     """
     if ledger is not None:
         sent_limit_price = order_state.submitted_limit_price
+        limit_price_source: str | None = (
+            "broker_order" if sent_limit_price is not None else None
+        )
+        if sent_limit_price is None and intended_limit_price is not None:
+            sent_limit_price = float(intended_limit_price)
+            limit_price_source = "intent"
         ledger.record(
             LedgerEntry(
                 client_order_id=client_order_id,
@@ -136,9 +147,7 @@ def record_successful_submission(
                 broker_order_id=order_state.broker_order_id,
                 status=order_state.status_text or None,
                 requested_qty=float(abs(delta_shares)),
-                limit_price_source=(
-                    "broker_order" if sent_limit_price is not None else None
-                ),
+                limit_price_source=limit_price_source,
             )
         )
     state.last_order_bar_ts[symbol] = bar_ts
@@ -280,9 +289,11 @@ def build_order_metrics_and_tca(
         return metrics, None
 
     fill_vwap = float(fill_price) if fill_price is not None else None
-    arrival_benchmark = str(get_env("AI_TRADING_TCA_ARRIVAL_BENCHMARK", "decision")).strip().lower()
-    if arrival_benchmark not in {"decision", "submit"}:
-        arrival_benchmark = "decision"
+    # The arrival price is always the quote observed when this order's
+    # decision was made (the netting prelude's arrival quote), so the label is
+    # fixed. AI_TRADING_TCA_ARRIVAL_BENCHMARK only ever moved decision_ts and
+    # is no longer read.
+    arrival_benchmark = "decision"
     allow_proxy_quotes = bool(get_env("AI_TRADING_TCA_ALLOW_PROXY_QUOTES", True, cast=bool))
     order_decision_ts = normalize_evidence_timestamp(lineage.get("decision_ts"))
     first_fill_ts = order_state.fill_timestamp if persistable_fill else None

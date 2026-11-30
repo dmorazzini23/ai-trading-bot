@@ -331,7 +331,8 @@ def test_build_order_metrics_writes_pending_tca_record(monkeypatch: pytest.Monke
     assert tca_record is not None
     assert tca_record["fill_price"] is None
     assert tca_record["fill_vwap"] is None
-    assert tca_record["arrival_benchmark"] == "submit"
+    # The setting is no longer read: the arrival price is the decision quote.
+    assert tca_record["arrival_benchmark"] == "decision"
     assert tca_record["pending_write_sec"] == 12
     assert tca_record["quote_proxy_source"] == "last_trade"
     assert tca_record["expected_net_edge_bps"] == pytest.approx(7.5)

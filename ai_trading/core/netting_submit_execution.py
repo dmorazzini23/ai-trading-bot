@@ -521,6 +521,7 @@ def execute_netting_submission(
         now=now,
         order_state=order_state,
         proposals=net_target.proposals,
+        intended_limit_price=limit_price,
     )
     metrics, tca_record = build_order_metrics_and_tca_func(
         symbol=symbol,

@@ -178,3 +178,65 @@ def test_record_successful_submission_never_labels_bar_close_as_limit() -> None:
     assert entry.limit_price_source is None
     assert entry.qty is None
     assert entry.requested_qty == 32.0
+
+
+def _state_from_dict_broker_reply() -> SubmittedOrderState:
+    # A dict broker reply goes through live_trading._normalize_order_payload,
+    # which keeps id/qty/status but drops limit_price.
+    from ai_trading.core.bot_engine import _extract_order_value
+    from ai_trading.execution import live_trading
+    from ai_trading.execution.engine import ExecutionResult
+
+    order_obj, status, filled, requested, _oid, _cid = live_trading._normalize_order_payload(
+        {
+            "id": "broker-dict-1",
+            "client_order_id": "coid-msft-1",
+            "status": "pending_new",
+            "qty": "1",
+            "limit_price": "484.47",
+            "symbol": "MSFT",
+            "side": "sell",
+        },
+        1,
+    )
+    assert not hasattr(order_obj, "limit_price")
+    return normalize_submitted_order(
+        ExecutionResult(order_obj, status, filled, requested, None),
+        delta_shares=-1,
+        extract_order_value=_extract_order_value,
+        extract_order_fill_timestamp=lambda _obj: None,
+        normalize_order_status_token=lambda value: str(value).strip().lower(),
+        safe_float=lambda value: float(value) if value is not None else None,
+        has_persistable_fill=lambda **_kwargs: False,
+    )
+
+
+def test_dict_broker_reply_ledger_limit_falls_back_to_intended_exit_limit() -> None:
+    order_state = _state_from_dict_broker_reply()
+    assert order_state.submitted_limit_price is None
+    assert order_state.submitted_qty == 1.0
+    recorded: list[object] = []
+
+    class _Ledger:
+        def record(self, entry) -> None:
+            recorded.append(entry)
+
+    for intended, expected, source in ((484.47, 484.47, "intent"), (None, None, None)):
+        record_successful_submission(
+            ledger=_Ledger(),
+            state=SimpleNamespace(last_order_bar_ts={}, last_order_client_id={}, turnover_dollars={}),
+            symbol="MSFT",
+            client_order_id="coid-msft-1",
+            bar_ts=datetime(2026, 11, 20, 15, 0, tzinfo=UTC),
+            delta_shares=-1,
+            side="sell",
+            price=483.125,
+            now=datetime(2026, 11, 20, 15, 5, tzinfo=UTC),
+            order_state=order_state,
+            proposals=[],
+            intended_limit_price=intended,
+        )
+        entry = recorded[-1]
+        assert entry.limit_price == expected
+        assert entry.limit_price_source == source
+        assert entry.qty == 1.0
