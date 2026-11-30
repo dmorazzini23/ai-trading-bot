@@ -1,6 +1,32 @@
 # Current handoff
 
-## November 30: paper evidence review accepts allocated broker fees (`main` = `5c4368394`) (start here)
+## November 30 (evening): cleanup batches 5 and 6 and slippage placeholder removal deployed (`5ab134e86`) (start here)
+
+- **Running bot:** `5ab134e86` since 22:23 UTC November 30 (after the close,
+  flat at deploy). Config hash unchanged (`043df350…`). Full suite on
+  `5ab134e86`: 6,997 passed, 2 skipped. Release check passes both phases.
+  First four minutes: no restarts, health `healthy`, no errors, mode
+  `paper_rule_sampling`. Rollback: stop, `git checkout --detach fdf9d523b`,
+  restore `runtime/release_spec.fdf9d523b.bak.json`, start.
+- **What changed:** about 1,100 callerless lines removed from
+  `bot_engine.py` (batches 5 and 6), and the hash-based slippage placeholder
+  removed from `execute_order` in `live_trading.py`. No runtime caller sent
+  a market order with a price, so the placeholder's raise never fired.
+- **November 30 session review (on `fdf9d523b`):** clean. No errors, no
+  restarts, four entries, two rule exits, one end-of-day exit
+  (`eod-2026-11-30-AAPL-sell`, filled, no retry, no alert), flat at the
+  close. No `PRETRADE_RISK_METRIC_UNAVAILABLE`. Rule exits carry
+  `evidence_partition` on decision records but not on their TCA or ledger
+  rows.
+- **Owner decisions, November 30:** `claude/passive-limit-fix` may deploy
+  after the December 1 close if that session is clean and its suite passes
+  after the rebase onto this commit. Halt gaps wait until before real money.
+- **In progress, not merged:** `claude/recording-fixes` (four recording
+  defects; must not change orders sent) and `claude/entry-timing` (wake after
+  each five-minute bar close, skip the repeated secrets fetch; built on the
+  passive branch). Each needs review, a suite run and its own deploy decision.
+
+## November 30: paper evidence review accepts allocated broker fees (`main` = `5c4368394`)
 
 - **Merged, offline only, not deployed:** the running bot stays on
   `fdf9d523b`; nothing in this change is on a runtime path. Full suite on
