@@ -115,6 +115,7 @@ def test_simulated_session_never_skips_and_runs_at_every_close(monkeypatch, capl
             now=clock["now"],
             cycle_started_at=start,
             min_spacing_s=min_spacing,
+            session_close=main._loop_session_close_utc(clock["now"]),
         )
         start = clock["now"] + timedelta(seconds=sleep_s)
 

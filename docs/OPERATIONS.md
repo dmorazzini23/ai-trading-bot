@@ -866,20 +866,33 @@ interval, the closed-market interval and the autotune ceiling when the loop
 starts. With today's settings (85 s, 300 s, 180 s) it is 900 s; normal
 market-hours spacing is about 95 s (worst seen 123 s, Nov 17-25, 2026).
 Since November 30, 2026 the open-session sleep is aligned to the five-minute
-bars: the cycle after each bar close starts 3 s after it, and no cycle starts
-less than 70 s (the trading run's 60 s `RUN_ALL_TRADES_SKIPPED_RECENT` guard
-plus 10 s) after the previous one. A regular wake that would land less than
-70 s before that close-plus-3 s point is skipped, so that sleep can exceed the
-interval by under 70 s; worst start-to-start gap is interval + 70 s + one
-cycle (simulated maxima 208 s, 175 s and 300 s at 85, 120 and 180 s), far
-under the threshold. Intervals of 300 s or more make every sleep a bar-close
-sleep; intervals under 70 s keep the plain interval. The closed-market sleep is
+bars: the cycle after each bar close starts 3 s after it. The aligned sleeps
+never start a cycle less than 70 s (the trading run's 60 s
+`RUN_ALL_TRADES_SKIPPED_RECENT` guard plus 10 s) after the previous one; the
+exceptions are the error backoff (at most 30 s), intervals under 70 s (plain
+interval, as before) and the final stretch below. A regular wake that would
+land less than 70 s before the close-plus-3 s point is skipped, so that sleep
+can exceed the interval by under 70 s; worst start-to-start gap is interval +
+70 s + one cycle (simulated maxima 208 s, 175 s and 300 s at 85, 120 and
+180 s), far under the threshold. Orders or re-posts placed on the cycle before
+a skipped regular cycle are next checked by the 45 s passive-order timeout up
+to interval + 70 s later (about 112-155 s at 85 s, against about 94 s before).
+No alignment targets a wake point at or after the session close (from the
+market calendar, early closes included; if it is unavailable the loop logs
+`LOOP_SESSION_CLOSE_UNAVAILABLE` once that day and sleeps the plain interval):
+after the 15:55:03 cycle (12:55:03 on early-close days) the plain interval
+applies, except that when the next regular wake would fall after the close and
+no cycle has started in the last 120 s, one more starts at the later of close
+- 110 s and previous start + 70 s, so the end-of-day exit's final window
+(`window_ending`, under 120 s left) is always reached. Intervals of 300 s or
+more make every sleep before the final stretch a bar-close sleep. The closed-market sleep is
 unchanged. `CYCLE_TIMING` carries `prior_sleep_s` and `prior_sleep_reason`
 (`interval`, `bar_close`, `bar_close_min_spacing`, `bar_close_skip_regular`,
-`market_closed`, `error_backoff`). Simulated on the measured cycle times: at
-85 s about 36 cycles an hour (was 38), 24 at 120 s (was 28) and 24 at 180 s
-(was 19), with the first trading run 4 s after each close (median; was 50-98
-s). The
+`interval_session_end`, `session_end_last_start`,
+`interval_session_close_unknown`, `market_closed`, `error_backoff`). Simulated
+on the measured cycle times: at 85 s about 36 cycles an hour (was 38), 24 at
+120 s (was 28) and 24 at 180 s (was 19), with the first trading run 4 s after
+each close (median; was 50-98 s). The
 health payload carries `decision_loop` (`monitored`, `thread_alive`,
 `stall_threshold_seconds`, `seconds_since_progress`, `stalled`, ...) and,
 while stalled, the attention flag `decision_loop_stalled`; neither changes

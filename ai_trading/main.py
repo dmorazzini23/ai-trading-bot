@@ -3125,6 +3125,42 @@ def _bar_aligned_min_spacing_seconds() -> float:
     return float(RUN_INTERVAL_SECONDS) + _BAR_ALIGNED_RUN_SPACING_MARGIN_SECONDS
 
 
+# End-of-day exits treat the last two attempt intervals (2 x 60 s) before the
+# close as the window end (execution_flow.exit_all_positions: window_ending).
+_SESSION_END_FINAL_WINDOW_SECONDS = 120.0
+# When plain interval sleeps would start no cycle in that final window, the last
+# open cycle starts this long before the close instead (10 s inside the window,
+# for the time a cycle takes to reach the end-of-day exit).
+_SESSION_END_LAST_START_LEAD_SECONDS = 110.0
+_SESSION_CLOSE_CACHE: dict[dt_date, datetime | None] = {}
+
+
+def _loop_session_close_utc(now: datetime) -> datetime | None:
+    """Return the regular-session close for ``now``'s New York date, or ``None``.
+
+    Uses the market calendar's ``session_info`` (early closes included), as the
+    end-of-day exit logic does. When it cannot say, logs once per date and
+    returns ``None``: the loop then sleeps the plain interval.
+    """
+
+    session_date = now.astimezone(ZoneInfo("America/New_York")).date()
+    if session_date in _SESSION_CLOSE_CACHE:
+        return _SESSION_CLOSE_CACHE[session_date]
+    from ai_trading.utils.market_calendar import session_info
+
+    close: datetime | None
+    try:
+        close = session_info(session_date).end_utc
+    except (ImportError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.warning(
+            "LOOP_SESSION_CLOSE_UNAVAILABLE",
+            extra={"session_date": session_date.isoformat(), "error": str(exc)},
+        )
+        close = None
+    _SESSION_CLOSE_CACHE[session_date] = close
+    return close
+
+
 def _loop_wall_clock() -> datetime:
     """Return the wall clock the decision loop uses (the market-open check's clock)."""
 
@@ -3137,6 +3173,7 @@ def _bar_aligned_sleep_seconds(
     now: datetime,
     cycle_started_at: datetime,
     min_spacing_s: float,
+    session_close: datetime | None,
 ) -> tuple[float, str]:
     """Return ``(sleep_s, reason)`` for an open-session loop sleep.
 
@@ -3157,6 +3194,15 @@ def _bar_aligned_sleep_seconds(
     always runs. With ``interval_s >= 300`` every sleep is a bar-close sleep
     (one cycle per bar). With ``interval_s < G`` alignment is off and the plain
     interval applies, as before. Every sleep is at least the minimum sleep.
+
+    No alignment targets a wake point at or after ``session_close`` (the cycle
+    there is a closed-market cycle): from the last bar close before the session
+    close the plain interval applies (``interval_session_end``), except that
+    when the regular wake would fall at or after the close and the previous
+    cycle started before the final 120 s window, the last open cycle starts at
+    ``max(close - 110 s, s + G)`` (``session_end_last_start``) so the end-of-day
+    exit runs inside that window. ``session_close`` of ``None`` (calendar
+    unavailable) means the plain interval (``interval_session_close_unknown``).
     Five-minute boundaries are taken on the UTC epoch: New York's UTC offset is
     whole hours, so they fall on the exchange's :00, :05, ... minutes,
     including the session open and close.
@@ -3166,12 +3212,26 @@ def _bar_aligned_sleep_seconds(
     spacing = max(0.0, float(min_spacing_s))
     if interval < spacing:
         return interval, "interval"
+    if session_close is None:
+        return interval, "interval_session_close_unknown"
     epoch_s = now.astimezone(UTC).timestamp()
     started_s = cycle_started_at.astimezone(UTC).timestamp()
+    close_s = session_close.astimezone(UTC).timestamp()
     wake_at = (epoch_s // _DECISION_BAR_SECONDS) * _DECISION_BAR_SECONDS + _BAR_ALIGNED_WAKE_OFFSET_SECONDS
     if wake_at <= epoch_s:
         wake_at += _DECISION_BAR_SECONDS
     regular_at = epoch_s + interval
+    if wake_at >= close_s:
+        if regular_at < close_s or started_s >= close_s - _SESSION_END_FINAL_WINDOW_SECONDS:
+            return interval, "interval_session_end"
+        last_start = max(
+            close_s - _SESSION_END_LAST_START_LEAD_SECONDS,
+            started_s + spacing,
+            epoch_s + _BAR_ALIGNED_MIN_SLEEP_SECONDS,
+        )
+        if last_start >= close_s:
+            return interval, "interval_session_end"
+        return last_start - epoch_s, "session_end_last_start"
     if regular_at >= wake_at:
         reason = "bar_close"
         target = wake_at
@@ -4925,11 +4985,13 @@ def main(argv: list[str] | None = None) -> None:
                     logger.info("INTERVAL_AUTOTUNE_ADJUSTED", extra=interval_adjustment)
             if not closed:
                 effective_interval = int(max(1, active_interval_s))
+                sleep_chosen_at = _loop_wall_clock()
                 prior_sleep_s, prior_sleep_reason = _bar_aligned_sleep_seconds(
                     effective_interval,
-                    now=_loop_wall_clock(),
+                    now=sleep_chosen_at,
                     cycle_started_at=cycle_started_at,
                     min_spacing_s=bar_aligned_min_spacing_s,
+                    session_close=_loop_session_close_utc(sleep_chosen_at),
                 )
                 _interruptible_sleep(prior_sleep_s)
             else:
