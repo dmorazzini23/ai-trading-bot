@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
-from ai_trading.analytics.fee_schedule import is_declared_schedule_fee
+from ai_trading.analytics.fee_schedule import NET_COST_FEE_SOURCES, is_declared_schedule_fee
 from ai_trading.logging import get_logger
 from ai_trading.runtime.atomic_io import atomic_write_text
 from ai_trading.utils.market_calendar import session_info
@@ -216,7 +216,10 @@ def reconcile_evidence(*, decisions: list[dict[str, Any]], orders: list[dict[str
         fee = _number(row.get("fee_amount"))
         fee_source = str(row.get("fee_source") or "legacy_unverified")
         counts[f"fee_source_{fee_source}"] += 1
-        if (fee_source not in {"broker_payload", "broker_activity"}
+        # broker_activity_allocation (owner, 2026-11-30): the broker's daily FEE
+        # activities allocated per order, attached in memory by the paper
+        # evidence review; a fill without one still counts as fees_missing.
+        if (fee_source not in NET_COST_FEE_SOURCES
                 or fee is None or fee < 0
                 or row.get("fee_currency") != "USD"
                 or row.get("fee_basis") != "per_fill_total"):

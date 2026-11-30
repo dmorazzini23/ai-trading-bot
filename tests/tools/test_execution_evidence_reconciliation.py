@@ -186,3 +186,22 @@ def test_order_cumulative_quantity_mismatch_and_stale_snapshot_are_distinct():
     quantities = report["order_quantity_reconciliation"]
     assert quantities["counts"] == {"quantity_mismatch": 1, "order_snapshot_precedes_last_fill": 1}
     assert quantities["mismatches"][0]["observed_fill_qty"] == "5"
+
+
+def test_session_audit_accepts_allocated_broker_fees_and_keeps_unallocated_fill_missing():
+    from ai_trading.tools.execution_evidence_reconciliation import reconcile_session
+
+    boundaries = [{"account_id": "test", "trading_mode": "paper", "positions_complete": True, "positions": {}, "timestamp": ts} for ts in ["2026-01-02T14:30:00Z", "2026-01-02T21:00:00Z"]]
+    fills = [{**_fill(identity, side, 1, price, ts), "account_id": "test", "trading_mode": "paper", "decision_id": identity} for identity, side, price, ts in [("buy", "buy", 100, "2026-01-02T15:00:00Z"), ("sell", "sell", 101, "2026-01-02T20:00:00Z")]]
+    orders = [{"order_id": row["order_id"], "filled_qty": 1, "ts": row["ts"]} for row in fills]
+    inputs = dict(session_date="2026-01-02", account_id="test", decisions=[{"decision_id": "buy"}, {"decision_id": "sell"}], orders=orders, tca=fills, boundaries=boundaries)
+    missing = reconcile_session(**inputs, fills=fills)
+    assert missing["session_gaps"] == ["fill_lineage_or_fee_gaps"]
+    allocated = [{**row, "fee_amount": "0.01", "fee_source": "broker_activity_allocation"} for row in fills]
+    report = reconcile_session(**inputs, fills=allocated)
+    assert report["status"] == "paper_session_reconciled"
+    assert report["counts"]["fee_source_broker_activity_allocation"] == 2
+    assert report["entry_exit_links"][0]["net_pnl"] == "0.98"
+    partial = reconcile_session(**inputs, fills=[allocated[0], fills[1]])
+    assert partial["session_gaps"] == ["fill_lineage_or_fee_gaps"]
+    assert partial["evidence_gap_counts"]["fees_missing"] == 1
