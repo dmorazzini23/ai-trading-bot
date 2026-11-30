@@ -220,3 +220,198 @@ def test_replay_fill_prices_do_not_depend_on_cross_symbol_timestamp_order():
     assert all(price > 109 for price in run(bars).values())
     with pytest.raises(ValueError, match="conflicting"):
         run([*bars, {**bars[0], "close": 90}])
+
+
+# --- allocated broker fees (owner decision 2026-11-30) ------------------------
+
+ALLOCATION = "broker_activity_allocation"
+
+
+def _fee_less_pairs(count=30):
+    simulated, fills = [], []
+    for i in range(count):
+        sim = {"client_order_id": f"c{i}", "symbol": "AAPL", "side": "sell", "fill_qty": 2, "fill_price": 99, "reference_price": 100,
+               "fee_amount": .0198, "fee_currency": "USD", "fee_basis": "per_fill_total", "fee_source": "simulated_notional_bps_v1", "fee_rate_bps": 1}
+        simulated.append(sim)
+        fills.append({"client_order_id": f"c{i}", "order_id": f"ord-{i}", "fill_id": f"fill-{i}", "symbol": "AAPL", "side": "sell", "fill_qty": 2,
+                      "fill_price": 98, "expected_price": 100, "mid": 100, "ts": f"2026-08-{3 + i % 5:02d}T15:00:00Z",
+                      "trading_mode": "paper", "account_id": "acct-test", "fee_source": "missing", "fee_amount": None, "fee_basis": None, "fee_currency": None})
+    return {"replay_summary": {"markout_observations": simulated}}, fills
+
+
+def _accounting(fills, fees, *, broker_fills=None, status="accounting_compared", allocation_status="allocated"):
+    """Synthetic accounting report: ``fees`` maps order id to allocated fee rows (one per broker fill)."""
+    qty: dict[str, float] = {}
+    for row in fills:
+        qty[row["order_id"]] = qty.get(row["order_id"], 0) + row["fill_qty"]
+    allocations = [{"activity_id": f"act-{order}-{n}", "order_id": order, "allocated_fee_usd": fee} for order, rows in fees.items() for n, fee in enumerate(rows)]
+    comparison = [{"order_id": order, "broker_qty": str(total), "recorded_qty": str(total), "status": "quantity_matched",
+                   "broker_execution_count": (broker_fills or {}).get(order, len(fees.get(order, [])))} for order, total in qty.items()]
+    return {"status": status, "order_quantity_comparison": comparison,
+            "described_fee_allocation": {"status": allocation_status, "unreconciled_fee_rows": {}, "fills": allocations}}
+
+
+def test_allocated_broker_fees_validate_net_cost_without_touching_input_rows():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    replay, fills = _fee_less_pairs()
+    accounting = _accounting(fills, {row["order_id"]: ["0.02"] for row in fills})
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    assert summary["status"] == "attached" and summary["orders_attached"] == 30 and summary["fills_attached"] == 30
+    assert summary["paper_fill_fee_source_counts"] == {ALLOCATION: 30}
+    assert {(row["fee_source"], row["fee_basis"], row["fee_currency"], row["fee_amount"]) for row in enriched} == {(ALLOCATION, "per_fill_total", "USD", "0.02")}
+    assert all(row["fee_source"] == "missing" and row["fee_amount"] is None for row in fills)
+    result = compare_execution_costs(replay, enriched, account_id="acct-test")
+    assert result["net_cost_validation"] == "validated"
+    assert result["net_cost_paired_orders"] == 30
+    assert result["observed_fee_source_counts"] == {ALLOCATION: 30}
+    assert result["observed_fee_provenance_counts"] == {ALLOCATION: 30}
+    assert result["net_cost_fee_evidence"] == "allocated_broker_activity_fees"
+    assert result["pairs"][0]["observed_fee_bps"] == pytest.approx(.02 / (98 * 2) * 10000)
+    unchanged = compare_execution_costs(replay, fills, account_id="acct-test")
+    assert unchanged["net_cost_validation"] != "validated"
+    assert unchanged["net_cost_fee_evidence"] == "not_validated"
+
+
+def test_one_fill_without_allocation_keeps_net_cost_pending():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    replay, fills = _fee_less_pairs()
+    accounting = _accounting(fills, {row["order_id"]: ["0.02"] for row in fills[1:]})
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    assert summary["fills_attached"] == 29
+    assert enriched[0]["fee_source"] == "missing"
+    result = compare_execution_costs(replay, enriched, account_id="acct-test")
+    assert result["net_cost_paired_orders"] == 29
+    assert result["net_cost_validation"] == "unavailable_without_simulated_and_observed_fee_contracts"
+    assert result["rejection_counts"]["observed_fee_contract_missing_or_invalid"] == 1
+    assert result["observed_fee_source_counts"] == {ALLOCATION: 29, "missing": 1}
+
+
+def test_broker_reported_fee_is_never_overwritten_by_an_allocation():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    replay, fills = _fee_less_pairs()
+    fills[0].update(fee_source="broker_payload", fee_amount=0.05, fee_basis="per_fill_total", fee_currency="USD")
+    accounting = _accounting(fills, {row["order_id"]: ["0.02"] for row in fills})
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    assert enriched[0] == fills[0]
+    assert summary["skipped_orders"] == {"local_fee_already_recorded": 1}
+    result = compare_execution_costs(replay, enriched, account_id="acct-test")
+    assert result["net_cost_validation"] == "validated"
+    assert result["observed_fee_source_counts"] == {"broker_payload": 1, ALLOCATION: 29}
+    assert result["net_cost_fee_evidence"] == "broker_reported_and_allocated_broker_activity_fees"
+
+
+def test_declared_schedule_fee_is_still_rejected_when_an_allocation_exists():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    replay, fills = _fee_less_pairs()
+    for row in fills:
+        row.update(fee_source="declared_schedule", fee_basis="declared_schedule_per_fill", fee_currency="USD", fee_amount=.02, fee_schedule_hash="h")
+    enriched, summary = attach_allocated_broker_fees(fills, _accounting(fills, {row["order_id"]: ["0.02"] for row in fills}), account_id="acct-test")
+    assert enriched == fills and summary["status"] == "not_attached"
+    assert summary["skipped_orders"] == {"local_fee_already_recorded": 30}
+    result = compare_execution_costs(replay, enriched, account_id="acct-test")
+    assert result["net_cost_paired_orders"] == 0
+    assert result["declared_schedule_paired_orders"] == 30
+    assert result["net_cost_validation"] != "validated"
+
+
+def test_multi_fill_order_split_by_notional_sums_exactly_to_order_total():
+    from decimal import Decimal
+
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    base = {"order_id": "ord-split", "client_order_id": "c-split", "symbol": "AAPL", "side": "buy", "trading_mode": "paper",
+            "account_id": "acct-test", "fee_source": "missing", "fee_amount": None}
+    rows = [{**base, "fill_id": "late", "fill_qty": 4, "fill_price": 100, "ts": "2026-08-03T15:02:00Z"},
+            {**base, "fill_id": "early", "fill_qty": 1, "fill_price": 100, "ts": "2026-08-03T15:00:00Z"},
+            {**base, "fill_id": "middle", "fill_qty": 2, "fill_price": 100, "ts": "2026-08-03T15:01:00Z"}]
+    rows.append(dict(rows[0]))  # identical duplicate row of one fill
+    # Two broker fills (two allocation rows) back three local fill rows.
+    accounting = _accounting(rows[:3], {"ord-split": ["0.004", "0.006"]})
+    enriched, summary = attach_allocated_broker_fees(rows, accounting, account_id="acct-test")
+    shares = {row["fill_id"]: Decimal(row["fee_amount"]) for row in enriched}
+    # Half-even to $0.000001 by notional (100/700, 200/700); the latest row takes the remainder.
+    assert shares == {"early": Decimal("0.001429"), "middle": Decimal("0.002857"), "late": Decimal("0.005714")}
+    assert sum(shares.values()) == Decimal("0.010")
+    assert enriched[0] == enriched[3]
+    assert summary["fills_attached"] == 3 and summary["orders_attached"] == 1
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({"status": "accounting_incomplete"}, "accounting_not_compared"),
+    ({"allocation_status": "partially_allocated"}, "fee_allocation_not_allocated"),
+])
+def test_accounting_not_in_compared_allocated_state_attaches_nothing(change, reason):
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs()
+    accounting = _accounting(fills, {row["order_id"]: ["0.02"] for row in fills}, **change)
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    assert enriched is fills
+    assert (summary["status"], summary["reason"], summary["fills_attached"]) == ("not_attached", reason, 0)
+    unreconciled = _accounting(fills, {row["order_id"]: ["0.02"] for row in fills})
+    unreconciled["described_fee_allocation"]["unreconciled_fee_rows"] = {"description_basis_not_recognized": 1}
+    assert attach_allocated_broker_fees(fills, unreconciled, account_id="acct-test")[1]["reason"] == "fee_allocation_not_allocated"
+    assert attach_allocated_broker_fees(fills, None, account_id="acct-test")[1]["reason"] == "accounting_report_missing"
+
+
+def test_allocation_requires_matching_broker_quantity_and_fill_count():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs(2)
+    accounting = _accounting(fills, {"ord-0": ["0.02"], "ord-1": ["0.02"]}, broker_fills={"ord-1": 2})
+    accounting["order_quantity_comparison"][0]["broker_qty"] = "3"
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    assert enriched == fills
+    assert summary["skipped_orders"] == {"broker_order_quantity_or_fill_count_unverified": 2}
+    assert attach_allocated_broker_fees(fills, _accounting(fills, {"ord-0": ["0.02"]}), account_id="other")[1]["skipped_orders"] == {"local_fill_not_this_paper_account": 1}
+
+
+def test_daily_cli_session_audit_reconciles_with_allocated_fees_and_not_without(tmp_path, monkeypatch):
+    from ai_trading.tools.paper_evidence_review import main
+
+    monkeypatch.setattr("ai_trading.tools.paper_evidence_review.session_diagnostic", lambda session, database: {"status": "evidence_gaps", "gaps": []})
+    fills = [{"fill_id": f"fill-{i}", "order_id": f"ord-{i}", "client_order_id": f"c{i}", "account_id": "acct-test", "trading_mode": "paper", "symbol": "AAPL",
+              "side": "buy", "fill_qty": 1, "fill_price": 100.1, "expected_price": 100, "mid": 100, "ts": f"2026-08-{3 + i % 5:02d}T15:00:00Z",
+              "fee_amount": None, "fee_source": "missing"} for i in range(30)]
+    boundaries = [{"timestamp": ts, "account_id": "acct-test", "trading_mode": "paper", "positions_complete": True, "positions": {"AAPL": qty}}
+                  for ts, qty in [("2026-08-07T13:30:00Z", 24), ("2026-08-07T20:00:00Z", 30)]]
+    orders = [{"order_id": row["order_id"], "ts": row["ts"], "filled_qty": 1} for row in fills]
+    for name, rows in {"decision_records": fills, "order_events": orders, "fill_events": fills, "tca_records": fills, "broker_position_boundaries": boundaries}.items():
+        (tmp_path / f"{name}.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    replay = tmp_path / "replay.json"
+    replay.write_text(json.dumps({"replay_summary": {"markout_observations": [{**row, "reference_price": 100, "fill_price": 100.2, "fee_amount": 0, "fee_currency": "USD",
+                                                                              "fee_basis": "per_fill_total", "fee_source": "simulated_notional_bps_v1", "fee_rate_bps": 0} for row in fills]}}))
+    accounting_path, output = tmp_path / "accounting.json", tmp_path / "review.json"
+    argv = ["paper_evidence_review", "--runtime-dir", str(tmp_path), "--replay-report", str(replay), "--accounting-report", str(accounting_path), "--session", "2026-08-07", "--output", str(output)]
+    monkeypatch.setattr("sys.argv", argv)
+
+    accounting_path.write_text(json.dumps(_accounting(fills, {row["order_id"]: ["0.01"] for row in fills})))
+    main()
+    report = json.loads(output.read_text())
+    assert report["session_audit"]["status"] == "paper_session_reconciled"
+    assert report["session_audit"]["counts"]["fee_source_broker_activity_allocation"] == 6
+    assert report["execution_cost_comparison"]["net_cost_validation"] == "validated"
+    assert report["execution_cost_comparison"]["net_cost_fee_evidence"] == "allocated_broker_activity_fees"
+    assert report["broker_fee_allocation"]["fills_attached"] == 30
+    assert report["status"] == "review_complete"
+    assert json.loads((tmp_path / "fill_events.jsonl").read_text().splitlines()[0])["fee_source"] == "missing"
+
+    session_order = next(row["order_id"] for row in fills if row["ts"].startswith("2026-08-07"))
+    accounting_path.write_text(json.dumps(_accounting(fills, {row["order_id"]: ["0.01"] for row in fills if row["order_id"] != session_order})))
+    main()
+    report = json.loads(output.read_text())
+    assert report["session_audit"]["status"] == "evidence_gaps"
+    assert report["session_audit"]["session_gaps"] == ["fill_lineage_or_fee_gaps"]
+    assert report["session_audit"]["evidence_gap_counts"]["fees_missing"] == 1
+    assert report["completion_gaps"] == ["paper_session_not_reconciled", "net_cost_validation_unavailable"]
+
+    accounting_path.write_text(json.dumps(_accounting(fills, {row["order_id"]: ["0.01"] for row in fills}, status="accounting_incomplete")))
+    main()
+    report = json.loads(output.read_text())
+    assert report["broker_fee_allocation"]["reason"] == "accounting_not_compared"
+    assert report["session_audit"]["evidence_gap_counts"]["fees_missing"] == 6
+    assert "broker_accounting_incomplete" in report["completion_gaps"]
