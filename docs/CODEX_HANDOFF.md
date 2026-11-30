@@ -148,9 +148,11 @@
   `simple_calculate_macd`, the write-only `_RUNTIME_READY` and the unread
   module global `RUN_HEALTHCHECK`; in execution_flow `pov_submit` and
   `vwap_pegged_submit`; `run_reference_reconciliation_once`. The hash-based
-  slippage block in `live_trading.py` (`SLIPPAGE_THRESHOLD_EXCEEDED`) is not
-  dead code: it can raise on a market order that carries a price, so
-  removing it is a runtime change awaiting the owner's decision.
+  slippage block in `live_trading.py` `execute_order` was removed on the
+  owner's decision (branch `claude/slippage-placeholder-removal`): it invented
+  slippage from `hash(symbol)` and could raise on a priced market order. The
+  simulation engine's `SLIPPAGE_THRESHOLD_EXCEEDED` in `engine.py` is separate
+  and unchanged.
 - **`PRETRADE_RISK_METRIC_UNAVAILABLE` explained:** every netting order is
   pre-trade checked twice. The first check (`netting_submit_prelude.py`) has
   no account drawdown or daily-loss values, skips those three limits and logs
