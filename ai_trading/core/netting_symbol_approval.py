@@ -833,7 +833,9 @@ def prepare_netting_symbol_approval(
                     blocked_reason=blocked_reason,
                     blocked_metrics={
                         "capacity_scale": capacity_scale,
-                        "spread_bps": spread_bps_now,
+                        # The decision bar's high-low range the throttle used,
+                        # not a quoted bid/ask spread.
+                        "bar_range_bps": spread_bps_now,
                         "rolling_volume": rolling_volume,
                         "slo_derisk": slo_derisk_details,
                         "primary_feed_derisk": primary_feed_derisk,

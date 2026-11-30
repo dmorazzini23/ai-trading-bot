@@ -132,7 +132,8 @@ def test_approval_capacity_throttle_blocks_when_scaled_close_rounds_to_zero() ->
     assert result.gates_added == ("CAPACITY_THROTTLE_BLOCK",)
     metrics = cast(dict[str, Any], result.blocked_metrics)
     assert metrics["capacity_scale"] == pytest.approx(0.1)
-    assert metrics["spread_bps"] == 5.0
+    assert metrics["bar_range_bps"] == 5.0
+    assert "spread_bps" not in metrics
 
 
 def test_approval_capacity_throttle_keeps_a_full_close_whole_when_scaling_rounds_to_zero() -> None:
@@ -157,7 +158,8 @@ def test_approval_capacity_throttle_blocks_an_entry_when_scaling_rounds_to_zero(
     assert result.gates_added == ("CAPACITY_THROTTLE_BLOCK",)
     metrics = cast(dict[str, Any], result.blocked_metrics)
     assert metrics["capacity_scale"] == pytest.approx(0.1)
-    assert metrics["spread_bps"] == 5.0
+    assert metrics["bar_range_bps"] == 5.0
+    assert "spread_bps" not in metrics
 
 
 def test_process_symbol_primary_feed_derisk_blocks_expanding_exposure() -> None:

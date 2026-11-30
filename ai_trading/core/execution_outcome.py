@@ -155,6 +155,18 @@ def record_successful_submission(
             )
 
 
+def _quoted_spread_bps(
+    bid: float | None, ask: float | None, mid: float | None
+) -> float | None:
+    """Return the quoted bid/ask spread in bps, or ``None`` without a quote."""
+    if bid is None or ask is None or float(ask) < float(bid):
+        return None
+    midpoint = float(mid) if mid is not None else (float(bid) + float(ask)) / 2.0
+    if midpoint <= 0.0:
+        return None
+    return (float(ask) - float(bid)) / midpoint * 10_000.0
+
+
 def build_order_metrics_and_tca(
     *,
     symbol: str,
@@ -232,8 +244,6 @@ def build_order_metrics_and_tca(
         "session_regime",
         "decision_quote_age_ms",
         "quote_age_ms",
-        "decision_spread_bps",
-        "spread_bps",
         "market_regime",
         "volatility_regime",
         "trend_regime",
@@ -249,6 +259,16 @@ def build_order_metrics_and_tca(
         value = lineage.get(key)
         if value not in (None, ""):
             metrics.setdefault(key, value)
+    # The record's spread fields are the quoted bid/ask spread at decision
+    # time. The lineage's spread_bps is the bar high-low range the liquidity
+    # checks use (and its decision_spread_bps falls back to that range without
+    # a quote), so neither is copied here; with no quote both stay unset.
+    quoted_spread_bps = _quoted_spread_bps(
+        submit_bid_at_arrival, submit_ask_at_arrival, submit_mid_at_arrival
+    )
+    if quoted_spread_bps is not None:
+        metrics.setdefault("decision_spread_bps", quoted_spread_bps)
+        metrics.setdefault("spread_bps", quoted_spread_bps)
     metrics["evidence_type"] = (
         "fill_execution" if persistable_fill else "order_execution"
     )

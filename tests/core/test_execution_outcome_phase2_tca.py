@@ -168,6 +168,8 @@ def test_build_order_metrics_returns_without_tca_when_disabled(monkeypatch: pyte
 
     assert metrics == {
         "is_bps": 3.0,
+        "decision_spread_bps": pytest.approx(20.0),
+        "spread_bps": pytest.approx(20.0),
         "evidence_type": "fill_execution",
         "fill_based_evidence": True,
         "promotion_eligible": True,
@@ -649,3 +651,70 @@ def test_tca_benchmark_decision_ts_is_never_the_bar_open(
     assert tca_record is not None
     assert tca_record["benchmark"]["decision_ts"] is None
     assert tca_record["benchmark"]["bar_ts"] == (now - timedelta(minutes=5)).isoformat()
+
+
+def _spread_metrics(
+    monkeypatch: pytest.MonkeyPatch, *, bid: float | None, ask: float | None, mid: float | None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    now = datetime(2026, 11, 30, 20, 5, 47, tzinfo=UTC)
+    monkeypatch.setattr(
+        execution_outcome,
+        "get_env",
+        _env_getter({"AI_TRADING_TCA_ENABLED": True, "AI_TRADING_TCA_WRITE_PENDING_EVENTS": True}),
+    )
+    return execution_outcome.build_order_metrics_and_tca(
+        symbol="AMZN",
+        side="sell",
+        price=257.17,
+        delta_shares=-1,
+        now=now,
+        net_target=SimpleNamespace(bar_ts=now, proposals=[]),
+        order=SimpleNamespace(client_order_id="client-spread"),
+        order_state=SubmittedOrderState(
+            status_text="accepted",
+            status_token="accepted",
+            broker_order_id="broker-spread",
+            filled_qty=0.0,
+            requested_qty=1.0,
+            fill_price=None,
+            fill_timestamp=None,
+            fill_fees=0.0,
+            persistable_fill=False,
+        ),
+        submit_arrival_price=256.32,
+        submit_bid_at_arrival=bid,
+        submit_ask_at_arrival=ask,
+        submit_mid_at_arrival=mid,
+        submit_quote_source="broker_nbbo",
+        candidate_expected_net_edge={},
+        candidate_expected_capture={},
+        get_regime_signal_profile_func=lambda: "regular",
+        normalize_quote_source_token_func=lambda value: str(value) if value else None,
+        resolve_quote_proxy_source_func=lambda *_args, **_kwargs: None,
+        resolved_tca_path_func=lambda: "unused.jsonl",
+        write_tca_record_func=lambda _path, _payload: None,
+        session_bucket_from_ts_func=lambda _ts: "regular",
+        compute_attribution_metrics_func=lambda **_kwargs: {},
+        safe_float=_safe_float,
+        logger=SimpleNamespace(warning=lambda *_args, **_kwargs: None),
+        # The netting lineage: spread_bps is the bar high-low range.
+        order_lineage_metadata={"spread_bps": 15.94, "decision_spread_bps": 15.94},
+    )
+
+
+def test_decision_metrics_spread_is_the_quoted_spread(monkeypatch: pytest.MonkeyPatch) -> None:
+    metrics, tca_record = _spread_metrics(monkeypatch, bid=256.32, ask=257.06, mid=256.69)
+
+    quoted = (257.06 - 256.32) / 256.69 * 10_000.0
+    assert metrics["spread_bps"] == pytest.approx(quoted)
+    assert metrics["decision_spread_bps"] == pytest.approx(quoted)
+    # The TCA record keeps its existing inputs (out of scope of this fix).
+    assert tca_record is not None
+    assert tca_record["decision_spread_bps"] == pytest.approx(15.94)
+
+
+def test_decision_metrics_spread_is_unset_without_a_quote(monkeypatch: pytest.MonkeyPatch) -> None:
+    metrics, _ = _spread_metrics(monkeypatch, bid=None, ask=None, mid=None)
+
+    assert "spread_bps" not in metrics
+    assert "decision_spread_bps" not in metrics

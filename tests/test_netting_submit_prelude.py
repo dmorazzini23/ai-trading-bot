@@ -238,3 +238,18 @@ def test_prelude_pretrade_block_carries_arrival_quote_evidence() -> None:
     assert result.decision_quote_evidence["raw_quote_bid"] == 99.5
     assert "quote_timestamp" not in result.decision_quote_evidence
 
+
+
+def test_prelude_records_bar_range_under_its_own_name_without_moving_inputs() -> None:
+    kwargs = _base_kwargs()
+
+    result = prepare_netting_submit_prelude(**cast(Any, kwargs))
+
+    evidence = result.decision_quote_evidence
+    assert evidence is not None
+    assert evidence["bar_range_bps"] == 5.0
+    assert "spread_bps" not in evidence
+    # What the gates and the submit call see is unchanged: the intent and
+    # the order lineage still carry the liquidity figure as before.
+    assert result.execution_intent_context is not None
+    assert result.execution_intent_context.order_lineage_metadata["spread_bps"] == 5.0

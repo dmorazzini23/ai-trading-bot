@@ -258,6 +258,9 @@ def prepare_netting_submit_prelude(
     quote_observed_at = datetime.now(UTC)
     decision_quote_evidence: dict[str, Any] = {
         "quote_observed_at": quote_observed_at.isoformat(),
+        # The decision bar's high-low range that the liquidity checks call
+        # spread_bps; recorded under an honest name, never as a quoted spread.
+        "bar_range_bps": float(liq_features.spread_bps),
     }
     arrival_quote_ts = normalize_evidence_timestamp(submit_quote_ts)
     if arrival_quote_ts is not None:
