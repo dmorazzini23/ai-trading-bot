@@ -233,6 +233,18 @@ def build_tca_record(
         latency = fill_latency_ms(latency_basis_ts, benchmark.first_fill_ts)
 
     has_fill_evidence = fill.fill_vwap is not None and float(fill.total_qty) > 0.0
+    benchmark_payload: dict[str, Any] = {
+        "mid_at_arrival": benchmark.mid_at_arrival,
+        "bid_at_arrival": benchmark.bid_at_arrival,
+        "ask_at_arrival": benchmark.ask_at_arrival,
+        "bar_close_price": benchmark.bar_close_price,
+        "decision_ts": benchmark.decision_ts.isoformat() if benchmark.decision_ts else None,
+        "submit_ts": benchmark.submit_ts.isoformat() if benchmark.submit_ts else None,
+        "first_fill_ts": benchmark.first_fill_ts.isoformat() if benchmark.first_fill_ts else None,
+    }
+    for key, value in (("bar_ts", benchmark.bar_ts), ("cycle_ts", benchmark.cycle_ts)):
+        if value is not None:
+            benchmark_payload[key] = value.isoformat()
     record = {
         "ts": (generated_ts if generated_ts is not None else datetime.now(UTC)).isoformat(),
         "correlation_id": str(correlation_id or "").strip() or None,
@@ -305,19 +317,8 @@ def build_tca_record(
         "spread_paid_bps": spread_bps,
         "fill_latency_ms": latency,
         "quote_proxy": bool(quote_proxy),
-        "benchmark": {
-            "mid_at_arrival": benchmark.mid_at_arrival,
-            "bid_at_arrival": benchmark.bid_at_arrival,
-            "ask_at_arrival": benchmark.ask_at_arrival,
-            "bar_close_price": benchmark.bar_close_price,
-            "decision_ts": benchmark.decision_ts.isoformat() if benchmark.decision_ts else None,
-            "submit_ts": benchmark.submit_ts.isoformat() if benchmark.submit_ts else None,
-            "first_fill_ts": benchmark.first_fill_ts.isoformat() if benchmark.first_fill_ts else None,
-        },
+        "benchmark": benchmark_payload,
     }
-    for key, value in (("bar_ts", benchmark.bar_ts), ("cycle_ts", benchmark.cycle_ts)):
-        if value is not None:
-            record["benchmark"][key] = value.isoformat()
     return record
 
 
