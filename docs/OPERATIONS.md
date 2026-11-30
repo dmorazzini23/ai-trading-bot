@@ -25,6 +25,13 @@ the runtime environment. The sync step fails closed for packaged destinations:
 if `/run/ai-trading-bot` is missing or not writable, it exits non-zero instead
 of silently writing a repo-local fallback env file.
 
+Alpaca credentials come from the managed secrets backend once, at service
+start. Since November 30, 2026 the go/no-go report no longer re-fetches them
+inside the running bot when both are already loaded (it did on every
+evaluation, about 1.5 s on the order path), so a rotated Alpaca key reaches
+the running bot only through `sudo systemctl restart ai-trading.service`.
+Offline report commands in a fresh process still fetch them as before.
+
 Use `RUN_HEALTHCHECK=1 python -m ai_trading.app` only when you want the
 standalone lightweight health app. In that mode the standalone health server
 binds to `HEALTHCHECK_PORT` (default `8081`) and exposes `/healthz`; the

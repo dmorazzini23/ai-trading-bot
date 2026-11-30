@@ -84,10 +84,14 @@ def test_summarize_broker_open_positions_times_out(monkeypatch) -> None:
     assert "broker_open_positions_timeout_after_" in summary["broker_open_positions_error"]
 
 
+@pytest.mark.no_test_credentials
 def test_fetch_broker_open_positions_hydrates_managed_secrets(monkeypatch) -> None:
+    """A fresh process without credentials (offline report CLI) still hydrates."""
     import ai_trading.alpaca_api as alpaca_api
     from ai_trading.config import managed_secrets
 
+    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
     hydrated: list[tuple[str, ...]] = []
 
     class _Client:
@@ -109,6 +113,39 @@ def test_fetch_broker_open_positions_hydrates_managed_secrets(monkeypatch) -> No
     assert summary["broker_open_positions_available"] is True
     assert summary["broker_open_positions"] == {"AAPL": 3.5}
     assert summary["broker_open_position_count"] == 1
+
+
+@pytest.mark.no_test_credentials
+@pytest.mark.parametrize(
+    ("key", "secret", "expect_hydrate"),
+    [
+        ("loaded-key", "loaded-secret", False),
+        ("loaded-key", None, True),
+        (None, "loaded-secret", True),
+        ("  ", "loaded-secret", True),
+    ],
+)
+def test_report_hydration_skips_only_when_both_credentials_are_loaded(
+    monkeypatch, key, secret, expect_hydrate,
+) -> None:
+    from ai_trading.config import managed_secrets
+
+    for name, value in (("ALPACA_API_KEY", key), ("ALPACA_SECRET_KEY", secret)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AI_TRADING_RUNTIME_PERF_HYDRATE_MANAGED_SECRETS", "1")
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        managed_secrets,
+        "hydrate_managed_secrets",
+        lambda *, required_keys=(): calls.append(tuple(required_keys)) or {},
+    )
+
+    rpt._hydrate_runtime_report_broker_credentials()
+
+    assert calls == ([("ALPACA_API_KEY", "ALPACA_SECRET_KEY")] if expect_hydrate else [])
 
 
 @pytest.mark.parametrize("positions", [

@@ -1367,6 +1367,14 @@ def _hydrate_runtime_report_broker_credentials() -> None:
     )
     if not bool(enabled):
         return
+    # Inside the running bot the credentials were hydrated at startup; fetching
+    # them again on every go/no-go evaluation cost about 1.5 s on the order path.
+    # Presence only: the values are never read past this check.
+    if all(
+        str(get_env(key, "", cast=str, resolve_aliases=False) or "").strip()
+        for key in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY")
+    ):
+        return
 
     from ai_trading.config.managed_secrets import hydrate_managed_secrets
 
