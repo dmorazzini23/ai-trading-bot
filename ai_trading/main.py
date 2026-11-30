@@ -3109,11 +3109,20 @@ _BAR_ALIGNED_WAKE_OFFSET_SECONDS = 3.0
 # A wake point closer than this is reached with this sleep instead: the loop never
 # sleeps zero, and the wake still falls after the bar close plus the grace.
 _BAR_ALIGNED_MIN_SLEEP_SECONDS = 1.0
-# A regular wake that would start a cycle less than this before the wake point is
-# brought forward to this lead, so that cycle (median 8.9 s, p90 13.6 s) ends
-# before the wake point instead of straddling it and pushing the cycle that sees
-# the new bar a full interval later.
-_BAR_ALIGNED_PRE_CLOSE_LEAD_SECONDS = 30.0
+# Margin over the trading run's own spacing guard (bot_engine.RUN_INTERVAL_SECONDS,
+# 60 s: a run starting sooner after the previous run is skipped with
+# RUN_ALL_TRADES_SKIPPED_RECENT). The guard compares the times each run's prelude
+# reads the clock, 0.25-6.1 s after the loop's cycle start (journal, Nov 9-27,
+# 2026, 3,324 open cycles); 10 s covers that spread with room to spare.
+_BAR_ALIGNED_RUN_SPACING_MARGIN_SECONDS = 10.0
+
+
+def _bar_aligned_min_spacing_seconds() -> float:
+    """Return the minimum loop start spacing: the run guard plus the margin."""
+
+    from ai_trading.core.bot_engine import RUN_INTERVAL_SECONDS
+
+    return float(RUN_INTERVAL_SECONDS) + _BAR_ALIGNED_RUN_SPACING_MARGIN_SECONDS
 
 
 def _loop_wall_clock() -> datetime:
@@ -3122,30 +3131,55 @@ def _loop_wall_clock() -> datetime:
     return datetime.now(UTC)
 
 
-def _bar_aligned_sleep_seconds(interval_s: float, *, now: datetime) -> tuple[float, str]:
+def _bar_aligned_sleep_seconds(
+    interval_s: float,
+    *,
+    now: datetime,
+    cycle_started_at: datetime,
+    min_spacing_s: float,
+) -> tuple[float, str]:
     """Return ``(sleep_s, reason)`` for an open-session loop sleep.
 
-    Sleeps until the next wake point (bar close plus the wake offset) when that
-    comes sooner than ``interval_s`` (``bar_close``). When a regular wake would
-    start a cycle within the pre-close lead of the wake point, wakes at the lead
-    instead (``pre_close_lead``; only for intervals longer than the lead).
-    Otherwise sleeps ``interval_s`` (``interval``). Never sleeps longer than
-    ``interval_s`` nor less than the minimum sleep. Five-minute boundaries are
-    taken on the UTC epoch: New York's UTC offset is whole hours, so they fall
-    on the exchange's :00, :05, ... minutes, including the session open and close.
+    ``W`` is the next wake point (a five-minute bar close plus the wake offset),
+    ``r = now + interval_s`` the regular wake, ``s = cycle_started_at`` the start
+    of the cycle that just ended and ``G = min_spacing_s``:
+
+    - ``r >= W``: wake at ``max(W, s + G)`` (``bar_close``, or
+      ``bar_close_min_spacing`` when ``s + G`` is later); the sleep is at most
+      ``interval_s``.
+    - ``W - G < r < W``: skip that in-between cycle and wake at ``W``
+      (``bar_close_skip_regular``); the sleep exceeds ``interval_s`` by less
+      than ``G``.
+    - otherwise sleep ``interval_s`` (``interval``).
+
+    Every wake is therefore at least ``G`` after the previous cycle start, so
+    the trading run's spacing guard never skips the run, and the cycle at ``W``
+    always runs. With ``interval_s >= 300`` every sleep is a bar-close sleep
+    (one cycle per bar). With ``interval_s < G`` alignment is off and the plain
+    interval applies, as before. Every sleep is at least the minimum sleep.
+    Five-minute boundaries are taken on the UTC epoch: New York's UTC offset is
+    whole hours, so they fall on the exchange's :00, :05, ... minutes,
+    including the session open and close.
     """
 
     interval = max(1.0, float(interval_s))
+    spacing = max(0.0, float(min_spacing_s))
+    if interval < spacing:
+        return interval, "interval"
     epoch_s = now.astimezone(UTC).timestamp()
+    started_s = cycle_started_at.astimezone(UTC).timestamp()
     wake_at = (epoch_s // _DECISION_BAR_SECONDS) * _DECISION_BAR_SECONDS + _BAR_ALIGNED_WAKE_OFFSET_SECONDS
     if wake_at <= epoch_s:
         wake_at += _DECISION_BAR_SECONDS
-    until_wake = wake_at - epoch_s
-    if until_wake < interval:
-        return max(until_wake, _BAR_ALIGNED_MIN_SLEEP_SECONDS), "bar_close"
-    lead = _BAR_ALIGNED_PRE_CLOSE_LEAD_SECONDS
-    if interval > lead and until_wake - interval < lead:
-        return max(until_wake - lead, _BAR_ALIGNED_MIN_SLEEP_SECONDS), "pre_close_lead"
+    regular_at = epoch_s + interval
+    if regular_at >= wake_at:
+        reason = "bar_close"
+        target = wake_at
+        if started_s + spacing > target:
+            target, reason = started_s + spacing, "bar_close_min_spacing"
+        return max(target - epoch_s, _BAR_ALIGNED_MIN_SLEEP_SECONDS), reason
+    if regular_at > wake_at - spacing:
+        return max(wake_at - epoch_s, _BAR_ALIGNED_MIN_SLEEP_SECONDS), "bar_close_skip_regular"
     return interval, "interval"
 
 
@@ -4417,6 +4451,7 @@ def main(argv: list[str] | None = None) -> None:
     _http_closed_profile = None  # None=unknown, True=closed, False=open
     memory_check_interval = 10
     # The sleep that preceded the current cycle, reported in its CYCLE_TIMING.
+    bar_aligned_min_spacing_s = _bar_aligned_min_spacing_seconds()
     prior_sleep_s: float | None = None
     prior_sleep_reason: str | None = None
     try:
@@ -4530,6 +4565,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
             )
             effective_interval = int(closed_interval if closed else active_interval)
+            cycle_started_at = _loop_wall_clock()
             cycle_index = int(count + 1)
             _set_execution_phase("active", cycle_index=cycle_index)
             _emit_cycle_market_snapshot(
@@ -4892,6 +4928,8 @@ def main(argv: list[str] | None = None) -> None:
                 prior_sleep_s, prior_sleep_reason = _bar_aligned_sleep_seconds(
                     effective_interval,
                     now=_loop_wall_clock(),
+                    cycle_started_at=cycle_started_at,
+                    min_spacing_s=bar_aligned_min_spacing_s,
                 )
                 _interruptible_sleep(prior_sleep_s)
             else:

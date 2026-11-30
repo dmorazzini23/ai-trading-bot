@@ -9,13 +9,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+import ai_trading.core.bot_engine as be
 from ai_trading import main
 from ai_trading.core import execution_flow
 
 NY = ZoneInfo("America/New_York")
 OFFSET = main._BAR_ALIGNED_WAKE_OFFSET_SECONDS
 MIN_SLEEP = main._BAR_ALIGNED_MIN_SLEEP_SECONDS
-LEAD = main._BAR_ALIGNED_PRE_CLOSE_LEAD_SECONDS
+G = main._bar_aligned_min_spacing_seconds()
+BAR_REASONS = {"bar_close", "bar_close_min_spacing", "bar_close_skip_regular"}
 
 
 def _et(hour: int, minute: int, second: float = 0.0, *, day: int = 24) -> datetime:
@@ -28,105 +30,173 @@ def _gap(a: datetime, b: datetime) -> float:
     return abs((a - b).total_seconds())
 
 
-def test_offset_covers_finality_grace_and_minimum_is_positive() -> None:
+def _sleep(interval: float, now: datetime, started: datetime | None = None) -> tuple[float, str]:
+    return main._bar_aligned_sleep_seconds(
+        interval,
+        now=now,
+        cycle_started_at=started if started is not None else now - timedelta(seconds=9),
+        min_spacing_s=G,
+    )
+
+
+def _seconds_into_bar(at: datetime) -> float:
+    return (at.minute % 5) * 60 + at.second + at.microsecond / 1e6
+
+
+def test_constants_and_spacing_follow_the_run_guard() -> None:
     assert OFFSET >= 2.0 + 0.5
     assert 0.0 < MIN_SLEEP < OFFSET
     assert main._DECISION_BAR_SECONDS == 300
+    # Derived from the guard itself, so the two cannot drift apart.
+    assert G == float(be.RUN_INTERVAL_SECONDS) + main._BAR_ALIGNED_RUN_SPACING_MARGIN_SECONDS
+    # Measured prelude clock-read spread after cycle start: 0.25-6.1 s.
+    assert main._BAR_ALIGNED_RUN_SPACING_MARGIN_SECONDS > 6.1 - 0.25
 
 
 def test_mid_bar_sleeps_the_interval_when_the_close_is_far() -> None:
-    # 12:01:00 -> wake point 12:05:03 is 243 s away; 85 s ends at 12:02:25.
-    assert main._bar_aligned_sleep_seconds(85, now=_et(12, 1)) == (85.0, "interval")
+    # 12:01:00 + 85 s = 12:02:25, before 12:05:03 - G.
+    assert _sleep(85, _et(12, 1)) == (85.0, "interval")
 
 
-def test_mid_bar_wakes_just_after_the_next_close() -> None:
-    sleep_s, reason = main._bar_aligned_sleep_seconds(85, now=_et(12, 4))
+def test_regular_wake_past_the_close_wakes_at_the_close() -> None:
+    sleep_s, reason = _sleep(85, _et(12, 4))
     assert reason == "bar_close"
     assert sleep_s == pytest.approx(63.0)
     assert _gap(_et(12, 4) + timedelta(seconds=sleep_s), _et(12, 5, OFFSET)) < 1e-3
 
 
 def test_interval_shorter_than_time_to_close_keeps_the_interval() -> None:
-    # Close 293 s away, interval 60 s, regular wake well before the lead window.
-    assert main._bar_aligned_sleep_seconds(60, now=_et(12, 0, 10)) == (60.0, "interval")
+    assert _sleep(120, _et(12, 0, 10)) == (120.0, "interval")
+
+
+def test_regular_wake_just_before_the_close_is_skipped() -> None:
+    # 12:03:20 + 85 s = 12:04:45 would start a run 18 s before the 12:05:03 one,
+    # which the 60 s guard would then skip: go straight to 12:05:03 instead.
+    sleep_s, reason = _sleep(85, _et(12, 3, 20))
+    assert reason == "bar_close_skip_regular"
+    assert sleep_s == pytest.approx(103.0)
+    assert 85.0 < sleep_s < 85.0 + G
+
+
+def test_close_wake_keeps_min_spacing_from_the_previous_start() -> None:
+    # The previous cycle started 33 s before the wake point (after a startup or
+    # an error backoff): the close wake waits until start + G.
+    started = _et(12, 4, 30)
+    sleep_s, reason = _sleep(85, _et(12, 4, 40), started)
+    assert reason == "bar_close_min_spacing"
+    assert _gap(_et(12, 4, 40) + timedelta(seconds=sleep_s), started + timedelta(seconds=G)) < 1e-3
 
 
 def test_wake_point_just_after_a_close_is_still_ahead() -> None:
-    # 12:05:01: the 12:05 bar is not final until 12:05:02, so wake at 12:05:03.
-    sleep_s, reason = main._bar_aligned_sleep_seconds(85, now=_et(12, 5, 1))
+    sleep_s, reason = _sleep(85, _et(12, 5, 1), _et(12, 3, 30))
     assert reason == "bar_close"
     assert sleep_s == pytest.approx(OFFSET - 1.0)
 
 
 def test_wake_point_passed_targets_the_following_close() -> None:
-    # At or after 12:05:03 the next wake point is 12:10:03: plain interval.
-    assert main._bar_aligned_sleep_seconds(85, now=_et(12, 5, OFFSET)) == (85.0, "interval")
-    assert main._bar_aligned_sleep_seconds(85, now=_et(12, 5, 10)) == (85.0, "interval")
+    assert _sleep(85, _et(12, 5, 10), _et(12, 5, OFFSET)) == (85.0, "interval")
 
 
 def test_very_near_wake_point_sleeps_the_minimum_not_zero() -> None:
-    sleep_s, reason = main._bar_aligned_sleep_seconds(85, now=_et(12, 5, OFFSET - 0.2))
+    now = _et(12, 5, OFFSET - 0.2)
+    sleep_s, reason = _sleep(85, now, _et(12, 3))
     assert reason == "bar_close"
     assert sleep_s == MIN_SLEEP
-    wake = _et(12, 5, OFFSET - 0.2) + timedelta(seconds=sleep_s)
-    assert _gap(wake, _et(12, 5, OFFSET + MIN_SLEEP - 0.2)) < 1e-3
 
 
-def test_regular_wake_close_before_the_wake_point_is_brought_forward() -> None:
-    # End at 12:03:20; an 85 s sleep would start a cycle at 12:04:45, 18 s before
-    # 12:05:03, and straddle the close. Wake at the lead (12:04:33) instead.
-    sleep_s, reason = main._bar_aligned_sleep_seconds(85, now=_et(12, 3, 20))
-    assert reason == "pre_close_lead"
-    assert sleep_s == pytest.approx(103.0 - LEAD)
-    assert sleep_s < 85.0
+def test_interval_below_min_spacing_keeps_the_plain_interval() -> None:
+    assert _sleep(20, _et(12, 4, 38)) == (20.0, "interval")
+    assert _sleep(5, _et(12, 4, 59)) == (5.0, "interval")
 
 
-def test_pre_close_lead_is_off_for_intervals_within_the_lead() -> None:
-    # Interval 20 s, wake point 25 s away: plain interval, no repeated short sleeps.
-    assert main._bar_aligned_sleep_seconds(20, now=_et(12, 4, 38)) == (20.0, "interval")
-
-
-@pytest.mark.parametrize("interval_s", [1, 2, 5, 20, 30, 31, 60, 85, 120, 180, 300, 400])
-def test_sleep_never_exceeds_interval_nor_drops_below_minimum(interval_s: int) -> None:
-    start = _et(12, 0)
-    for step in range(0, 2 * 300 * 4):
-        now = start + timedelta(seconds=step / 4)
-        sleep_s, reason = main._bar_aligned_sleep_seconds(interval_s, now=now)
-        assert 0.0 < sleep_s <= float(interval_s), (now, sleep_s)
-        assert sleep_s >= min(MIN_SLEEP, float(interval_s))
-        if reason == "bar_close":
+def test_interval_of_a_bar_or_more_makes_every_sleep_a_close_sleep() -> None:
+    for interval in (300, 400):
+        for second in range(0, 300, 7):
+            now = _et(12, 0) + timedelta(seconds=second)
+            sleep_s, reason = _sleep(interval, now)
+            assert reason in BAR_REASONS - {"bar_close_skip_regular"}
+            assert sleep_s <= 300.0
             wake = now + timedelta(seconds=sleep_s)
-            seconds_into_bar = (wake.minute % 5) * 60 + wake.second + wake.microsecond / 1e6
-            assert OFFSET - 1e-3 <= seconds_into_bar <= OFFSET + MIN_SLEEP + 1e-3, (now, wake)
+            if reason == "bar_close" and sleep_s > MIN_SLEEP:
+                assert abs(_seconds_into_bar(wake) - OFFSET) < 1e-3
 
 
-@pytest.mark.parametrize("cycle_s", [5.0, 9.0, 12.0, 14.0, 25.0])
-def test_simulated_session_starts_a_cycle_just_after_every_close(cycle_s: float) -> None:
+@pytest.mark.parametrize("interval_s", [70, 85, 100, 120, 180, 299, 300, 400])
+def test_sweep_spacing_bounds_and_wake_points(interval_s: int) -> None:
+    start = _et(12, 0)
+    for step in range(0, 300 * 2 * 2):
+        now = start + timedelta(seconds=step / 2)
+        for since_start in (1.0, 9.0, 40.0, 69.0, 80.0):
+            started = now - timedelta(seconds=since_start)
+            sleep_s, reason = _sleep(interval_s, now, started)
+            wake = now + timedelta(seconds=sleep_s)
+            assert sleep_s >= MIN_SLEEP
+            # Never closer than G to the previous start: the run guard passes.
+            assert (wake - started).total_seconds() >= G - 1e-6, (now, since_start, reason)
+            if reason == "bar_close_skip_regular":
+                assert interval_s < sleep_s < interval_s + G
+            else:
+                assert sleep_s <= interval_s
+            if reason in {"bar_close", "bar_close_skip_regular"} and sleep_s > MIN_SLEEP:
+                assert abs(_seconds_into_bar(wake) - OFFSET) < 1e-3, (now, wake)
+
+
+def _simulate(interval_s: int, cycle_s: float) -> list[datetime]:
     now = _et(9, 30, 40)
     starts: list[datetime] = []
     while now < _et(16, 0):
+        if starts:
+            assert (now - starts[-1]).total_seconds() >= float(be.RUN_INTERVAL_SECONDS) + 1.0
+            assert (now - starts[-1]).total_seconds() < interval_s + G + cycle_s
         starts.append(now)
+        started = now
         now += timedelta(seconds=cycle_s)
-        sleep_s, _reason = main._bar_aligned_sleep_seconds(85, now=now)
+        sleep_s, _reason = _sleep(interval_s, now, started)
         now += timedelta(seconds=sleep_s)
-    close = _et(9, 35)
-    while close < _et(16, 0):
+    return starts
+
+
+def _close_delays(starts: list[datetime]) -> list[float]:
+    delays = []
+    close = _et(9, 40)
+    while close < _et(15, 55, 1):
         first = min(s for s in starts if s >= close + timedelta(seconds=2))
-        assert (first - close).total_seconds() == pytest.approx(OFFSET, abs=1e-3), close
+        delays.append((first - close).total_seconds())
         close += timedelta(minutes=5)
+    return delays
+
+
+@pytest.mark.parametrize("interval_s", [85, 120, 180])
+@pytest.mark.parametrize("cycle_s", [5.0, 9.0, 14.0, 25.0, 55.0, 69.0])
+def test_simulated_session_starts_a_cycle_at_every_close(interval_s: int, cycle_s: float) -> None:
+    """Spacing (the 60 s guard, on cycle starts) is checked inside ``_simulate``."""
+
+    for delay in _close_delays(_simulate(interval_s, cycle_s)):
+        assert delay == pytest.approx(OFFSET, abs=1e-3)
+
+
+@pytest.mark.parametrize("interval_s", [85, 120, 180])
+@pytest.mark.parametrize("cycle_s", [75.0, 95.0, 140.0])
+def test_cycles_longer_than_min_spacing_keep_spacing_and_bound_the_delay(
+    interval_s: int, cycle_s: float,
+) -> None:
+    # A regular cycle may then straddle a close; the bar is seen by the next
+    # cycle, at most one interval plus one cycle after the close.
+    for delay in _close_delays(_simulate(interval_s, cycle_s)):
+        assert OFFSET - 1e-3 <= delay <= interval_s + cycle_s + OFFSET + 1e-3
 
 
 def test_eod_flatten_window_is_reached_by_an_aligned_cycle(monkeypatch) -> None:
     monkeypatch.setenv("AI_TRADING_EOD_FLATTEN_ENABLED", "1")
     monkeypatch.setenv("AI_TRADING_EOD_FLATTEN_LEAD_SECONDS", "300")
-    end_of_cycle = _et(15, 53, 40)
-    sleep_s, reason = main._bar_aligned_sleep_seconds(180, now=end_of_cycle)
-    wake = end_of_cycle + timedelta(seconds=sleep_s)
-    assert reason == "bar_close"
-    assert _gap(wake, _et(15, 55, OFFSET)) < 1e-3
-    allowed, context = execution_flow._should_trigger_eod_flatten(wake)  # noqa: SLF001
-    assert allowed is True
-    assert context["reason"] == "session_close_window"
+    for interval, end_of_cycle in ((180, _et(15, 53, 40)), (85, _et(15, 53, 50)), (85, _et(15, 54, 0))):
+        sleep_s, reason = _sleep(interval, end_of_cycle)
+        wake = end_of_cycle + timedelta(seconds=sleep_s)
+        assert reason in {"bar_close", "bar_close_skip_regular"}
+        assert _gap(wake, _et(15, 55, OFFSET)) < 1e-3
+        allowed, context = execution_flow._should_trigger_eod_flatten(wake)  # noqa: SLF001
+        assert allowed is True
+        assert context["reason"] == "session_close_window"
 
 
 def test_eod_flatten_window_on_an_early_close_day(monkeypatch) -> None:
@@ -134,7 +204,7 @@ def test_eod_flatten_window_on_an_early_close_day(monkeypatch) -> None:
     monkeypatch.setenv("AI_TRADING_EOD_FLATTEN_LEAD_SECONDS", "300")
     # November 27, 2026 closes at 13:00 ET; the window opens on a bar close.
     end_of_cycle = _et(12, 53, 50, day=27)
-    sleep_s, _reason = main._bar_aligned_sleep_seconds(85, now=end_of_cycle)
+    sleep_s, _reason = _sleep(85, end_of_cycle)
     wake = end_of_cycle + timedelta(seconds=sleep_s)
     assert _gap(wake, _et(12, 55, OFFSET, day=27)) < 1e-3
     allowed, context = execution_flow._should_trigger_eod_flatten(wake)  # noqa: SLF001
@@ -167,7 +237,7 @@ class _InlineThread:
         return False
 
 
-def _run_loop(monkeypatch, *, market_open: bool, clock, iterations: int, interval: int) -> list:
+def _run_loop(monkeypatch, *, market_open, clock, iterations: int, interval: int, run_cycle=None) -> list:
     monkeypatch.setenv("ALLOW_AFTER_HOURS", "1")
     monkeypatch.delenv("SCHEDULER_ITERATIONS", raising=False)
     settings = types.SimpleNamespace(
@@ -194,6 +264,7 @@ def _run_loop(monkeypatch, *, market_open: bool, clock, iterations: int, interva
         trading_mode="balanced",
     )
     events: list = []
+    open_check = market_open if callable(market_open) else (lambda: market_open)
     monkeypatch.setattr(main, "_check_alpaca_sdk", lambda: None)
     monkeypatch.setattr(main, "_fail_fast_env", lambda: None)
     monkeypatch.setattr(main, "get_settings", lambda: settings)
@@ -202,7 +273,7 @@ def _run_loop(monkeypatch, *, market_open: bool, clock, iterations: int, interva
     monkeypatch.setattr(main, "ensure_trade_log_path", lambda: None)
     monkeypatch.setattr(main, "preflight_import_health", lambda: None)
     monkeypatch.setattr(main, "ensure_dotenv_loaded", lambda: None)
-    monkeypatch.setattr(main, "_is_market_open_base", lambda: market_open)
+    monkeypatch.setattr(main, "_is_market_open_base", open_check)
     monkeypatch.setattr(main, "optimize_memory", lambda: {})
     monkeypatch.setattr(main, "resolve_max_position_size", lambda *a, **k: (1.0, {}))
     monkeypatch.setattr(main, "get_histogram", lambda *a, **k: _DummyMetric())
@@ -210,7 +281,13 @@ def _run_loop(monkeypatch, *, market_open: bool, clock, iterations: int, interva
     monkeypatch.setattr(main, "start_api_with_signal", lambda ready, _err: ready.set())
     monkeypatch.setattr(main, "Thread", _InlineThread)
     monkeypatch.setattr(main.time, "sleep", lambda *_a, **_k: None)
-    monkeypatch.setattr(main, "run_cycle", lambda: events.append("cycle"))
+
+    def _cycle() -> None:
+        events.append("cycle")
+        if run_cycle is not None:
+            run_cycle(events)
+
+    monkeypatch.setattr(main, "run_cycle", _cycle)
     monkeypatch.setattr(main, "_loop_wall_clock", clock)
     monkeypatch.setattr(main, "_interruptible_sleep", lambda seconds: events.append(seconds))
     main.main(["--iterations", str(iterations), "--interval", str(interval)])
@@ -223,9 +300,14 @@ def _cycle_timing_records(caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.msg == "CYCLE_TIMING"]
 
 
+def _utc(hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(2026, 11, 24, hour, minute, second, tzinfo=UTC)
+
+
 def test_open_loop_sleeps_to_the_bar_close_and_reports_it(monkeypatch, caplog) -> None:
     caplog.set_level(logging.INFO, logger=main.logger.name)
-    times = iter([datetime(2026, 11, 24, 17, 4, tzinfo=UTC), datetime(2026, 11, 24, 17, 5, 12, tzinfo=UTC)])
+    # Clock reads per iteration: cycle start, then the time the sleep is chosen.
+    times = iter([_utc(17, 3, 51), _utc(17, 4), _utc(17, 5, 3), _utc(17, 5, 12)])
     events = _run_loop(monkeypatch, market_open=True, clock=lambda: next(times), iterations=2, interval=85)
 
     assert events == ["cycle", pytest.approx(63.0), "cycle", 85.0]
@@ -234,11 +316,57 @@ def test_open_loop_sleeps_to_the_bar_close_and_reports_it(monkeypatch, caplog) -
     assert records[1].prior_sleep_s == pytest.approx(63.0)
 
 
-def test_closed_loop_sleep_is_unchanged_and_ignores_the_clock(monkeypatch) -> None:
-    def _clock() -> datetime:
-        raise AssertionError("closed market must not consult the bar clock")
+def test_closed_loop_sleep_is_unchanged(monkeypatch) -> None:
+    def _no_alignment(*_a, **_k):
+        raise AssertionError("closed market must not use the bar-aligned sleep")
 
-    events = _run_loop(monkeypatch, market_open=False, clock=_clock, iterations=1, interval=85)
+    monkeypatch.setattr(main, "_bar_aligned_sleep_seconds", _no_alignment)
+    events = _run_loop(monkeypatch, market_open=False, clock=lambda: _utc(17, 4), iterations=1, interval=85)
 
     assert events == ["cycle", 300]
     assert isinstance(events[1], int)
+
+
+def test_open_to_closed_transition_in_one_run(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=main.logger.name)
+    state = {"open": True}
+    times = iter([_utc(17, 3, 51), _utc(17, 4), _utc(17, 5, 3), _utc(17, 5, 12)])
+
+    def _close_after_first_loop_cycle(events: list) -> None:
+        if events.count("cycle") >= 2:  # warm-up plus the first loop cycle
+            state["open"] = False
+
+    events = _run_loop(
+        monkeypatch,
+        market_open=lambda: state["open"],
+        clock=lambda: next(times),
+        iterations=2,
+        interval=85,
+        run_cycle=_close_after_first_loop_cycle,
+    )
+
+    assert events == ["cycle", pytest.approx(63.0), "cycle", 300]
+    assert isinstance(events[3], int)
+
+
+def test_error_backoff_is_reported_as_the_prior_sleep(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=main.logger.name)
+    times = iter([_utc(17, 3, 51), _utc(17, 4, 30), _utc(17, 5, 12)])
+
+    def _fail_first_loop_cycle(events: list) -> None:
+        if events.count("cycle") == 2:
+            raise RuntimeError("cycle failed")
+
+    events = _run_loop(
+        monkeypatch,
+        market_open=True,
+        clock=lambda: next(times),
+        iterations=2,
+        interval=85,
+        run_cycle=_fail_first_loop_cycle,
+    )
+
+    assert events[:3] == ["cycle", 30, "cycle"]
+    records = _cycle_timing_records(caplog)
+    assert records[-1].prior_sleep_reason == "error_backoff"
+    assert records[-1].prior_sleep_s == pytest.approx(30.0)

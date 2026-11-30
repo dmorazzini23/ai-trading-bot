@@ -858,13 +858,21 @@ The threshold is `max(900 s, 3 x the largest loop interval)`, from the open
 interval, the closed-market interval and the autotune ceiling when the loop
 starts. With today's settings (85 s, 300 s, 180 s) it is 900 s; normal
 market-hours spacing is about 95 s (worst seen 123 s, Nov 17-25, 2026).
-Since November 30, 2026 the open-session sleep after a cycle ends early so the
-next cycle starts 3 s after each five-minute bar close (and a cycle that would
-start under 30 s before that point starts 30 s before it instead); it is never
-longer than the interval, so the threshold and the closed-market sleep are
-unchanged, and `CYCLE_TIMING` carries `prior_sleep_s` and `prior_sleep_reason`
-(`interval`, `bar_close`, `pre_close_lead`, `market_closed`, `error_backoff`).
-At an 85 s interval this is about 48 cycles an hour instead of 38. The
+Since November 30, 2026 the open-session sleep is aligned to the five-minute
+bars: the cycle after each bar close starts 3 s after it, and no cycle starts
+less than 70 s (the trading run's 60 s `RUN_ALL_TRADES_SKIPPED_RECENT` guard
+plus 10 s) after the previous one. A regular wake that would land less than
+70 s before that close-plus-3 s point is skipped, so that sleep can exceed the
+interval by under 70 s; worst start-to-start gap is interval + 70 s + one
+cycle (simulated maxima 208 s, 175 s and 300 s at 85, 120 and 180 s), far
+under the threshold. Intervals of 300 s or more make every sleep a bar-close
+sleep; intervals under 70 s keep the plain interval. The closed-market sleep is
+unchanged. `CYCLE_TIMING` carries `prior_sleep_s` and `prior_sleep_reason`
+(`interval`, `bar_close`, `bar_close_min_spacing`, `bar_close_skip_regular`,
+`market_closed`, `error_backoff`). Simulated on the measured cycle times: at
+85 s about 36 cycles an hour (was 38), 24 at 120 s (was 28) and 24 at 180 s
+(was 19), with the first trading run 4 s after each close (median; was 50-98
+s). The
 health payload carries `decision_loop` (`monitored`, `thread_alive`,
 `stall_threshold_seconds`, `seconds_since_progress`, `stalled`, ...) and,
 while stalled, the attention flag `decision_loop_stalled`; neither changes
