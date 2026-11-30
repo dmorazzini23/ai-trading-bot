@@ -137,17 +137,20 @@
   `runtime/release_spec.541e4b1bf.bak.json`, start.
 - **Not yet exercised:** none of `768800ff5`, `541e4b1bf` or `9cf38e878` has
   traded a session. The first is Monday November 30 (14:30 UTC).
-- **Now without a caller outside tests, left in place:** in bot_engine
-  `update_bot_mode`, `check_disaster_halt`, `daily_summary`, `daily_reset`,
-  `run_meta_learning_weight_optimizer`, `run_bayesian_meta_learning_optimizer`,
-  `start_metrics_server`, `start_healthcheck`, `init_runtime_config`,
-  `validate_open_orders`, `_update_risk_engine_exposure`,
-  `_emit_periodic_metrics`, `in_trading_hours`, `maybe_rebalance`; in execution_flow `pov_submit`,
-  `vwap_pegged_submit`; `run_reference_reconciliation_once`. Verify each
-  before removing. `docs/OPERATIONS.md` (around line 606) still describes mode
-  switching through `update_bot_mode` as if it runs; `.env.example` still
-  lists `SENTIMENT_MAX_CALLS_PER_MIN` and `SENTIMENT_SUCCESS_TTL_SEC`, which
-  nothing reads.
+- **Callerless code, state after cleanup batches 5 and 6:** the bot_engine
+  functions listed here before (`update_bot_mode`, `check_disaster_halt`,
+  the two meta-learning optimizers and the rest) were removed in batch 5,
+  which also corrected `docs/OPERATIONS.md` and `.env.example`. Batch 6
+  removed the bot_engine order-slicing wrappers, `audit_positions`,
+  `set_halt_flag`, the market-calendar helpers and 26 unused constants and
+  helpers. Still without a caller outside tests, verify each before
+  removing: in bot_engine `maybe_rebalance`, `_parse_local_positions`,
+  `simple_calculate_macd`, the write-only `_RUNTIME_READY` and the unread
+  module global `RUN_HEALTHCHECK`; in execution_flow `pov_submit` and
+  `vwap_pegged_submit`; `run_reference_reconciliation_once`. The hash-based
+  slippage block in `live_trading.py` (`SLIPPAGE_THRESHOLD_EXCEEDED`) is not
+  dead code: it can raise on a market order that carries a price, so
+  removing it is a runtime change awaiting the owner's decision.
 - **`PRETRADE_RISK_METRIC_UNAVAILABLE` explained:** every netting order is
   pre-trade checked twice. The first check (`netting_submit_prelude.py`) has
   no account drawdown or daily-loss values, skips those three limits and logs
