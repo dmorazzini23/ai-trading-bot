@@ -15,6 +15,13 @@ Rules enforced here:
 * A declared fee is never broker evidence. Consumers must use
   :func:`fee_provenance_class` (or the constants below) and keep
   ``declared_schedule`` separate from ``broker_payload``/``broker_activity``.
+* ``broker_activity_allocation`` is a third, distinct label. The owner decided
+  on 2026-11-30 that the broker's daily FEE activities, allocated per order by
+  the accounting report's ``described_fee_allocation``, may count as the fee
+  for validating net cost (:data:`NET_COST_FEE_SOURCES`). It is attached in
+  memory by the offline paper evidence review only, is never written to fill
+  records and is never a broker-reported per-fill fee
+  (:func:`is_broker_verified_fee` stays false for it).
 * Nothing here rewrites or backfills historical records.
 """
 
@@ -47,9 +54,13 @@ FEE_BASIS_DECLARED_SCHEDULE = "declared_schedule_per_fill"
 FEE_EVIDENCE_CLASS_DECLARED = "declared_schedule_not_broker_confirmed_per_fill"
 BROKER_FEE_SOURCES = frozenset({"broker_payload", "broker_activity"})
 BROKER_FEE_BASIS = "per_fill_total"
+FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION = "broker_activity_allocation"
+# Sources whose per-fill USD totals may validate net cost (owner, 2026-11-30).
+NET_COST_FEE_SOURCES = BROKER_FEE_SOURCES | {FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION}
 
 # Provenance classes returned by fee_provenance_class().
 FEE_PROVENANCE_BROKER = "broker_verified"
+FEE_PROVENANCE_BROKER_ALLOCATION = "broker_activity_allocation"
 FEE_PROVENANCE_DECLARED = "declared_schedule"
 FEE_PROVENANCE_ESTIMATE = "configured_estimate"
 FEE_PROVENANCE_SIMULATED = "simulated"
@@ -513,6 +524,13 @@ def fee_provenance_class(row: Mapping[str, Any]) -> str:
 
     if is_broker_verified_fee(row):
         return FEE_PROVENANCE_BROKER
+    if (
+        row.get("fee_source") == FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION
+        and row.get("fee_basis") == BROKER_FEE_BASIS
+        and row.get("fee_currency") == "USD"
+        and _fee_value(row) is not None
+    ):
+        return FEE_PROVENANCE_BROKER_ALLOCATION
     if is_declared_schedule_fee(row):
         return FEE_PROVENANCE_DECLARED
     source = str(row.get("fee_source") or "").strip().lower()

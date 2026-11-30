@@ -174,6 +174,8 @@ def test_enabled_fields_carry_provenance_and_hash(tmp_path, monkeypatch):
     "row,expected",
     [
         ({"fee_source": "broker_activity", "fee_basis": "per_fill_total", "fee_currency": "USD", "fee_amount": 0.01}, fs.FEE_PROVENANCE_BROKER),
+        ({"fee_source": "broker_activity_allocation", "fee_basis": "per_fill_total", "fee_currency": "USD", "fee_amount": "0.01"}, fs.FEE_PROVENANCE_BROKER_ALLOCATION),
+        ({"fee_source": "broker_activity_allocation", "fee_basis": "per_fill_total", "fee_currency": "EUR", "fee_amount": "0.01"}, fs.FEE_PROVENANCE_UNVERIFIED),
         ({"fee_source": "declared_schedule", "fee_basis": fs.FEE_BASIS_DECLARED_SCHEDULE, "fee_currency": "USD", "fee_amount": 0.01, "fee_schedule_hash": "h"}, fs.FEE_PROVENANCE_DECLARED),
         ({"fee_source": "declared_schedule", "fee_basis": "per_fill_total", "fee_currency": "USD", "fee_amount": 0.01}, fs.FEE_PROVENANCE_UNVERIFIED),
         ({"fee_source": "configured_estimate", "fee_amount": 0.01}, fs.FEE_PROVENANCE_ESTIMATE),
@@ -183,6 +185,14 @@ def test_enabled_fields_carry_provenance_and_hash(tmp_path, monkeypatch):
 )
 def test_fee_provenance_classes_are_distinct(row, expected):
     assert fs.fee_provenance_class(row) == expected
+
+
+def test_allocated_broker_fee_counts_for_net_cost_but_is_not_a_broker_reported_fee():
+    row = {"fee_source": fs.FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION, "fee_basis": "per_fill_total", "fee_currency": "USD", "fee_amount": "0.01"}
+    assert not fs.is_broker_verified_fee(row)
+    assert fs.FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION in fs.NET_COST_FEE_SOURCES
+    assert fs.FEE_SOURCE_DECLARED_SCHEDULE not in fs.NET_COST_FEE_SOURCES
+    assert fs.BROKER_FEE_SOURCES == {"broker_payload", "broker_activity"}
 
 
 # --- fill record writer -------------------------------------------------------
