@@ -3,7 +3,7 @@ from __future__ import annotations
 from ai_trading.exception_family import AI_TRADING_FALLBACK_EXCEPTIONS
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Callable, Mapping
 
 from ai_trading.config.management import get_env
@@ -261,6 +261,9 @@ def execute_netting_submission(
         submit_metadata,
         decision_trace_id=decision_trace_id_for_order,
     )
+    # This order's own submit time (TCA submit_ts); ``now`` is the cycle clock
+    # shared by every order of the cycle.
+    submit_attempt_ts = datetime.now(UTC)
     try:
         order = submit_order_func(
             runtime,
@@ -472,6 +475,7 @@ def execute_netting_submission(
             safe_float=safe_float,
             logger=logger,
             order_lineage_metadata=execution_metadata,
+            submit_ts=submit_attempt_ts,
         )
         return NettingSubmitExecutionResult(
             status=status_token,
@@ -544,6 +548,7 @@ def execute_netting_submission(
         safe_float=safe_float,
         logger=logger,
         order_lineage_metadata=execution_metadata,
+        submit_ts=submit_attempt_ts,
     )
     return NettingSubmitExecutionResult(
         status="submitted",

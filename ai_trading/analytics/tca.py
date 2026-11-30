@@ -93,6 +93,17 @@ def _normalize_order_side(side: Any) -> str:
 
 @dataclass
 class ExecutionBenchmark:
+    """Prices and times an execution is measured against.
+
+    ``decision_ts`` is when the decision for this order was made and
+    ``submit_ts`` when this order was handed to the submit path. ``bar_ts`` is
+    the decision bar's open time and ``cycle_ts`` the trading cycle's shared
+    clock reading. ``fill_latency_ms`` is measured from ``cycle_ts`` when it is
+    set, so runtime consumers of that figure keep their established basis;
+    rows written before 2026-11-30 carried the cycle clock as ``submit_ts``
+    and the bar open as ``decision_ts`` and have no ``cycle_ts``/``bar_ts``.
+    """
+
     arrival_price: float
     mid_at_arrival: float | None = None
     bid_at_arrival: float | None = None
@@ -101,6 +112,8 @@ class ExecutionBenchmark:
     decision_ts: datetime | None = None
     submit_ts: datetime | None = None
     first_fill_ts: datetime | None = None
+    bar_ts: datetime | None = None
+    cycle_ts: datetime | None = None
 
 
 @dataclass
@@ -213,8 +226,11 @@ def build_tca_record(
         spread_bps = spread_paid_bps(side_token, benchmark.mid_at_arrival, fill_vwap)
 
     latency = None
-    if benchmark.submit_ts is not None and benchmark.first_fill_ts is not None:
-        latency = fill_latency_ms(benchmark.submit_ts, benchmark.first_fill_ts)
+    latency_basis_ts = (
+        benchmark.cycle_ts if benchmark.cycle_ts is not None else benchmark.submit_ts
+    )
+    if latency_basis_ts is not None and benchmark.first_fill_ts is not None:
+        latency = fill_latency_ms(latency_basis_ts, benchmark.first_fill_ts)
 
     has_fill_evidence = fill.fill_vwap is not None and float(fill.total_qty) > 0.0
     record = {
@@ -299,6 +315,9 @@ def build_tca_record(
             "first_fill_ts": benchmark.first_fill_ts.isoformat() if benchmark.first_fill_ts else None,
         },
     }
+    for key, value in (("bar_ts", benchmark.bar_ts), ("cycle_ts", benchmark.cycle_ts)):
+        if value is not None:
+            record["benchmark"][key] = value.isoformat()
     return record
 
 
@@ -377,6 +396,9 @@ def resolve_pending_tca_from_fill(
     status_token = str(status or pending_record.get("status") or "filled").strip().lower() or "filled"
     side_token = _normalize_order_side(pending_record.get("side") or pending_record.get("order_side")) or "buy"
     submit_ts = _coerce_utc_datetime(benchmark.get("submit_ts"))
+    # Rows from 2026-11-30 keep the cycle clock separately; older rows stored
+    # it as submit_ts. Either way fill_latency_ms keeps the same basis.
+    latency_basis_ts = _coerce_utc_datetime(benchmark.get("cycle_ts")) or submit_ts
     fill_timestamp = _coerce_utc_datetime(fill_ts) or datetime.now(UTC)
 
     fee_value = _safe_float(fee_amount)
@@ -406,7 +428,11 @@ def resolve_pending_tca_from_fill(
         if mid_at_arrival is not None
         else None
     )
-    latency_value = fill_latency_ms(submit_ts, fill_timestamp) if submit_ts is not None else None
+    latency_value = (
+        fill_latency_ms(latency_basis_ts, fill_timestamp)
+        if latency_basis_ts is not None
+        else None
+    )
 
     output_ts = _coerce_utc_datetime(generated_ts) or fill_timestamp
     resolved = dict(pending_record)

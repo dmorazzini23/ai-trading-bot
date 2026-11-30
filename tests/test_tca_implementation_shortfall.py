@@ -187,6 +187,51 @@ def test_resolve_pending_tca_from_fill_updates_pending_fields() -> None:
     assert resolved["pending_resolved_source"] == "unit_test"
 
 
+def test_resolve_pending_tca_keeps_cycle_clock_latency_basis_for_new_rows() -> None:
+    cycle_ts = datetime(2026, 11, 30, 20, 5, 47, tzinfo=UTC)
+    submit_ts = datetime(2026, 11, 30, 20, 5, 57, tzinfo=UTC)
+    fill_ts = datetime(2026, 11, 30, 20, 5, 59, tzinfo=UTC)
+    pending = {
+        "client_order_id": "cid-new",
+        "symbol": "AMZN",
+        "side": "sell",
+        "decision_price": 256.32,
+        "qty": 1.0,
+        "pending_event": True,
+        "benchmark": {
+            "mid_at_arrival": 256.69,
+            "submit_ts": submit_ts.isoformat(),
+            "cycle_ts": cycle_ts.isoformat(),
+            "decision_ts": "2026-11-30T20:05:56+00:00",
+            "bar_ts": "2026-11-30T20:00:00+00:00",
+        },
+    }
+
+    resolved = resolve_pending_tca_from_fill(
+        pending_record=pending, fill_price=256.98, fill_qty=1.0, status="filled", fill_ts=fill_ts
+    )
+
+    assert resolved["fill_latency_ms"] == 12_000
+    benchmark = resolved["benchmark"]
+    assert benchmark["submit_ts"] == submit_ts.isoformat()
+    assert benchmark["cycle_ts"] == cycle_ts.isoformat()
+    assert benchmark["decision_ts"] == "2026-11-30T20:05:56+00:00"
+    assert benchmark["bar_ts"] == "2026-11-30T20:00:00+00:00"
+
+
+def test_build_tca_record_omits_unset_bar_and_cycle_times() -> None:
+    record = build_tca_record(
+        client_order_id="cid-replay",
+        symbol="AAPL",
+        side="buy",
+        benchmark=ExecutionBenchmark(arrival_price=100.0),
+        fill=FillSummary(fill_vwap=100.1, total_qty=1.0, fees=0.0, status="filled"),
+    )
+
+    assert "bar_ts" not in record["benchmark"]
+    assert "cycle_ts" not in record["benchmark"]
+
+
 @pytest.mark.parametrize("fee", [None, 0.0, 0.03])
 def test_operational_exit_fill_preserves_unknown_benchmark_and_fee_total(fee) -> None:
     pending = {

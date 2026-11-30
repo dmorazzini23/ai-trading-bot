@@ -8,6 +8,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ai_trading.analytics.tca import ExecutionBenchmark, FillSummary
 from ai_trading.config.management import get_env
+from ai_trading.core.evidence_lineage import normalize_evidence_timestamp
 from ai_trading.oms.ledger import LedgerEntry
 
 
@@ -181,8 +182,16 @@ def build_order_metrics_and_tca(
     safe_float: Callable[[Any], float | None],
     logger: Any,
     order_lineage_metadata: Mapping[str, Any] | None = None,
+    submit_ts: datetime | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Build attribution metrics and TCA payload for a submitted order."""
+    """Build attribution metrics and TCA payload for a submitted order.
+
+    ``now`` is the cycle's shared clock reading; ``submit_ts`` is when this
+    order was handed to the submit path. The TCA benchmark records the
+    order's own decision time (lineage ``decision_ts``) and submit time, and
+    keeps the bar open (``bar_ts``) and cycle clock (``cycle_ts``) under
+    their own names; ``fill_latency_ms`` stays measured from the cycle clock.
+    """
     metrics: dict[str, Any] = {}
     tca_record: dict[str, Any] | None = None
     persistable_fill = bool(order_state.persistable_fill)
@@ -255,7 +264,7 @@ def build_order_metrics_and_tca(
     if arrival_benchmark not in {"decision", "submit"}:
         arrival_benchmark = "decision"
     allow_proxy_quotes = bool(get_env("AI_TRADING_TCA_ALLOW_PROXY_QUOTES", True, cast=bool))
-    arrival_ts = net_target.bar_ts if arrival_benchmark == "decision" else now
+    order_decision_ts = normalize_evidence_timestamp(lineage.get("decision_ts"))
     first_fill_ts = order_state.fill_timestamp if persistable_fill else None
     if first_fill_ts is None and persistable_fill:
         first_fill_ts = now
@@ -281,9 +290,11 @@ def build_order_metrics_and_tca(
         bid_at_arrival=submit_bid_at_arrival,
         ask_at_arrival=submit_ask_at_arrival,
         bar_close_price=float(price),
-        decision_ts=arrival_ts,
-        submit_ts=now,
+        decision_ts=order_decision_ts,
+        submit_ts=submit_ts,
         first_fill_ts=first_fill_ts,
+        bar_ts=normalize_evidence_timestamp(net_target.bar_ts),
+        cycle_ts=now,
     )
     fill_summary = FillSummary(
         fill_vwap=fill_vwap,

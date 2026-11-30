@@ -520,3 +520,132 @@ def test_build_order_metrics_writes_terminal_nonfill_tca(
     assert terminal["account_id"] == "broker-account-1"
     assert terminal["account_id_source"] == "broker_get_account"
     assert terminal["config_snapshot_hash"] == "cfg-1"
+
+
+def test_tca_benchmark_records_order_decision_and_submit_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cycle_now = datetime(2026, 11, 30, 20, 5, 47, tzinfo=UTC)
+    bar_open = datetime(2026, 11, 30, 20, 0, tzinfo=UTC)
+    decision_ts = cycle_now + timedelta(seconds=8)
+    submit_ts = cycle_now + timedelta(seconds=9)
+    fill_ts = cycle_now + timedelta(seconds=12)
+    monkeypatch.setattr(
+        execution_outcome,
+        "get_env",
+        _env_getter(
+            {
+                "AI_TRADING_TCA_ENABLED": True,
+                "AI_TRADING_TCA_ARRIVAL_BENCHMARK": "decision",
+                "AI_TRADING_TCA_ALLOW_PROXY_QUOTES": True,
+                "AI_TRADING_TCA_PENDING_WRITE_SEC": 60,
+                "AI_TRADING_TCA_UPDATE_ON_FILL": True,
+                "AI_TRADING_TCA_WRITE_PENDING_EVENTS": True,
+            }
+        ),
+    )
+
+    _metrics, tca_record = execution_outcome.build_order_metrics_and_tca(
+        symbol="AMZN",
+        side="sell",
+        price=257.17,
+        delta_shares=-1,
+        now=cycle_now,
+        net_target=SimpleNamespace(bar_ts=bar_open, proposals=[SimpleNamespace(sleeve="day")]),
+        order=SimpleNamespace(client_order_id="client-amzn"),
+        order_state=SubmittedOrderState(
+            status_text="filled",
+            status_token="filled",
+            broker_order_id="broker-amzn",
+            filled_qty=1.0,
+            requested_qty=1.0,
+            fill_price=256.98,
+            fill_timestamp=fill_ts,
+            fill_fees=0.0,
+            persistable_fill=True,
+        ),
+        submit_arrival_price=256.32,
+        submit_bid_at_arrival=256.32,
+        submit_ask_at_arrival=257.06,
+        submit_mid_at_arrival=256.69,
+        submit_quote_source="broker_nbbo",
+        candidate_expected_net_edge={},
+        candidate_expected_capture={},
+        get_regime_signal_profile_func=lambda: "conservative",
+        normalize_quote_source_token_func=lambda value: str(value) if value else None,
+        resolve_quote_proxy_source_func=lambda *_args, **_kwargs: None,
+        resolved_tca_path_func=lambda: "unused.jsonl",
+        write_tca_record_func=lambda _path, _payload: None,
+        session_bucket_from_ts_func=lambda _ts: "midday",
+        compute_attribution_metrics_func=lambda **_kwargs: {},
+        safe_float=_safe_float,
+        logger=SimpleNamespace(warning=lambda *_args, **_kwargs: None),
+        order_lineage_metadata={
+            "decision_ts": decision_ts.isoformat(),
+            "source_timestamp": bar_open.isoformat(),
+        },
+        submit_ts=submit_ts,
+    )
+
+    assert tca_record is not None
+    benchmark = tca_record["benchmark"]
+    assert benchmark["decision_ts"] == decision_ts.isoformat()
+    assert benchmark["submit_ts"] == submit_ts.isoformat()
+    assert benchmark["bar_ts"] == bar_open.isoformat()
+    assert benchmark["cycle_ts"] == cycle_now.isoformat()
+    assert benchmark["first_fill_ts"] == fill_ts.isoformat()
+    # fill_latency_ms keeps its established cycle-clock basis (runtime
+    # learners read it); the order's own latency is first_fill_ts - submit_ts.
+    assert tca_record["fill_latency_ms"] == 12_000
+
+
+def test_tca_benchmark_decision_ts_is_never_the_bar_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 11, 30, 20, 5, 47, tzinfo=UTC)
+    monkeypatch.setattr(
+        execution_outcome,
+        "get_env",
+        _env_getter({"AI_TRADING_TCA_ENABLED": True, "AI_TRADING_TCA_WRITE_PENDING_EVENTS": True}),
+    )
+
+    _metrics, tca_record = execution_outcome.build_order_metrics_and_tca(
+        symbol="AMZN",
+        side="buy",
+        price=100.0,
+        delta_shares=1,
+        now=now,
+        net_target=SimpleNamespace(bar_ts=now - timedelta(minutes=5), proposals=[]),
+        order=SimpleNamespace(client_order_id="client-x"),
+        order_state=SubmittedOrderState(
+            status_text="accepted",
+            status_token="accepted",
+            broker_order_id="broker-x",
+            filled_qty=0.0,
+            requested_qty=1.0,
+            fill_price=None,
+            fill_timestamp=None,
+            fill_fees=0.0,
+            persistable_fill=False,
+        ),
+        submit_arrival_price=100.0,
+        submit_bid_at_arrival=None,
+        submit_ask_at_arrival=None,
+        submit_mid_at_arrival=None,
+        submit_quote_source=None,
+        candidate_expected_net_edge={},
+        candidate_expected_capture={},
+        get_regime_signal_profile_func=lambda: "regular",
+        normalize_quote_source_token_func=lambda _value: None,
+        resolve_quote_proxy_source_func=lambda *_args, **_kwargs: None,
+        resolved_tca_path_func=lambda: "unused.jsonl",
+        write_tca_record_func=lambda _path, _payload: None,
+        session_bucket_from_ts_func=lambda _ts: "regular",
+        compute_attribution_metrics_func=lambda **_kwargs: {},
+        safe_float=_safe_float,
+        logger=SimpleNamespace(warning=lambda *_args, **_kwargs: None),
+    )
+
+    assert tca_record is not None
+    assert tca_record["benchmark"]["decision_ts"] is None
+    assert tca_record["benchmark"]["bar_ts"] == (now - timedelta(minutes=5)).isoformat()

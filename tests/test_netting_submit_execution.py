@@ -210,6 +210,30 @@ def test_execute_netting_submission_returns_success_payload() -> None:
     assert tca_kwargs["order_lineage_metadata"]["expected_net_edge_bps"] == pytest.approx(12.5)
 
 
+def test_execute_netting_submission_gives_tca_the_order_submit_time() -> None:
+    kwargs = _base_kwargs()
+    tca_kwargs: dict[str, Any] = {}
+    submit_window: dict[str, datetime] = {}
+
+    def _submit_order(*args: Any, **call_kwargs: Any) -> SimpleNamespace:
+        submit_window["during"] = datetime.now(UTC)
+        return SimpleNamespace(status="filled")
+
+    kwargs["submit_order_func"] = _submit_order
+    kwargs["build_order_metrics_and_tca_func"] = lambda **call_kwargs: (
+        tca_kwargs.update(call_kwargs) or ({}, None)
+    )
+    before = datetime.now(UTC)
+
+    result = execute_netting_submission(**cast(Any, kwargs))
+
+    assert result.status == "submitted"
+    # The cycle clock still reaches TCA as ``now``; the order's own submit
+    # time is read immediately before the submit call.
+    assert tca_kwargs["now"] == kwargs["now"]
+    assert before <= tca_kwargs["submit_ts"] <= submit_window["during"]
+
+
 def test_execute_netting_submission_mirrors_expected_edge_evidence() -> None:
     kwargs = _base_kwargs()
     submitted: dict[str, Any] = {}

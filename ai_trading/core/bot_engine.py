@@ -22271,8 +22271,11 @@ def _refresh_replay_dataset_from_tca(
         scanned += 1
         benchmark_raw = record.get("benchmark")
         benchmark = benchmark_raw if isinstance(benchmark_raw, Mapping) else {}
+        # The cycle clock: rows from 2026-11-30 record it as cycle_ts (their
+        # submit_ts is the order's own submit time); older rows as submit_ts.
         submit_ts = _parse_iso_timestamp(
-            benchmark.get("submit_ts")
+            benchmark.get("cycle_ts")
+            or benchmark.get("submit_ts")
             or benchmark.get("decision_ts")
             or record.get("ts")
         )
