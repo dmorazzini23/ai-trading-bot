@@ -587,6 +587,65 @@ def test_refresh_replay_dataset_from_tca_deduplicates_recent_decisions(
     assert context["decision_rows"] == 1
 
 
+def test_refresh_replay_dataset_from_tca_reads_cycle_clock_for_old_and_new_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Old rows carry the cycle clock as submit_ts; rows written after the
+    # recording fixes carry it as cycle_ts and their submit_ts is the order's
+    # own (later) submit time. The replay row time stays the cycle clock.
+    now = datetime(2026, 12, 1, 23, 0, tzinfo=UTC)
+    tca_path = tmp_path / "tca_records.jsonl"
+    old_row = {
+        "client_order_id": "cid-old",
+        "symbol": "AAPL",
+        "side": "buy",
+        "requested_qty": 1,
+        "submit_price_reference": 190.0,
+        "benchmark": {
+            "submit_ts": "2026-12-01T15:05:47+00:00",
+            "decision_ts": "2026-12-01T15:00:00+00:00",
+        },
+    }
+    new_row = {
+        "client_order_id": "cid-new",
+        "symbol": "MSFT",
+        "side": "buy",
+        "requested_qty": 1,
+        "submit_price_reference": 480.0,
+        "benchmark": {
+            "cycle_ts": "2026-12-01T16:05:47+00:00",
+            "decision_ts": "2026-12-01T16:05:56+00:00",
+            "submit_ts": "2026-12-01T16:05:57+00:00",
+            "bar_ts": "2026-12-01T16:00:00+00:00",
+        },
+    }
+    tca_path.write_text(
+        "\n".join((json.dumps(old_row), json.dumps(new_row))) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AI_TRADING_REPLAY_REFRESH_FROM_TCA", "1")
+    monkeypatch.setenv("AI_TRADING_REPLAY_DECISION_SHADOW_SOURCE_ENABLED", "0")
+    monkeypatch.setenv("AI_TRADING_TCA_PATH", str(tca_path))
+    monkeypatch.setenv("AI_TRADING_REPLAY_TCA_LOOKBACK_DAYS", "30")
+
+    output_path, _context = bot_engine._refresh_replay_dataset_from_tca(
+        data_dir=tmp_path / "replay_data",
+        now=now,
+    )
+
+    assert output_path is not None
+    rows = {
+        row["client_order_id"]: row
+        for row in (
+            json.loads(line)
+            for line in output_path.read_text(encoding="utf-8").splitlines()
+        )
+    }
+    assert rows["cid-old"]["ts"] == "2026-12-01T15:05:47+00:00"
+    assert rows["cid-new"]["ts"] == "2026-12-01T16:05:47+00:00"
+
+
 def test_refresh_replay_dataset_accepts_only_valid_parity_shadow_decisions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
