@@ -77,8 +77,10 @@ def allocate_described_fees(activities: list[dict[str, Any]]) -> dict[str, Any]:
     """Allocate daily regulatory fees to the broker fills their descriptions name.
 
     REG is split by sell proceeds, TAF by sold shares and CAT evenly per fill.
-    The result is reported only: it never sets a fill's fee fields, completes a
-    fee chain or validates net fees.
+    This report never sets a fill's fee fields or completes the scorecard's fee
+    chain. Since 2026-11-30 (owner decision) the offline paper evidence review
+    may sum these allocations per order and attach them in memory, labeled
+    ``fee_source="broker_activity_allocation"``, to validate net cost.
     """
     fills_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in activities:
@@ -151,7 +153,7 @@ def allocate_described_fees(activities: list[dict[str, Any]]) -> dict[str, Any]:
         "unallocated_total_usd": str(unallocated_total),
         "by_trade_date": [{**day, "allocated_fee_usd": str(day["allocated_fee_usd"])} for _, day in sorted(by_date.items())],
         "fills": [{**entry, "allocated_fee_usd": str(entry["allocated_fee_usd"])} for _, entry in sorted(per_fill.items(), key=lambda item: (item[1]["trade_date"], str(item[0])))],
-        "interpretation": "Each allocated fee row's own description names a base that matched that trade date's broker fills exactly. Allocations are reported only; they never set fill fee fields, complete a fee chain or validate net fees.",
+        "interpretation": "Each allocated fee row's own description names a base that matched that trade date's broker fills exactly. This report never sets fill fee fields or completes a fee chain; since 2026-11-30 (owner decision) the paper evidence review may use the per-order totals, labeled broker_activity_allocation, to validate net cost.",
     }
 
 
@@ -514,7 +516,7 @@ def reconcile(snapshot: dict[str, Any], fills: list[dict[str, Any]]) -> dict[str
         }
         for key in sorted(set(broker) | set(observed))
     ]
-    return {"status": "accounting_compared" if snapshot.get("pagination_complete") and snapshot.get("trading_mode") == "paper" and account else "accounting_incomplete", "activity_count": len(unique), "activity_types": dict(Counter(row.get("activity_type") for row in unique.values())), "recovered_order_account_links": recovered_order_links, "fee_coverage": dict(fee_coverage), "fee_activities": fees, "described_fee_allocation": allocate_described_fees([row for key, row in unique.items() if key not in conflicts]), "order_quantity_comparison": orders, "order_quantity_counts": dict(Counter(row["status"] for row in orders)), "execution_count_counts": dict(Counter(row["execution_count_status"] for row in orders)), "rejection_counts": dict(rejected), "net_fee_validation": "unavailable_without_complete_per_fill_totals", "limitations": ["Matching order quantities or execution counts do not establish individual fill identity or fee completeness.", "No fee activity does not establish zero execution fees.", "Charges and rebates are never distributed across fills unless the fee's own description names a base that matches that day's broker fills exactly; such allocations are reported only."], "promotion_authority": False, "orders_sent": 0}
+    return {"status": "accounting_compared" if snapshot.get("pagination_complete") and snapshot.get("trading_mode") == "paper" and account else "accounting_incomplete", "activity_count": len(unique), "activity_types": dict(Counter(row.get("activity_type") for row in unique.values())), "recovered_order_account_links": recovered_order_links, "fee_coverage": dict(fee_coverage), "fee_activities": fees, "described_fee_allocation": allocate_described_fees([row for key, row in unique.items() if key not in conflicts]), "order_quantity_comparison": orders, "order_quantity_counts": dict(Counter(row["status"] for row in orders)), "execution_count_counts": dict(Counter(row["execution_count_status"] for row in orders)), "rejection_counts": dict(rejected), "net_fee_validation": "unavailable_without_complete_per_fill_totals", "limitations": ["Matching order quantities or execution counts do not establish individual fill identity or fee completeness.", "No fee activity does not establish zero execution fees.", "Charges and rebates are never distributed across fills unless the fee's own description names a base that matches that day's broker fills exactly; such allocations are reported here and used only by the paper evidence review's net-cost check (owner decision, 2026-11-30)."], "promotion_authority": False, "orders_sent": 0}
 
 
 def rebuild_quantity_ledger(snapshot: dict[str, Any], opening: dict[str, Any], closing: dict[str, Any]) -> dict[str, Any]:

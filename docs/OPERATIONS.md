@@ -427,6 +427,26 @@ reset steps: `broker_accounting_evidence`, `paper_evidence_review` and
 `research_reset_scorecard`. The cadence descriptions below apply only when
 the reset policy is not active.
 
+Fee evidence for net cost (owner decision, 2026-11-30; this replaces the
+earlier rule that described fee allocations are reported only and never
+validate net fees). Alpaca paper reports no fee per fill; it posts daily FEE
+activities (CAT/REG/TAF). When `broker_accounting_evidence.json` has status
+`accounting_compared` and `described_fee_allocation.status` is `allocated`,
+`paper_evidence_review` sums the allocated fee per broker order and attaches
+it, in memory only, to that order's paper fill rows that carry no fee, as
+`fee_source=broker_activity_allocation`, `fee_basis=per_fill_total`,
+`fee_currency=USD`. An order with several local fill rows is split by filled
+notional, rounded half-even to $0.000001, with the last row taking the
+remainder so the order total is exact. That label may validate net cost and
+reconcile the session audit; it is distinct from a broker-reported per-fill
+fee (`broker_payload`/`broker_activity`), which is never overwritten. A fill
+without an allocation (for example, a session whose FEE rows have not posted
+yet, ~01:10 UTC next day) still counts as fee-missing. Declared-schedule fees
+still never validate net cost, and the scorecard's complete-chain measure
+still requires broker-reported per-fill fees. The review's
+`broker_fee_allocation` block and the cost comparison's
+`observed_fee_source_counts` and `net_cost_fee_evidence` say what was used.
+
 Daily automation refreshes evidence and lightweight candidates. Weekly
 automation searches horizons, objectives, symbol expansion, exits, and sizing.
 Monthly automation performs broader architecture and capital-profile review.
