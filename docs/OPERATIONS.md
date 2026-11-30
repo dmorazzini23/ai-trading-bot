@@ -534,9 +534,16 @@ circuit-breaker, kill-switch, drawdown-breaker and account-limit checks as a
 first entry, and, unlike a first entry, is blocked when the cycle has no usable
 account reading; a block ends the chain at the cancel
 (`PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED`, with the `gate`, for example
-`worker_halt` or `account_reading_unavailable`). A resting bid is cancelled by
-its 45 s timeout check at the start of a cycle, so after a halt it can rest for
-about one cycle (two if posted late in a cycle) and is then not re-posted. The
+`worker_halt` or `account_reading_unavailable`). The worker's halt state is
+read at the start of a cycle, before that cycle's netting. A halt that netting
+itself sets (an open dependency breaker, the daily or weekly hard stop, a
+governance failure, an invalid policy) therefore blocks re-posts only from the
+next cycle: one re-post can still go out in the cycle that sets the halt. A
+resting bid is cancelled by its 45 s timeout check at the start of a cycle, so
+after a halt it can rest for about one cycle (two if posted late in a cycle).
+The timeout check does not run in a cycle that ends early, either because the
+policy is invalid at the start of the cycle or because the broker's open-order
+read fails; while that lasts the bid rests until its DAY expiry. The
 price collar and buying power are not re-checked: a re-post is priced at the
 current bid within the sampling spread limit, and a buying-power shortfall is a
 broker rejection that ends the chain. A
