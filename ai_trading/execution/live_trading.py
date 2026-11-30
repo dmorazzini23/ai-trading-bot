@@ -23006,61 +23006,6 @@ class ExecutionEngine:
         if annotations:
             order_kwargs["annotations"] = annotations
 
-        price_for_slippage = price_for_limit if price_for_limit is not None else resolved_limit_price
-        can_check_slippage = (
-            price_for_slippage is not None
-            and primary_quote
-            and quote_fresh
-            and not synthetic_quote
-            and not using_fallback_price
-        )
-        if (
-            not can_check_slippage
-            and price_for_slippage is not None
-            and _pytest_mode_active()
-        ):
-            can_check_slippage = True
-        if can_check_slippage:
-            slippage_threshold_bps = 0.0
-            hash_fn: Callable[[str], int] | None = None
-            try:
-                from ai_trading.execution import engine as _engine_mod  # local import to avoid cyclical deps
-                from ai_trading.core.constants import EXECUTION_PARAMETERS as _EXEC_PARAMS
-
-                hash_fn = getattr(_engine_mod, "hash", None)
-                params = _EXEC_PARAMS if isinstance(_EXEC_PARAMS, dict) else {}
-                raw_threshold = params.get("MAX_SLIPPAGE_BPS", 0)
-                slippage_threshold_bps = float(raw_threshold or 0)
-            except LIVE_TRADING_FALLBACK_EXC:
-                hash_fn = None
-                slippage_threshold_bps = 0.0
-
-            if slippage_threshold_bps > 0:
-                try:
-                    base_price = float(price_for_slippage)
-                except LIVE_TRADING_FALLBACK_EXC:
-                    base_price = None
-
-                if base_price is not None and math.isfinite(base_price) and base_price > 0:
-                    hash_callable = hash_fn if callable(hash_fn) else hash
-                    predicted = base_price * (1 + ((hash_callable(symbol) % 100) - 50) / 10000.0)
-                    slippage_bps = abs((predicted - base_price) / base_price) * 10000.0
-                    if slippage_bps > slippage_threshold_bps:
-                        extra = {
-                            "symbol": symbol,
-                            "order_type": order_type_normalized,
-                            "price": round(base_price, 6),
-                            "predicted": round(predicted, 6),
-                            "slippage_bps": round(slippage_bps, 2),
-                            "threshold_bps": round(slippage_threshold_bps, 2),
-                        }
-                        if order_type_normalized == "market":
-                            logger.warning("SLIPPAGE_THRESHOLD_EXCEEDED", extra=extra)
-                            raise AssertionError(
-                                "SLIPPAGE_THRESHOLD_EXCEEDED: predicted slippage exceeds limit"
-                            )
-                        logger.info("SLIPPAGE_THRESHOLD_LIMIT_ORDER", extra=extra)
-
         client_order_id = (
             str(order_kwargs.get("client_order_id") or "").strip() or None
         )

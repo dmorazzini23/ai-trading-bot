@@ -516,14 +516,26 @@ def test_execute_order_routes_limit(monkeypatch):
     assert "market" not in calls
 
 
-def test_execute_order_limit_slippage_does_not_raise(monkeypatch, caplog):
-    engine = live_trading.ExecutionEngine.__new__(live_trading.ExecutionEngine)
-    caplog.set_level("INFO")
+def _trip_removed_hash_slippage_guard(monkeypatch) -> None:
+    """Set the inputs that made the removed hash-based slippage guard fire.
+
+    With ``MAX_SLIPPAGE_BPS`` at 0.1 and ``engine.hash`` returning 0, the old
+    placeholder "predicted" 50 bps of slippage for any priced order.
+    """
+
     import ai_trading.core.constants as core_constants
     import ai_trading.execution.engine as engine_mod
 
     monkeypatch.setitem(core_constants.EXECUTION_PARAMETERS, "MAX_SLIPPAGE_BPS", 0.1)
     monkeypatch.setattr(engine_mod, "hash", lambda _symbol: 0, raising=False)
+
+
+def test_execute_order_limit_with_price_submits_without_slippage_placeholder(
+    monkeypatch, caplog
+):
+    engine = live_trading.ExecutionEngine.__new__(live_trading.ExecutionEngine)
+    caplog.set_level("INFO")
+    _trip_removed_hash_slippage_guard(monkeypatch)
 
     calls: dict[str, dict[str, Any]] = {}
 
@@ -542,17 +554,17 @@ def test_execute_order_limit_slippage_does_not_raise(monkeypatch, caplog):
 
     assert result is not None
     assert "limit" in calls and "market" not in calls
-    assert any(record.message == "SLIPPAGE_THRESHOLD_LIMIT_ORDER" for record in caplog.records)
+    assert not any(
+        record.message.startswith("SLIPPAGE_THRESHOLD") for record in caplog.records
+    )
 
 
-def test_execute_order_market_slippage_guard(monkeypatch, caplog):
+def test_execute_order_market_with_price_and_fresh_primary_quote_submits(
+    monkeypatch, caplog
+):
     engine = live_trading.ExecutionEngine.__new__(live_trading.ExecutionEngine)
-    caplog.set_level("WARNING")
-    import ai_trading.core.constants as core_constants
-    import ai_trading.execution.engine as engine_mod
-
-    monkeypatch.setitem(core_constants.EXECUTION_PARAMETERS, "MAX_SLIPPAGE_BPS", 0.1)
-    monkeypatch.setattr(engine_mod, "hash", lambda _symbol: 0, raising=False)
+    caplog.set_level("INFO")
+    _trip_removed_hash_slippage_guard(monkeypatch)
 
     calls: dict[str, dict[str, Any]] = {}
 
@@ -567,11 +579,27 @@ def test_execute_order_market_slippage_guard(monkeypatch, caplog):
     monkeypatch.setattr(engine, "submit_market_order", types.MethodType(fake_market, engine))
     monkeypatch.setattr(engine, "submit_limit_order", types.MethodType(fake_limit, engine))
 
-    with pytest.raises(AssertionError):
-        engine.execute_order("FAKE", "buy", 10, order_type="market", price=100.0)
+    fresh_primary_quote = {
+        "bid": 99.95,
+        "ask": 100.05,
+        "ts": bot_engine.datetime.now(bot_engine.UTC),
+        "provider": "alpaca",
+    }
+    result = engine.execute_order(
+        "FAKE",
+        "buy",
+        10,
+        order_type="market",
+        price=100.0,
+        quote=fresh_primary_quote,
+    )
 
-    assert "limit" not in calls
-    assert any(record.message == "SLIPPAGE_THRESHOLD_EXCEEDED" for record in caplog.records)
+    assert result is not None
+    assert "market" in calls and "limit" not in calls
+    assert calls["market"]["qty"] == 10
+    assert not any(
+        record.message.startswith("SLIPPAGE_THRESHOLD") for record in caplog.records
+    )
 
 
 def test_submit_limit_order_quantizes_price(monkeypatch):
