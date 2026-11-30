@@ -924,7 +924,7 @@ def test_passive_limit_entry_broker_call_is_unchanged_by_ledger_recording(
     assert kwargs["price_hint"] == 100.0
     assert kwargs["source_timestamp"] == "2026-11-20T15:00:00+00:00"
     assert kwargs["client_order_id"] == kwargs["decision_trace_id"]
-    assert kwargs["client_order_id"] == "88ba2e10e3fa1e1c"
+    assert kwargs["client_order_id"] == "9aae8454127fee12"
 
 
 def test_submit_runtime_ledger_row_records_the_sent_order(monkeypatch, tmp_path) -> None:

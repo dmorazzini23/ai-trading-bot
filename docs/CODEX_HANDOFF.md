@@ -26,6 +26,30 @@
   each five-minute bar close, skip the repeated secrets fetch; built on the
   passive branch). Each needs review, a suite run and its own deploy decision.
 
+## November 30: order-recording fixes on `claude/recording-fixes` (not merged, not deployed)
+
+- **Scope:** bookkeeping only; the order sent, its client order id and every
+  gate input are unchanged (a test pins the engine call for a passive limit
+  entry). Four commits on top of `5ab134e86`; needs a rebase onto `main`.
+- **TCA:** `benchmark.submit_ts` is each order's own submit time and
+  `benchmark.decision_ts` its decision time; the bar open and cycle clock
+  are kept as `benchmark.bar_ts` / `benchmark.cycle_ts` (new rows only).
+  `fill_latency_ms` deliberately stays on the cycle clock (the
+  expected-capture cost model reads it). Pending rows now resolve or stay
+  open by order identity only; the symbol/qty fallback settings
+  (`AI_TRADING_TCA_*_FALLBACK_*`, `AI_TRADING_TCA_FINALIZE_FILL_*`) are no
+  longer read.
+- **OMS ledger:** `qty`/`limit_price` are the sent order's (null when
+  unknown); new keys `requested_qty` and `limit_price_source` mark new rows.
+- **Decision records:** `metrics.spread_bps` is the quoted spread (unset
+  without a quote); the bar high-low range is `metrics.bar_range_bps`. The
+  liquidity regime, capacity throttle and no-quote pretrade spread check
+  still use the bar range as a spread; not changed here.
+- **Checks:** targeted tests 353 + 523 passed; ruff and mypy clean on the
+  changed files. The engine-call pin test also passes on `5ab134e86`. Full
+  suite, `agent_validate_changed.sh` and the release/config-hash check not
+  run.
+
 ## November 30: paper evidence review accepts allocated broker fees (`main` = `5c4368394`)
 
 - **Merged, offline only, not deployed:** the running bot stays on
