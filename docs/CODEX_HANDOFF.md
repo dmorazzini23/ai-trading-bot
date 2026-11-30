@@ -30,25 +30,53 @@
 
 - **Scope:** bookkeeping only; the order sent, its client order id and every
   gate input are unchanged (a test pins the engine call for a passive limit
-  entry). Four commits on top of `5ab134e86`; needs a rebase onto `main`.
-- **TCA:** `benchmark.submit_ts` is each order's own submit time and
+  entry). Ten commits on top of `main` `0a2ea4548` (six from the first
+  round, four from the review fix round).
+- **TCA times:** `benchmark.submit_ts` is each order's own submit time and
   `benchmark.decision_ts` its decision time; the bar open and cycle clock
   are kept as `benchmark.bar_ts` / `benchmark.cycle_ts` (new rows only).
   `fill_latency_ms` deliberately stays on the cycle clock (the
-  expected-capture cost model reads it). Pending rows now resolve or stay
-  open by order identity only; the symbol/qty fallback settings
-  (`AI_TRADING_TCA_*_FALLBACK_*`, `AI_TRADING_TCA_FINALIZE_FILL_*`) are no
+  expected-capture cost model reads it), and the TCA replay refresh reads
+  `cycle_ts` first. `arrival_benchmark` is always `decision` (the arrival
+  price is the quote observed at the decision);
+  `AI_TRADING_TCA_ARRIVAL_BENCHMARK` only ever moved `decision_ts` and is no
   longer read.
-- **OMS ledger:** `qty`/`limit_price` are the sent order's (null when
-  unknown); new keys `requested_qty` and `limit_price_source` mark new rows.
-- **Decision records:** `metrics.spread_bps` is the quoted spread (unset
-  without a quote); the bar high-low range is `metrics.bar_range_bps`. The
-  liquidity regime, capacity throttle and no-quote pretrade spread check
-  still use the bar range as a spread; not changed here.
-- **Checks:** targeted tests 353 + 523 passed; ruff and mypy clean on the
-  changed files. The engine-call pin test also passes on `5ab134e86`. Full
-  suite, `agent_validate_changed.sh` and the release/config-hash check not
-  run.
+- **TCA matching:** pending rows resolve or stay open by order identity
+  only. A passive reprice child (`<root>-prN`) resolves its root order's row
+  through the chain root (`paper_sampling_reservation_root`, else the child
+  id parsed by `passive_reprice_root_client_order_id`); the resolved row
+  keeps the root's ids and records `filled_by_client_order_id`,
+  `filled_by_order_id` and `fill_identity_basis=passive_reprice_root`. No
+  longer read: `AI_TRADING_TCA_BACKFILL_SYMBOL_FALLBACK_{WINDOW_SEC,QTY_TOLERANCE}`,
+  `AI_TRADING_TCA_FINALIZE_FILL_{MATCH_WINDOW_SEC,QTY_TOLERANCE}` and
+  `AI_TRADING_TCA_ARRIVAL_BENCHMARK` (all still in the deployed `.env`,
+  unread). `AI_TRADING_TCA_FINALIZE_FILL_EVENTS_MAX_ROWS` is still read.
+- **First run after deploy:** the stale sweep finalizes exactly three
+  long-stuck pending rows once as non-fills (MSFT sell 2026-10-16, MSFT buy
+  2026-10-23, AAPL buy 2026-11-25; each was kept open by an unrelated
+  same-size fill). Expect one `TCA_PENDING_NONFILL_FINALIZED` and one
+  `TCA_PENDING_NONFILL_FINALIZE_RUNTIME` info log and a report-only
+  stale-pending count up by 3 that day; no gate input changes.
+- **OMS ledger:** `qty`/`limit_price` are the sent order's; when the broker
+  reply carries no limit (dict replies lose it) the urgent-exit limit the
+  netting path asked for is used with `limit_price_source=intent`,
+  otherwise null. New keys `requested_qty` and `limit_price_source` mark
+  new rows.
+- **Decision-record spread:** `metrics.spread_bps` is the quoted spread when
+  the order has a decision quote; without one `decision_log.py` may fill it
+  from the shared runtime quote snapshot. The bar high-low range is
+  `metrics.bar_range_bps`. Still falling back to the bar range without a
+  quote: `decision_journal` `metadata.spread_bps`
+  (`contracts/decisioning.py`), decision-event lineage
+  (`oms/decision_events.py`) and the TCA row's own
+  `spread_bps`/`decision_spread_bps`; the TCA field feeds the live cost
+  model and so the pretrade spread threshold, so it is left alone. Offline
+  reports reading `metrics.spread_bps` will see a step change at deploy.
+  The liquidity regime, capacity throttle and no-quote pretrade spread
+  check still use the bar range as a spread; not changed here.
+- **Checks:** targeted tests, ruff and mypy on changed files; see the
+  branch's last commit messages. Full suite,
+  `agent_validate_changed.sh` and the release/config-hash check not run.
 
 ## November 30: paper evidence review accepts allocated broker fees (`main` = `5c4368394`)
 
