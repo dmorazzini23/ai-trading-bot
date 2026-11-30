@@ -17911,15 +17911,6 @@ class ExecutionEngine:
                 fee_amount=fee_amount,
                 source=source_token,
                 fee_provenance=declared_fee_provenance(row),
-                allow_symbol_qty_fallback=correlation_id is None,
-                fallback_window_seconds=float(
-                    _config_float("AI_TRADING_TCA_BACKFILL_SYMBOL_FALLBACK_WINDOW_SEC", 12.0 * 3600.0)
-                    or (12.0 * 3600.0)
-                ),
-                qty_tolerance_ratio=float(
-                    _config_float("AI_TRADING_TCA_BACKFILL_SYMBOL_FALLBACK_QTY_TOLERANCE", 0.05)
-                    or 0.05
-                ),
             )
             if resolved:
                 reconciled_count += 1
@@ -17966,13 +17957,6 @@ class ExecutionEngine:
             or (6.0 * 3600.0)
         )
         backlog_max_records = _config_int("AI_TRADING_TCA_FINALIZE_STALE_BACKLOG_MAX_RECORDS", 3000)
-        fill_match_window_seconds = (
-            _config_float("AI_TRADING_TCA_FINALIZE_FILL_MATCH_WINDOW_SEC", 24.0 * 3600.0)
-            or (24.0 * 3600.0)
-        )
-        fill_qty_tolerance_ratio = (
-            _config_float("AI_TRADING_TCA_FINALIZE_FILL_QTY_TOLERANCE", 0.05) or 0.05
-        )
         fill_events_max_records = _config_int("AI_TRADING_TCA_FINALIZE_FILL_EVENTS_MAX_ROWS", 200000)
         compact_matched_pending = _resolve_bool_env("AI_TRADING_TCA_COMPACT_MATCHED_PENDING_ENABLED")
         if compact_matched_pending is None:
@@ -17996,8 +17980,6 @@ class ExecutionEngine:
             max_records=int(max(max_records, 0)),
             source=source_token,
             fill_events_path=str(fill_events_path),
-            fill_match_window_seconds=float(fill_match_window_seconds),
-            fill_qty_tolerance_ratio=float(fill_qty_tolerance_ratio),
             fill_events_max_records=int(max(fill_events_max_records or 0, 0)),
             compact_matched_pending=bool(compact_matched_pending),
         )
@@ -18019,8 +18001,6 @@ class ExecutionEngine:
                     max_records=int(max(tightened_max_records, 0)),
                     source=source_token,
                     fill_events_path=str(fill_events_path),
-                    fill_match_window_seconds=float(fill_match_window_seconds),
-                    fill_qty_tolerance_ratio=float(fill_qty_tolerance_ratio),
                     fill_events_max_records=int(max(fill_events_max_records or 0, 0)),
                     compact_matched_pending=bool(compact_matched_pending),
                 )

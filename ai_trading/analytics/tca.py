@@ -462,15 +462,17 @@ def reconcile_pending_tca_with_fill(
     fill_ts: datetime | None = None,
     fee_amount: float | None = None,
     source: str | None = None,
-    allow_symbol_qty_fallback: bool = False,
-    fallback_window_seconds: float = 8.0 * 3600.0,
-    qty_tolerance_ratio: float = 0.05,
     correlation_id: str | None = None,
     account_id: str | None = None,
     trading_mode: str | None = None,
     fee_provenance: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Append a resolved TCA row for a previously pending TCA order when available.
+
+    A fill resolves a pending row only through order identity (client order
+    id, broker order id or another native order/fill id). A matching symbol,
+    side, size or correlation id alone is never identity: it can belong to a
+    different order, so such a fill leaves the pending row untouched.
 
     ``fee_provenance`` carries declared-schedule labels (``fee_source``,
     ``fee_basis``, ``fee_schedule_hash`` ...) so a declared fee is never read
@@ -497,40 +499,17 @@ def reconcile_pending_tca_with_fill(
 
     symbol_token = str(symbol or "").strip().upper()
     side_token = _normalize_order_side(side)
-    fallback_enabled = bool(
-        not identifiers
-        and
-        not correlation_token
-        and allow_symbol_qty_fallback
-        and symbol_token
-        and side_token
-        and fill_qty_value
-    )
-    if not identifiers and not correlation_token and not fallback_enabled:
+    if not identifiers:
         return False, "missing_identifiers"
 
     fill_ts_utc = _coerce_utc_datetime(fill_ts)
-    try:
-        fallback_window_s = float(fallback_window_seconds)
-    except (TypeError, ValueError):
-        fallback_window_s = 8.0 * 3600.0
-    if not fallback_window_s or fallback_window_s <= 0.0:
-        fallback_window_s = 8.0 * 3600.0
-    fallback_window_s = max(60.0, min(fallback_window_s, 14.0 * 86400.0))
-
-    try:
-        qty_ratio = float(qty_tolerance_ratio)
-    except (TypeError, ValueError):
-        qty_ratio = 0.05
-    qty_ratio = max(0.0, min(qty_ratio, 1.0))
-    qty_tolerance_abs = max(0.5, float(fill_qty_value or 0.0) * qty_ratio)
 
     target = Path(path)
     if not target.exists():
         return False, "tca_path_missing"
 
     latest_pending: dict[str, Any] | None = None
-    latest_pending_rank: tuple[int, float] | None = None
+    latest_pending_ts_epoch: float | None = None
     already_resolved = False
     try:
         with target.open("r", encoding="utf-8") as handle:
@@ -554,29 +533,7 @@ def reconcile_pending_tca_with_fill(
                 row_correlation = str(row.get("correlation_id") or "").strip()
                 if correlation_token and row_correlation != correlation_token:
                     continue
-                id_matched = bool(
-                    (identifiers and identifiers.intersection(row_identifiers))
-                    or (correlation_token and not identifiers)
-                )
-                fallback_matched = False
-                if not id_matched and fallback_enabled:
-                    row_symbol = str(row.get("symbol") or "").strip().upper()
-                    row_side = _normalize_order_side(row.get("order_side") or row.get("side"))
-                    row_qty = _safe_float(row.get("qty"))
-                    if (
-                        row_symbol == symbol_token
-                        and row_side == side_token
-                        and row_qty is not None
-                        and row_qty > 0.0
-                        and abs(float(row_qty) - float(fill_qty_value or 0.0)) <= qty_tolerance_abs
-                    ):
-                        row_ts = _coerce_utc_datetime(row.get("ts"))
-                        if row_ts is None or fill_ts_utc is None:
-                            fallback_matched = True
-                        else:
-                            age_s = abs((fill_ts_utc - row_ts).total_seconds())
-                            fallback_matched = age_s <= fallback_window_s
-                if not id_matched and not fallback_matched:
+                if not identifiers.intersection(row_identifiers):
                     continue
 
                 # Older maintenance could mark an unfilled request resolved on
@@ -604,12 +561,10 @@ def reconcile_pending_tca_with_fill(
                     and 0.0 < float(fill_qty_value) <= requested_qty
                 )
                 if bool(row.get("pending_event")) or compacted_request:
-                    rank = 2 if id_matched else 1
                     row_ts = _coerce_utc_datetime(row.get("ts"))
                     row_ts_epoch = float(row_ts.timestamp()) if row_ts is not None else 0.0
-                    row_rank = (rank, row_ts_epoch)
-                    if latest_pending_rank is None or row_rank > latest_pending_rank:
-                        latest_pending_rank = row_rank
+                    if latest_pending_ts_epoch is None or row_ts_epoch > latest_pending_ts_epoch:
+                        latest_pending_ts_epoch = row_ts_epoch
                         latest_pending = dict(row)
                     continue
 
@@ -689,8 +644,6 @@ def finalize_stale_pending_tca(
     max_records: int = 500,
     source: str | None = "maintenance_stale_nonfill",
     fill_events_path: str | None = None,
-    fill_match_window_seconds: float = 24.0 * 3600.0,
-    fill_qty_tolerance_ratio: float = 0.05,
     fill_events_max_records: int = 200000,
     compact_matched_pending: bool = False,
 ) -> dict[str, Any]:
@@ -700,10 +653,12 @@ def finalize_stale_pending_tca(
     extra rows) so simple ``pending_event=true`` counts decrease over time.
 
     When ``fill_events_path`` is provided, pending rows are not finalized if a
-    matching fill is present in canonical fill events (id match first, then
-    strict symbol/side/qty/time fallback). When ``compact_matched_pending`` is
-    true, matched pending rows are rewritten in-place as resolved superseded
-    entries so pending backlog counters track truly unmatched rows.
+    fill for the same order (matched by order identity only) is present in
+    canonical fill events. A fill of the same symbol, side and size from a
+    different order is not evidence about this order and never keeps it
+    pending. When ``compact_matched_pending`` is true, matched pending rows are
+    rewritten in-place as resolved superseded entries so pending backlog
+    counters track truly unmatched rows.
     """
 
     target = Path(path)
@@ -785,7 +740,6 @@ def finalize_stale_pending_tca(
         }
 
     fill_event_ids: set[str] = set()
-    fill_event_fallback_rows: dict[tuple[str, str], list[tuple[float, datetime | None]]] = {}
     fill_events_scanned = 0
     fill_events_considered = 0
     if fill_events_path not in (None, ""):
@@ -826,27 +780,6 @@ def finalize_stale_pending_tca(
                     continue
                 fill_events_considered += 1
                 fill_event_ids.update(_collect_row_identifiers(row))
-                sym = str(row.get("symbol") or "").strip().upper()
-                side = _normalize_order_side(row.get("side") or row.get("order_side"))
-                if not sym or side not in {"buy", "sell", "sell_short"}:
-                    continue
-                fill_row_ts = _coerce_utc_datetime(row.get("entry_time") or row.get("ts"))
-                fill_event_fallback_rows.setdefault((sym, side), []).append(
-                    (float(fill_qty), fill_row_ts)
-                )
-
-    try:
-        fill_match_window_s = float(fill_match_window_seconds)
-    except (TypeError, ValueError):
-        fill_match_window_s = 24.0 * 3600.0
-    if not fill_match_window_s or fill_match_window_s <= 0.0:
-        fill_match_window_s = 24.0 * 3600.0
-    fill_match_window_s = max(300.0, min(fill_match_window_s, 30.0 * 86400.0))
-    try:
-        fill_qty_ratio = float(fill_qty_tolerance_ratio)
-    except (TypeError, ValueError):
-        fill_qty_ratio = 0.05
-    fill_qty_ratio = max(0.0, min(fill_qty_ratio, 1.0))
 
     finalized_count = 0
     compacted_resolved_matches = 0
@@ -908,32 +841,6 @@ def finalize_stale_pending_tca(
         if pending_ts is None:
             skipped_not_stale += 1
             continue
-        pending_symbol = str(pending_row.get("symbol") or "").strip().upper()
-        pending_side = _normalize_order_side(pending_row.get("side") or pending_row.get("order_side"))
-        pending_qty = _safe_float(pending_row.get("qty"))
-        if (
-            pending_symbol
-            and pending_side in {"buy", "sell", "sell_short"}
-            and pending_qty is not None
-            and pending_qty > 0.0
-        ):
-            qty_tolerance_abs = max(0.5, float(pending_qty) * fill_qty_ratio)
-            fallback_fill_match = False
-            for fill_qty, fill_ts in fill_event_fallback_rows.get((pending_symbol, pending_side), []):
-                if abs(float(fill_qty) - float(pending_qty)) > qty_tolerance_abs:
-                    continue
-                if fill_ts is None:
-                    fallback_fill_match = True
-                    break
-                age_delta_s = abs((fill_ts - pending_ts).total_seconds())
-                if age_delta_s <= fill_match_window_s:
-                    fallback_fill_match = True
-                    break
-            if fallback_fill_match:
-                # Similar symbol/side/quantity/time is not identity evidence.
-                # Retain this unresolved request for its actual native fill.
-                skipped_fill_event_match += 1
-                continue
         age_seconds = max(0.0, (now_utc - pending_ts).total_seconds())
         if age_seconds < float(stale_after):
             skipped_not_stale += 1

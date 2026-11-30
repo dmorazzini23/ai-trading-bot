@@ -23,8 +23,6 @@ def main() -> int:
     parser.add_argument("--fill-events-path", type=str, default=None)
     parser.add_argument("--stale-after-sec", type=float, default=21600.0)
     parser.add_argument("--max-records", type=int, default=20000)
-    parser.add_argument("--fill-match-window-sec", type=float, default=86400.0)
-    parser.add_argument("--fill-qty-tolerance", type=float, default=0.05)
     parser.add_argument("--fill-events-max-rows", type=int, default=300000)
     parser.add_argument(
         "--source",
@@ -51,8 +49,6 @@ def main() -> int:
         max_records=int(max(args.max_records, 0)),
         source=str(args.source or "manual_compaction"),
         fill_events_path=str(fill_events_path),
-        fill_match_window_seconds=float(args.fill_match_window_sec),
-        fill_qty_tolerance_ratio=float(args.fill_qty_tolerance),
         fill_events_max_records=int(max(args.fill_events_max_rows, 1)),
         compact_matched_pending=True,
     )

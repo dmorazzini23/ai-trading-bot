@@ -78,7 +78,7 @@ def test_known_native_identity_cannot_resolve_a_different_fuzzy_request(tmp_path
     original = path.read_bytes()
     result = reconcile_pending_tca_with_fill(str(path), order_id="actual-order", client_order_id="actual-client",
         symbol="AMZN", side="buy", fill_qty=1, fill_price=254.92, status="filled",
-        fill_ts=datetime(2026, 10, 8, 19, 18, tzinfo=UTC), allow_symbol_qty_fallback=True)
+        fill_ts=datetime(2026, 10, 8, 19, 18, tzinfo=UTC))
     assert result == (False, "pending_record_missing")
     assert path.read_bytes() == original
 
@@ -352,7 +352,6 @@ def test_reconcile_pending_tca_disambiguates_children_with_same_correlation(
         fill_qty=1.0,
         status="filled",
         fill_ts=submit_ts,
-        allow_symbol_qty_fallback=True,
         symbol="AAPL",
         side="buy",
     )
@@ -448,13 +447,19 @@ def test_reconcile_pending_tca_with_fill_supports_fallback_identifiers(tmp_path:
     assert rows[-1]["fill_price"] == 451.0
 
 
-def test_reconcile_pending_tca_with_fill_symbol_qty_fallback_supports_sell_short(
-    tmp_path: Path,
+@pytest.mark.parametrize("correlation_id", [None, "opp-shared"])
+def test_reconcile_pending_tca_never_resolves_without_order_identity(
+    tmp_path: Path, correlation_id: str | None
 ) -> None:
+    # A fill that carries no order identity (only symbol, side, size and
+    # perhaps a shared correlation id) is not evidence about this order.
     path = tmp_path / "tca_records.jsonl"
     submit_ts = datetime(2026, 3, 13, 15, 0, tzinfo=UTC)
     pending = {
         "ts": submit_ts.isoformat(),
+        "client_order_id": "cid-cancelled",
+        "order_id": "oid-cancelled",
+        "correlation_id": "opp-shared",
         "symbol": "TSLA",
         "side": "sell_short",
         "order_side": "sell_short",
@@ -464,11 +469,13 @@ def test_reconcile_pending_tca_with_fill_symbol_qty_fallback_supports_sell_short
         "benchmark": {"mid_at_arrival": 250.0, "submit_ts": submit_ts.isoformat()},
     }
     path.write_text(json.dumps(pending) + "\n", encoding="utf-8")
+    original = path.read_bytes()
 
     reconciled, reason = reconcile_pending_tca_with_fill(
         str(path),
         client_order_id=None,
         order_id=None,
+        correlation_id=correlation_id,
         symbol="TSLA",
         side="short",
         fill_price=249.0,
@@ -476,15 +483,10 @@ def test_reconcile_pending_tca_with_fill_symbol_qty_fallback_supports_sell_short
         status="filled",
         fill_ts=datetime(2026, 3, 13, 15, 0, 2, tzinfo=UTC),
         source="unit_test",
-        allow_symbol_qty_fallback=True,
     )
 
-    assert reconciled is True
-    assert reason == "reconciled"
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert rows[-1]["pending_event"] is False
-    assert rows[-1]["order_side"] == "sell_short"
-    assert rows[-1]["fill_price"] == 249.0
+    assert (reconciled, reason) == (False, "missing_identifiers")
+    assert path.read_bytes() == original
 
 
 def test_finalize_stale_pending_tca_appends_terminal_nonfill_row(tmp_path: Path) -> None:
@@ -614,27 +616,36 @@ def test_finalize_stale_pending_tca_skips_when_fill_events_contains_match(tmp_pa
     assert summary["skipped_fill_event_match"] == 1
 
 
-def test_finalize_stale_pending_tca_matches_sell_short_fill_event_fallback(tmp_path: Path) -> None:
+@pytest.mark.parametrize("other_fill_ids", [{}, {"client_order_id": "cid-other", "order_id": "oid-other"}])
+def test_finalize_stale_pending_tca_cancelled_order_ignores_unrelated_same_size_fill(
+    tmp_path: Path, other_fill_ids: dict[str, str]
+) -> None:
+    # November 25 case: a cancelled AAPL buy of one share stayed pending
+    # because a different order's AAPL buy of one share filled within 24 h.
     tca_path = tmp_path / "tca_records.jsonl"
     fill_events_path = tmp_path / "fill_events.jsonl"
-    ts = datetime(2026, 3, 17, 10, 0, tzinfo=UTC)
+    ts = datetime(2026, 11, 25, 16, 21, 12, tzinfo=UTC)
     pending = {
         "ts": ts.isoformat(),
-        "symbol": "TSLA",
-        "side": "sell_short",
-        "decision_price": 250.0,
-        "qty": 3.0,
+        "client_order_id": "cid-cancelled",
+        "order_id": "oid-cancelled",
+        "symbol": "AAPL",
+        "side": "buy",
+        "decision_price": 347.0,
+        "qty": 1.0,
         "pending_event": True,
-        "benchmark": {"mid_at_arrival": 250.0, "submit_ts": ts.isoformat()},
+        "order_status": "orderstatus.pending_new",
+        "benchmark": {"mid_at_arrival": 347.0, "submit_ts": ts.isoformat()},
     }
     fill_event = {
-        "ts": datetime(2026, 3, 17, 10, 2, tzinfo=UTC).isoformat(),
+        "ts": datetime(2026, 11, 24, 16, 36, 28, tzinfo=UTC).isoformat(),
         "event": "fill_recorded",
-        "symbol": "TSLA",
-        "side": "short",
-        "entry_time": datetime(2026, 3, 17, 10, 1, tzinfo=UTC).isoformat(),
-        "fill_price": 249.5,
-        "fill_qty": 3.0,
+        "symbol": "AAPL",
+        "side": "buy",
+        "entry_time": datetime(2026, 11, 24, 16, 36, 28, tzinfo=UTC).isoformat(),
+        "fill_price": 346.5,
+        "fill_qty": 1.0,
+        **other_fill_ids,
     }
     tca_path.write_text(json.dumps(pending) + "\n", encoding="utf-8")
     fill_events_path.write_text(json.dumps(fill_event) + "\n", encoding="utf-8")
@@ -642,15 +653,26 @@ def test_finalize_stale_pending_tca_matches_sell_short_fill_event_fallback(tmp_p
     summary = finalize_stale_pending_tca(
         str(tca_path),
         stale_after_seconds=3600.0,
-        now=datetime(2026, 3, 18, 12, 0, tzinfo=UTC),
+        now=datetime(2026, 11, 30, 12, 0, tzinfo=UTC),
         max_records=10,
         source="unit_finalize",
         fill_events_path=str(fill_events_path),
+        compact_matched_pending=True,
     )
 
     assert summary["ok"] is True
-    assert summary["finalized"] == 0
-    assert summary["skipped_fill_event_match"] == 1
+    assert summary["finalized"] == 1
+    assert summary["skipped_fill_event_match"] == 0
+    assert summary["compacted_fill_event_matches"] == 0
+    rows = [json.loads(line) for line in tca_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    terminal = rows[0]
+    assert terminal["client_order_id"] == "cid-cancelled"
+    assert terminal["pending_terminal_nonfill"] is True
+    assert terminal["fill_price"] is None
+    assert terminal["resolved_fill_price"] is None
+    assert terminal["resolved_fill_qty"] == 0.0
+    assert terminal["requested_qty"] == 1.0
 
 
 def test_finalize_stale_pending_tca_compacts_matched_pending_rows(tmp_path: Path) -> None:
