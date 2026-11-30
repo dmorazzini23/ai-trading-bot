@@ -3099,6 +3099,56 @@ def _interruptible_sleep(total_seconds: float) -> None:
         remaining -= slice_seconds
 
 
+# Open-session wakes land just after each five-minute decision bar closes.
+_DECISION_BAR_SECONDS = 300
+# Day-sleeve bar finality grace (AI_TRADING_DAY_SLEEVE_BAR_FINALITY_GRACE_SECONDS,
+# default 2 s) plus 1 s for host clock jitter and the 0.25 s sleep slices. The
+# provider returned the just-closed bar in 36 of 36 requests made 0-5 s after a
+# close (Nov 9-27, 2026), and the bar fetch starts about 2 s into the cycle.
+_BAR_ALIGNED_WAKE_OFFSET_SECONDS = 3.0
+# A wake point closer than this is reached with this sleep instead: the loop never
+# sleeps zero, and the wake still falls after the bar close plus the grace.
+_BAR_ALIGNED_MIN_SLEEP_SECONDS = 1.0
+# A regular wake that would start a cycle less than this before the wake point is
+# brought forward to this lead, so that cycle (median 8.9 s, p90 13.6 s) ends
+# before the wake point instead of straddling it and pushing the cycle that sees
+# the new bar a full interval later.
+_BAR_ALIGNED_PRE_CLOSE_LEAD_SECONDS = 30.0
+
+
+def _loop_wall_clock() -> datetime:
+    """Return the wall clock the decision loop uses (the market-open check's clock)."""
+
+    return datetime.now(UTC)
+
+
+def _bar_aligned_sleep_seconds(interval_s: float, *, now: datetime) -> tuple[float, str]:
+    """Return ``(sleep_s, reason)`` for an open-session loop sleep.
+
+    Sleeps until the next wake point (bar close plus the wake offset) when that
+    comes sooner than ``interval_s`` (``bar_close``). When a regular wake would
+    start a cycle within the pre-close lead of the wake point, wakes at the lead
+    instead (``pre_close_lead``; only for intervals longer than the lead).
+    Otherwise sleeps ``interval_s`` (``interval``). Never sleeps longer than
+    ``interval_s`` nor less than the minimum sleep. Five-minute boundaries are
+    taken on the UTC epoch: New York's UTC offset is whole hours, so they fall
+    on the exchange's :00, :05, ... minutes, including the session open and close.
+    """
+
+    interval = max(1.0, float(interval_s))
+    epoch_s = now.astimezone(UTC).timestamp()
+    wake_at = (epoch_s // _DECISION_BAR_SECONDS) * _DECISION_BAR_SECONDS + _BAR_ALIGNED_WAKE_OFFSET_SECONDS
+    if wake_at <= epoch_s:
+        wake_at += _DECISION_BAR_SECONDS
+    until_wake = wake_at - epoch_s
+    if until_wake < interval:
+        return max(until_wake, _BAR_ALIGNED_MIN_SLEEP_SECONDS), "bar_close"
+    lead = _BAR_ALIGNED_PRE_CLOSE_LEAD_SECONDS
+    if interval > lead and until_wake - interval < lead:
+        return max(until_wake - lead, _BAR_ALIGNED_MIN_SLEEP_SECONDS), "pre_close_lead"
+    return interval, "interval"
+
+
 _TRADE_LOG_INITIALIZED = False
 
 
@@ -4366,6 +4416,9 @@ def main(argv: list[str] | None = None) -> None:
     # Track HTTP profile to reduce retries when market is closed
     _http_closed_profile = None  # None=unknown, True=closed, False=open
     memory_check_interval = 10
+    # The sleep that preceded the current cycle, reported in its CYCLE_TIMING.
+    prior_sleep_s: float | None = None
+    prior_sleep_reason: str | None = None
     try:
         while iterations <= 0 or count < iterations:
             try:
@@ -4709,6 +4762,7 @@ def main(argv: list[str] | None = None) -> None:
                 except MAIN_FALLBACK_EXC:
                     backoff_seconds = interval
                 backoff_seconds = max(1, min(30, backoff_seconds))
+                prior_sleep_s, prior_sleep_reason = float(backoff_seconds), "error_backoff"
                 _interruptible_sleep(backoff_seconds)
                 _logging.flush_log_throttle_summaries()
                 if should_stop():
@@ -4743,6 +4797,10 @@ def main(argv: list[str] | None = None) -> None:
                         "cycle_index": cycle_index,
                         "elapsed_ms": budget.elapsed_ms(),
                         "within_budget": not budget.over_budget(),
+                        "prior_sleep_s": (
+                            None if prior_sleep_s is None else round(prior_sleep_s, 3)
+                        ),
+                        "prior_sleep_reason": prior_sleep_reason,
                     },
                 )
             _emit_cycle_slo_alerts(
@@ -4831,7 +4889,15 @@ def main(argv: list[str] | None = None) -> None:
                     logger.info("INTERVAL_AUTOTUNE_ADJUSTED", extra=interval_adjustment)
             if not closed:
                 effective_interval = int(max(1, active_interval_s))
-            _interruptible_sleep(int(max(1, effective_interval)))
+                prior_sleep_s, prior_sleep_reason = _bar_aligned_sleep_seconds(
+                    effective_interval,
+                    now=_loop_wall_clock(),
+                )
+                _interruptible_sleep(prior_sleep_s)
+            else:
+                prior_sleep_s = float(max(1, effective_interval))
+                prior_sleep_reason = "market_closed"
+                _interruptible_sleep(int(max(1, effective_interval)))
             if should_stop():
                 logger.info("SERVICE_SHUTDOWN", extra={"reason": "signal"})
                 break

@@ -850,7 +850,14 @@ finishes again; it is WARNING and does not reach Slack.
 The threshold is `max(900 s, 3 x the largest loop interval)`, from the open
 interval, the closed-market interval and the autotune ceiling when the loop
 starts. With today's settings (85 s, 300 s, 180 s) it is 900 s; normal
-market-hours spacing is about 95 s (worst seen 123 s, Nov 17-25, 2026). The
+market-hours spacing is about 95 s (worst seen 123 s, Nov 17-25, 2026).
+Since November 30, 2026 the open-session sleep after a cycle ends early so the
+next cycle starts 3 s after each five-minute bar close (and a cycle that would
+start under 30 s before that point starts 30 s before it instead); it is never
+longer than the interval, so the threshold and the closed-market sleep are
+unchanged, and `CYCLE_TIMING` carries `prior_sleep_s` and `prior_sleep_reason`
+(`interval`, `bar_close`, `pre_close_lead`, `market_closed`, `error_backoff`).
+At an 85 s interval this is about 48 cycles an hour instead of 38. The
 health payload carries `decision_loop` (`monitored`, `thread_alive`,
 `stall_threshold_seconds`, `seconds_since_progress`, `stalled`, ...) and,
 while stalled, the attention flag `decision_loop_stalled`; neither changes

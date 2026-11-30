@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import types
+from datetime import UTC, datetime
 
 from ai_trading import main
 
@@ -80,6 +81,12 @@ def test_main_uses_float_interval_cli_value(monkeypatch) -> None:
     monkeypatch.setattr(main, "Thread", _InlineThread)
     monkeypatch.setattr(main.time, "sleep", lambda *_a, **_k: None)
     monkeypatch.setattr(main, "run_cycle", lambda: None)
+    # Mid-bar clock: the next bar close is minutes away, so the interval applies.
+    monkeypatch.setattr(
+        main,
+        "_loop_wall_clock",
+        lambda: datetime(2026, 11, 24, 17, 2, tzinfo=UTC),
+    )
 
     sleep_calls: list[int] = []
     monkeypatch.setattr(main, "_interruptible_sleep", lambda seconds: sleep_calls.append(int(seconds)))
