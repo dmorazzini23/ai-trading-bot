@@ -34,7 +34,7 @@ from ai_trading.analytics.fee_schedule import (
 )
 from ai_trading.logging import get_logger
 from ai_trading.runtime.atomic_io import atomic_write_text
-from ai_trading.tools.broker_accounting_evidence import _split
+from ai_trading.tools.broker_accounting_evidence import split_exactly
 from ai_trading.tools.execution_evidence_reconciliation import _number, _read, reconcile_session
 from ai_trading.tools.order_funnel import session_diagnostic
 from ai_trading.utils.market_calendar import is_trading_day, session_info
@@ -81,6 +81,7 @@ def compare_execution_costs(replay: dict[str, Any], fills: list[dict[str, Any]],
     rejected: Counter[str] = Counter()
     rejection_details: list[dict[str, Any]] = []
     paired_fee_sources: Counter[str] = Counter()
+    paired_fill_ids: set[str] = set()
     for row in replay.get("replay_summary", {}).get("markout_observations", []):
         simulated[str(row["client_order_id"])].append(row)
     seen: dict[str, dict[str, Any]] = {}
@@ -156,6 +157,7 @@ def compare_execution_costs(replay: dict[str, Any], fills: list[dict[str, Any]],
         sim_bps, actual_bps = [sign * (price / reference - 1) * 10000 for price in prices]
         fees = [_number(row.get("fee_amount")) if row.get("fee_source") in NET_COST_FEE_SOURCES else None for row in actual]
         paired_fee_sources.update(str(row.get("fee_source") or "missing") for row in actual)
+        paired_fill_ids.update(str(row.get("fill_id")) for row in actual)
         pairs.append({"client_order_id": identity, "symbol": next(iter(symbols)), "session": str(timestamps[0].tz_convert("America/New_York").date()), "simulated_slippage_bps": sim_bps, "observed_slippage_bps": actual_bps, "simulation_minus_observed_bps": sim_bps - actual_bps, "simulated_qty": quantities[0], "observed_qty": quantities[1], "observed_fee_bps": sum(float(fee) for fee in fees) / (prices[1] * quantities[1]) * 10000 if all(fee is not None for fee in fees) else None})
         sim_fee, actual_fee = _fee_total(sim, simulated=True), _fee_total(actual, simulated=False)
         if sim_fee is None:
@@ -187,6 +189,10 @@ def compare_execution_costs(replay: dict[str, Any], fills: list[dict[str, Any]],
     net_status = "validated" if supported and len(net_pairs) == len(pairs) else "insufficient_execution_evidence" if len(net_pairs) == len(pairs) and pairs else "unavailable_without_simulated_and_observed_fee_contracts"
     allocated_fills = paired_fee_sources[FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION]
     diagnostics["observed_fee_source_counts"] = dict(paired_fee_sources)
+    # Informational: the net-cost gate covers paired orders only.
+    unpaired = [row for identity, row in seen.items() if identity not in ambiguous and identity not in paired_fill_ids and row.get("trading_mode") == "paper" and row.get("account_id") == account_id]
+    diagnostics["unpaired_account_fills"] = len(unpaired)
+    diagnostics["unpaired_account_fills_without_usable_fee"] = sum(_fee_total([row], simulated=False) is None for row in unpaired)
     diagnostics["net_cost_fee_evidence"] = (
         "not_validated" if net_status != "validated"
         else "broker_reported_per_fill_fees" if not allocated_fills
@@ -208,7 +214,7 @@ def attach_allocated_broker_fees(fills: list[dict[str, Any]], accounting: Any, *
     (timestamp, fill_id) takes the remainder, so shares sum exactly to the
     order total. Returns new row dicts; the input rows are not modified.
     """
-    summary: dict[str, Any] = {"status": "not_attached", "fee_source": FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION, "fee_basis": "per_fill_total", "fee_currency": "USD", "orders_attached": 0, "fills_attached": 0, "skipped_orders": {}}
+    summary: dict[str, Any] = {"status": "not_attached", "fee_source": FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION, "fee_basis": "per_fill_total", "fee_currency": "USD", "orders_attached": 0, "fills_attached": 0, "orders_skipped": 0, "skipped_orders": {}}
     allocation = accounting.get("described_fee_allocation") if isinstance(accounting, dict) else None
     if not isinstance(accounting, dict):
         summary["reason"] = "accounting_report_missing"
@@ -223,7 +229,7 @@ def attach_allocated_broker_fees(fills: list[dict[str, Any]], accounting: Any, *
     totals: dict[str, Decimal] = defaultdict(Decimal)
     entries: Counter[str] = Counter()
     skipped: Counter[str] = Counter()
-    invalid = set()
+    invalid: set[str] = set()
     for entry in allocation.get("fills", []):
         order_id = str(entry.get("order_id") or "") if isinstance(entry, dict) else ""
         amount = _number(entry.get("allocated_fee_usd")) if isinstance(entry, dict) else None
@@ -239,7 +245,8 @@ def attach_allocated_broker_fees(fills: list[dict[str, Any]], accounting: Any, *
     for index, row in enumerate(fills):
         local[str(row.get("order_id") or "")].append(index)
     enriched = list(fills)
-    for order_id, total in totals.items():
+    for order_id in sorted(set(totals) | invalid):
+        total = totals.get(order_id, Decimal(0))
         indices = local.get(order_id, [])
         rows = [fills[index] for index in indices]
         broker = comparison.get(order_id, {})
@@ -262,13 +269,14 @@ def attach_allocated_broker_fees(fills: list[dict[str, Any]], accounting: Any, *
         if reason is not None:
             skipped[reason] += 1
             continue
-        shares = dict(zip((fill_id for fill_id, _ in ordered), _split(total, notional)))
+        shares = dict(zip((fill_id for fill_id, _ in ordered), split_exactly(total, notional)))
         for index in indices:
             row = fills[index]
             enriched[index] = {**row, "fee_amount": str(shares[str(row["fill_id"])]), "fee_currency": "USD", "fee_basis": "per_fill_total", "fee_source": FEE_SOURCE_BROKER_ACTIVITY_ALLOCATION}
         summary["orders_attached"] += 1
         summary["fills_attached"] += len(unique)
     summary["skipped_orders"] = dict(skipped)
+    summary["orders_skipped"] = sum(count for reason, count in skipped.items() if reason != "allocation_row_without_order_id")
     summary["status"] = "attached" if summary["orders_attached"] else "not_attached"
     summary["paper_fill_fee_source_counts"] = dict(Counter(str(row.get("fee_source") or "missing") for row in enriched if row.get("trading_mode") == "paper" and row.get("account_id") == account_id))
     summary["interpretation"] = "Owner decision 2026-11-30: broker daily FEE activities allocated per order may validate net cost; the label is distinct from broker-reported per-fill fees and is never written to fill records."
@@ -398,6 +406,8 @@ def main() -> None:
     if args.accounting_report is not None:
         report["broker_accounting"] = training_reports.get("accounting", {"status": "missing"})
         report["broker_fee_allocation"] = fee_allocation
+        if fee_allocation is not None:
+            report["execution_cost_comparison"]["fee_allocation_orders_skipped"] = fee_allocation.get("orders_skipped", 0)
     if args.training_report is not None or args.selection_report is not None:
         training = training_reports.get("training", {})
         selection = training_reports.get("selection", {})

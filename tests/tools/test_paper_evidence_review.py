@@ -415,3 +415,88 @@ def test_daily_cli_session_audit_reconciles_with_allocated_fees_and_not_without(
     assert report["broker_fee_allocation"]["reason"] == "accounting_not_compared"
     assert report["session_audit"]["evidence_gap_counts"]["fees_missing"] == 6
     assert "broker_accounting_incomplete" in report["completion_gaps"]
+
+
+def test_pairs_validate_while_unpaired_fee_less_fills_are_counted_outside_the_gate():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    replay, fills = _fee_less_pairs()
+    unpaired = [{**fills[0], "client_order_id": f"u{i}", "order_id": f"ord-u{i}", "fill_id": f"fill-u{i}"} for i in range(6)]
+    unpaired[0].update(fee_source="broker_payload", fee_amount=0.01, fee_basis="per_fill_total", fee_currency="USD")
+    enriched, _ = attach_allocated_broker_fees([*fills, *unpaired], _accounting(fills, {row["order_id"]: ["0.02"] for row in fills}), account_id="acct-test")
+    result = compare_execution_costs(replay, enriched, account_id="acct-test")
+    assert result["net_cost_validation"] == "validated"
+    assert result["unpaired_account_fills"] == 6
+    assert result["unpaired_account_fills_without_usable_fee"] == 5
+
+
+@pytest.mark.parametrize("amounts", [["-0.01"], ["not-a-number"], [None], ["0.01", "-0.01"]])
+def test_invalid_allocation_amounts_skip_the_order_and_are_counted(amounts):
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs(1)
+    enriched, summary = attach_allocated_broker_fees(fills, _accounting(fills, {"ord-0": amounts}), account_id="acct-test")
+    assert enriched == fills
+    assert summary["skipped_orders"] == {"invalid_allocated_fee": 1}
+    assert summary["orders_skipped"] == 1
+
+
+def test_zero_allocation_amount_attaches_a_zero_fee():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs(1)
+    enriched, summary = attach_allocated_broker_fees(fills, _accounting(fills, {"ord-0": ["0"]}), account_id="acct-test")
+    assert (enriched[0]["fee_source"], enriched[0]["fee_amount"], summary["orders_skipped"]) == (ALLOCATION, "0", 0)
+
+
+def test_order_with_one_row_missing_account_id_is_skipped_whole():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs(1)
+    rows = [fills[0], {**fills[0], "fill_id": "fill-0b", "account_id": None}]
+    enriched, summary = attach_allocated_broker_fees(rows, _accounting(rows, {"ord-0": ["0.01", "0.01"]}), account_id="acct-test")
+    assert enriched == rows
+    assert summary["skipped_orders"] == {"local_fill_not_this_paper_account": 1}
+
+
+def test_more_allocation_rows_than_broker_fills_skips_the_order():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs(1)
+    accounting = _accounting(fills, {"ord-0": ["0.01", "0.01", "0.01"]}, broker_fills={"ord-0": 2})
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    assert enriched == fills
+    assert summary["skipped_orders"] == {"broker_order_quantity_or_fill_count_unverified": 1}
+
+
+def test_sell_allocation_with_only_one_fee_component_still_attaches_current_behaviour():
+    from ai_trading.tools.paper_evidence_review import attach_allocated_broker_fees
+
+    _, fills = _fee_less_pairs(1)
+    accounting = _accounting(fills, {"ord-0": ["0.02"]})
+    accounting["described_fee_allocation"]["fills"][0].update(side="sell", components={"REG": "0.02"})
+    enriched, summary = attach_allocated_broker_fees(fills, accounting, account_id="acct-test")
+    # The join uses only the order total; it does not check which components are present.
+    assert (enriched[0]["fee_source"], enriched[0]["fee_amount"], summary["orders_attached"]) == (ALLOCATION, "0.02", 1)
+
+
+def test_split_with_negative_last_share_fails_safe_as_missing():
+    from decimal import Decimal
+
+    from ai_trading.tools.execution_evidence_reconciliation import reconcile_evidence
+    from ai_trading.tools.paper_evidence_review import _fee_total, attach_allocated_broker_fees
+
+    base = {"order_id": "ord-many", "client_order_id": "c-many", "symbol": "AAPL", "side": "buy", "trading_mode": "paper", "account_id": "acct-test",
+            "fill_qty": 1, "fill_price": 100, "ts": "2026-08-03T15:00:00Z", "fee_source": "missing", "fee_amount": None}
+    rows = [{**base, "fill_id": f"f{n:04d}"} for n in range(1500)]
+    enriched, _ = attach_allocated_broker_fees(rows, _accounting(rows, {"ord-many": ["0.01"]}), account_id="acct-test")
+    shares = [Decimal(row["fee_amount"]) for row in enriched]
+    # $0.01 / 1500 rounds up to $0.000007 per row, so the last row's remainder is negative.
+    assert shares[0] == Decimal("0.000007") and shares[-1] == Decimal("-0.000493")
+    assert sum(shares) == Decimal("0.01")
+    assert _fee_total(enriched, simulated=False) is None
+    report = reconcile_evidence(decisions=[], orders=[], tca=[], fills=enriched)
+    assert (report["counts"]["fees_known"], report["counts"]["fees_missing"]) == (1499, 1)
+    tiny_rows = rows[:3]
+    tiny, _ = attach_allocated_broker_fees(tiny_rows, _accounting(tiny_rows, {"ord-many": ["0.000001"]}), account_id="acct-test")
+    assert [Decimal(row["fee_amount"]) for row in tiny] == [Decimal(0), Decimal(0), Decimal("0.000001")]

@@ -66,7 +66,7 @@ def _fill_trade_date(row: dict[str, Any]) -> str | None:
     return str(ts.tz_convert(_SESSION_TZ).date().isoformat())
 
 
-def _split(amount: Decimal, weights: list[Decimal]) -> list[Decimal]:
+def split_exactly(amount: Decimal, weights: list[Decimal]) -> list[Decimal]:
     """Split ``amount`` by ``weights``; the last share absorbs rounding so the parts sum exactly."""
     total = sum(weights, Decimal(0))
     parts = [(amount * weight / total).quantize(_ALLOCATION_QUANTUM) for weight in weights[:-1]]
@@ -128,7 +128,7 @@ def allocate_described_fees(activities: list[dict[str, Any]]) -> dict[str, Any]:
             if not targets:
                 reason = "described_basis_does_not_match_broker_fills"
             else:
-                for fill, share in zip(targets, _split(charge, weights)):
+                for fill, share in zip(targets, split_exactly(charge, weights)):
                     entry = per_fill.setdefault(str(fill.get("id")), {"activity_id": fill.get("id"), "order_id": fill.get("order_id"), "symbol": fill.get("symbol"), "side": fill.get("side"), "trade_date": trade_date, "components": {}, "allocated_fee_usd": Decimal(0)})
                     entry["components"][sub_type] = str(Decimal(entry["components"].get(sub_type, "0")) + share)
                     entry["allocated_fee_usd"] += share
