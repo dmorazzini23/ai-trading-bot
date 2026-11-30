@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ai_trading.analytics.tca import finalize_stale_pending_tca
 from ai_trading.config.management import get_env
+from ai_trading.execution.passive_reprice import passive_reprice_root_client_order_id
 from ai_trading.runtime.artifacts import resolve_runtime_artifact_path
 
 
@@ -51,6 +52,7 @@ def main() -> int:
         fill_events_path=str(fill_events_path),
         fill_events_max_records=int(max(args.fill_events_max_rows, 1)),
         compact_matched_pending=True,
+        reprice_root_of=passive_reprice_root_client_order_id,
     )
     sys.stdout.write(json.dumps(summary, sort_keys=True, default=str) + "\n")
     return 0 if bool(summary.get("ok", False)) else 1

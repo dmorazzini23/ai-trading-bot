@@ -41,6 +41,25 @@ def deterministic_passive_reprice_id(
     return f"{root[: max(1, 48 - len(suffix))]}{suffix}"[:48]
 
 
+def passive_reprice_root_client_order_id(client_order_id: Any) -> str | None:
+    """Return the root id of a :func:`deterministic_passive_reprice_id` child.
+
+    ``None`` unless *client_order_id* is exactly the id that function builds
+    for some root and generation, so an ordinary id is never mistaken for a
+    child and a truncated root is never reported.
+    """
+
+    text = str(client_order_id or "").strip()
+    root, separator, generation = text.rpartition("-pr")
+    if not separator or not root or not generation.isdigit():
+        return None
+    try:
+        rebuilt = deterministic_passive_reprice_id(root, generation=int(generation))
+    except ValueError:
+        return None
+    return root if rebuilt == text else None
+
+
 def _finite_positive(value: Any) -> float | None:
     try:
         parsed = float(value)

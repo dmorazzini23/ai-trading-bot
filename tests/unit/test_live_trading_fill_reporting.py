@@ -89,6 +89,48 @@ def test_reconcile_pending_tca_from_fill_calls_reconciler(monkeypatch):
     assert kwargs_obj["fill_price"] == 100.5
 
 
+def test_reconcile_pending_tca_from_fill_forwards_reprice_chain_root(monkeypatch):
+    from ai_trading.execution.passive_reprice import passive_reprice_root_client_order_id
+
+    engine = live_trading.ExecutionEngine.__new__(live_trading.ExecutionEngine)
+    monkeypatch.setattr(
+        live_trading,
+        "_resolve_bool_env",
+        lambda key: True if key in {"AI_TRADING_TCA_ENABLED", "AI_TRADING_TCA_UPDATE_ON_FILL"} else None,
+    )
+    monkeypatch.setattr(live_trading, "_runtime_env", lambda _key, default=None: default)
+    monkeypatch.setattr(
+        live_trading,
+        "resolve_runtime_artifact_path",
+        lambda configured_path, default_relative: live_trading.Path(configured_path),
+    )
+    captured: dict[str, object] = {}
+
+    def _fake_reconcile(path: str, **kwargs):
+        captured.update(kwargs)
+        return True, "reconciled"
+
+    monkeypatch.setattr(live_trading, "reconcile_pending_tca_with_fill", _fake_reconcile)
+
+    engine._reconcile_pending_tca_from_fill(
+        symbol="AAPL",
+        side="buy",
+        fill_qty=1.0,
+        fill_price=346.9,
+        timestamp=live_trading.datetime.now(live_trading.UTC),
+        order_id="broker-child",
+        client_order_id="f39b6cabe6f70842-pr1",
+        order_status="filled",
+        fee_amount=None,
+        source="broker_reconcile",
+        root_client_order_id="f39b6cabe6f70842",
+    )
+
+    assert captured["client_order_id"] == "f39b6cabe6f70842-pr1"
+    assert captured["root_client_order_id"] == "f39b6cabe6f70842"
+    assert captured["reprice_root_of"] is passive_reprice_root_client_order_id
+
+
 def test_record_runtime_fill_event_backfills_canonical_fill_fields(monkeypatch):
     engine = live_trading.ExecutionEngine.__new__(live_trading.ExecutionEngine)
     monkeypatch.setattr(
@@ -251,6 +293,57 @@ def test_persist_fill_derived_trade_record_includes_edge_telemetry(monkeypatch):
     assert payload["ts"] == payload["entry_time"]
     assert payload["fill_id_source"] == "derived_execution_fields"
     assert "decision_correlation_id" not in payload
+
+
+def test_reprice_child_fill_reaches_tca_with_its_chain_root(monkeypatch):
+    # Broker-reconcile path: the child's pending entry (written by the passive
+    # reprice) carries the root; the fill event and the TCA reconcile get it.
+    engine = live_trading.ExecutionEngine.__new__(live_trading.ExecutionEngine)
+    engine._cycle_account = {"id": "account-test"}
+    engine.execution_mode = "paper"
+    engine._pending_orders = {
+        "broker-child": {
+            "client_order_id": "f39b6cabe6f70842-pr1",
+            "root_client_order_id": "f39b6cabe6f70842",
+            "paper_sampling_reservation_root": "f39b6cabe6f70842",
+            "paper_sampling_generation": 1,
+        }
+    }
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(engine, "_runtime_exec_event_persistence_enabled", lambda: True)
+    monkeypatch.setattr(live_trading, "record_trade_fill", lambda _payload: None)
+    monkeypatch.setattr(
+        engine, "_record_runtime_fill_event", lambda payload: captured.update({"event": dict(payload)})
+    )
+    monkeypatch.setattr(engine, "_update_symbol_loss_cooldown_from_fill", lambda **_kwargs: None)
+    monkeypatch.setattr(engine, "_arm_symbol_reentry_cooldown_from_fill", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        engine,
+        "_reconcile_pending_tca_from_fill",
+        lambda **kwargs: captured.update({"tca": dict(kwargs)}),
+    )
+
+    engine._persist_fill_derived_trade_record(
+        symbol="AAPL",
+        side="buy",
+        filled_qty=1.0,
+        fill_price=346.9,
+        expected_price=347.0,
+        order_id="broker-child",
+        client_order_id="f39b6cabe6f70842-pr1",
+        order_status="filled",
+        signal=None,
+        timestamp=live_trading.datetime.now(live_trading.UTC),
+        runtime_payload={"source": "broker_reconcile"},
+        closing_position=False,
+    )
+
+    event = captured["event"]
+    tca = captured["tca"]
+    assert isinstance(event, dict) and isinstance(tca, dict)
+    assert event["paper_sampling_reservation_root"] == "f39b6cabe6f70842"
+    assert tca["client_order_id"] == "f39b6cabe6f70842-pr1"
+    assert tca["root_client_order_id"] == "f39b6cabe6f70842"
 
 
 def test_broker_boundary_records_empty_positions_but_not_missing_response(monkeypatch):

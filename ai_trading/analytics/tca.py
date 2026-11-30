@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from ai_trading.logging import get_logger
 
@@ -78,6 +78,44 @@ def _collect_row_identifiers(row: Mapping[str, Any]) -> set[str]:
         if token:
             tokens.add(token)
     return tokens
+
+
+def _reprice_chain_root(
+    client_order_id: Any,
+    explicit_root: Any,
+    reprice_root_of: Callable[[str], str | None] | None,
+) -> str | None:
+    """Return the reprice chain root of a fill from a child order, else ``None``.
+
+    A passive reprice child (client id ``<root>-prN``) belongs to the order
+    whose client id is the root. The fill's explicit root key wins; otherwise
+    *reprice_root_of* (``passive_reprice_root_client_order_id``) parses the
+    child id. A root equal to the fill's own client id is not a child.
+    """
+
+    client_token = str(client_order_id or "").strip()
+    root = str(explicit_root or "").strip()
+    if not root and client_token and reprice_root_of is not None:
+        root = str(reprice_root_of(client_token) or "").strip()
+    if not root or root == client_token:
+        return None
+    return root
+
+
+def _row_is_reprice_root(
+    row: Mapping[str, Any], root: str | None, symbol_token: str, side_token: str
+) -> bool:
+    """Return whether *row* is the root order of the reprice chain *root*."""
+
+    if root is None or str(row.get("client_order_id") or "").strip() != root:
+        return False
+    row_symbol = str(row.get("symbol") or "").strip().upper()
+    row_side = _normalize_order_side(row.get("order_side") or row.get("side"))
+    if symbol_token and row_symbol and row_symbol != symbol_token:
+        return False
+    if side_token and row_side and row_side != side_token:
+        return False
+    return True
 
 
 def _normalize_order_side(side: Any) -> str:
@@ -493,6 +531,8 @@ def reconcile_pending_tca_with_fill(
     account_id: str | None = None,
     trading_mode: str | None = None,
     fee_provenance: Mapping[str, Any] | None = None,
+    root_client_order_id: str | None = None,
+    reprice_root_of: Callable[[str], str | None] | None = None,
 ) -> tuple[bool, str]:
     """Append a resolved TCA row for a previously pending TCA order when available.
 
@@ -500,6 +540,13 @@ def reconcile_pending_tca_with_fill(
     id, broker order id or another native order/fill id). A matching symbol,
     side, size or correlation id alone is never identity: it can belong to a
     different order, so such a fill leaves the pending row untouched.
+
+    A passive reprice child writes no TCA row of its own; its fill resolves
+    the root order's row when the chain root (``root_client_order_id``, or
+    the child id parsed by ``reprice_root_of``) equals that row's client
+    order id and symbol and side agree. The resolved row keeps the root's
+    ids and records the filling child under ``filled_by_client_order_id`` /
+    ``filled_by_order_id``.
 
     ``fee_provenance`` carries declared-schedule labels (``fee_source``,
     ``fee_basis``, ``fee_schedule_hash`` ...) so a declared fee is never read
@@ -528,6 +575,8 @@ def reconcile_pending_tca_with_fill(
     side_token = _normalize_order_side(side)
     if not identifiers:
         return False, "missing_identifiers"
+    reprice_root = _reprice_chain_root(client_order_id, root_client_order_id, reprice_root_of)
+    latest_pending_by_root = False
 
     fill_ts_utc = _coerce_utc_datetime(fill_ts)
 
@@ -552,16 +601,20 @@ def reconcile_pending_tca_with_fill(
                     continue
 
                 row_identifiers = _collect_row_identifiers(row)
-                if any(
-                    supplied and row.get(field) not in (None, "", supplied)
-                    for field, supplied in (("order_id", order_id), ("client_order_id", client_order_id))
-                ):
-                    continue
-                row_correlation = str(row.get("correlation_id") or "").strip()
-                if correlation_token and row_correlation != correlation_token:
-                    continue
-                if not identifiers.intersection(row_identifiers):
-                    continue
+                # The chain root is the reprice child's identity link to the
+                # root order's row; the root's own ids differ from the child's.
+                root_matched = _row_is_reprice_root(row, reprice_root, symbol_token, side_token)
+                if not root_matched:
+                    if any(
+                        supplied and row.get(field) not in (None, "", supplied)
+                        for field, supplied in (("order_id", order_id), ("client_order_id", client_order_id))
+                    ):
+                        continue
+                    row_correlation = str(row.get("correlation_id") or "").strip()
+                    if correlation_token and row_correlation != correlation_token:
+                        continue
+                    if not identifiers.intersection(row_identifiers):
+                        continue
 
                 # Older maintenance could mark an unfilled request resolved on
                 # a fuzzy match. Recover only against observed causal fill facts
@@ -593,6 +646,7 @@ def reconcile_pending_tca_with_fill(
                     if latest_pending_ts_epoch is None or row_ts_epoch > latest_pending_ts_epoch:
                         latest_pending_ts_epoch = row_ts_epoch
                         latest_pending = dict(row)
+                        latest_pending_by_root = root_matched
                     continue
 
                 resolved_fill = _safe_float(row.get("fill_price"))
@@ -659,6 +713,17 @@ def reconcile_pending_tca_with_fill(
     if fee_provenance and fee_amount is not None:
         resolved.update({str(key): value for key, value in fee_provenance.items()})
         resolved["total_fee_verified"] = False
+    if latest_pending_by_root:
+        # The root order's ids stay on the row; the child that filled is
+        # recorded beside them, never in place of them.
+        resolved["fill_identity_basis"] = "passive_reprice_root"
+        resolved["paper_sampling_reservation_root"] = reprice_root
+        resolved["filled_by_client_order_id"] = (
+            str(client_order_id).strip() if client_order_id not in (None, "") else None
+        )
+        resolved["filled_by_order_id"] = (
+            str(order_id).strip() if order_id not in (None, "") else None
+        )
     write_tca_record(path, resolved)
     return True, "reconciled"
 
@@ -673,6 +738,7 @@ def finalize_stale_pending_tca(
     fill_events_path: str | None = None,
     fill_events_max_records: int = 200000,
     compact_matched_pending: bool = False,
+    reprice_root_of: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Finalize stale pending TCA rows as terminal non-fill events.
 
@@ -683,9 +749,11 @@ def finalize_stale_pending_tca(
     fill for the same order (matched by order identity only) is present in
     canonical fill events. A fill of the same symbol, side and size from a
     different order is not evidence about this order and never keeps it
-    pending. When ``compact_matched_pending`` is true, matched pending rows are
-    rewritten in-place as resolved superseded entries so pending backlog
-    counters track truly unmatched rows.
+    pending. A fill of a passive reprice child counts for the root order's
+    row (see :func:`reconcile_pending_tca_with_fill`). When
+    ``compact_matched_pending`` is true, matched pending rows are rewritten
+    in-place as resolved superseded entries so pending backlog counters track
+    truly unmatched rows.
     """
 
     target = Path(path)
@@ -767,6 +835,7 @@ def finalize_stale_pending_tca(
         }
 
     fill_event_ids: set[str] = set()
+    fill_event_reprice_roots: set[tuple[str, str, str]] = set()
     fill_events_scanned = 0
     fill_events_considered = 0
     if fill_events_path not in (None, ""):
@@ -807,6 +876,19 @@ def finalize_stale_pending_tca(
                     continue
                 fill_events_considered += 1
                 fill_event_ids.update(_collect_row_identifiers(row))
+                fill_root = _reprice_chain_root(
+                    row.get("client_order_id"),
+                    row.get("paper_sampling_reservation_root") or row.get("root_client_order_id"),
+                    reprice_root_of,
+                )
+                if fill_root is not None:
+                    fill_event_reprice_roots.add(
+                        (
+                            fill_root,
+                            str(row.get("symbol") or "").strip().upper(),
+                            _normalize_order_side(row.get("side") or row.get("order_side")),
+                        )
+                    )
 
     finalized_count = 0
     compacted_resolved_matches = 0
@@ -860,6 +942,19 @@ def finalize_stale_pending_tca(
         if identifiers and identifiers.intersection(fill_event_ids):
             if compact_enabled:
                 entries[index] = ("json", _build_compacted_row(pending_row, kind="fill_event_id_match"))
+                compacted_fill_event_matches += 1
+                continue
+            skipped_fill_event_match += 1
+            continue
+        if any(
+            _row_is_reprice_root(pending_row, root, root_symbol, root_side)
+            for root, root_symbol, root_side in fill_event_reprice_roots
+        ):
+            if compact_enabled:
+                entries[index] = (
+                    "json",
+                    _build_compacted_row(pending_row, kind="fill_event_reprice_root_match"),
+                )
                 compacted_fill_event_matches += 1
                 continue
             skipped_fill_event_match += 1

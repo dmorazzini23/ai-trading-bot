@@ -105,3 +105,34 @@ def test_deterministic_passive_reprice_id_rejects_invalid_generation(
 ) -> None:
     with pytest.raises(ValueError, match="generation must be positive"):
         deterministic_passive_reprice_id("root", generation=generation)
+
+
+@pytest.mark.parametrize("generation", [1, 2, 11])
+def test_passive_reprice_root_round_trips_child_ids(generation: int) -> None:
+    from ai_trading.execution.passive_reprice import (
+        deterministic_passive_reprice_id,
+        passive_reprice_root_client_order_id,
+    )
+
+    child = deterministic_passive_reprice_id("f39b6cabe6f70842", generation=generation)
+    assert passive_reprice_root_client_order_id(child) == "f39b6cabe6f70842"
+
+
+@pytest.mark.parametrize(
+    "client_order_id",
+    [
+        "f39b6cabe6f70842",
+        "eod-2026-11-30-AAPL-sell",
+        "f39b6cabe6f70842-pr0",
+        "f39b6cabe6f70842-pr01",
+        "f39b6cabe6f70842-prx",
+        "-pr1",
+        "",
+        None,
+        "x" * 46 + "-pr1",  # root longer than the builder keeps: never reported
+    ],
+)
+def test_passive_reprice_root_rejects_non_child_ids(client_order_id: object) -> None:
+    from ai_trading.execution.passive_reprice import passive_reprice_root_client_order_id
+
+    assert passive_reprice_root_client_order_id(client_order_id) is None

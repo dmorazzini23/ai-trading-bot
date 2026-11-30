@@ -49,6 +49,7 @@ from ai_trading.execution.guards import (
 )
 from ai_trading.execution.passive_reprice import (
     deterministic_passive_reprice_id,
+    passive_reprice_root_client_order_id,
     validate_passive_reprice_quote,
 )
 from ai_trading.governance.entry_control import (
@@ -17652,6 +17653,10 @@ class ExecutionEngine:
                 str(fill_record.get("correlation_id") or "").strip() or None
             ),
             fee_provenance=declared_fee_provenance_fields,
+            root_client_order_id=(
+                str(fill_record.get("paper_sampling_reservation_root") or "").strip()
+                or None
+            ),
         )
 
     def _reconcile_pending_tca_from_fill(
@@ -17669,8 +17674,13 @@ class ExecutionEngine:
         source: str | None,
         correlation_id: str | None = None,
         fee_provenance: Mapping[str, Any] | None = None,
+        root_client_order_id: str | None = None,
     ) -> None:
-        """Resolve pending TCA entries for a newly observed fill."""
+        """Resolve pending TCA entries for a newly observed fill.
+
+        A passive reprice child's fill resolves its root order's row through
+        the chain root (``root_client_order_id`` or the child id's suffix).
+        """
 
         if fill_qty <= 0.0 or fill_price <= 0.0:
             return
@@ -17713,6 +17723,8 @@ class ExecutionEngine:
             fee_amount=fee_amount,
             source=source,
             fee_provenance=fee_provenance,
+            root_client_order_id=root_client_order_id,
+            reprice_root_of=passive_reprice_root_client_order_id,
         )
         if resolved:
             logger.info(
@@ -17911,6 +17923,15 @@ class ExecutionEngine:
                 fee_amount=fee_amount,
                 source=source_token,
                 fee_provenance=declared_fee_provenance(row),
+                root_client_order_id=(
+                    str(
+                        row.get("paper_sampling_reservation_root")
+                        or row.get("root_client_order_id")
+                        or ""
+                    ).strip()
+                    or None
+                ),
+                reprice_root_of=passive_reprice_root_client_order_id,
             )
             if resolved:
                 reconciled_count += 1
@@ -17982,6 +18003,7 @@ class ExecutionEngine:
             fill_events_path=str(fill_events_path),
             fill_events_max_records=int(max(fill_events_max_records or 0, 0)),
             compact_matched_pending=bool(compact_matched_pending),
+            reprice_root_of=passive_reprice_root_client_order_id,
         )
         pending_backlog = int(summary.get("scanned_pending", 0) or 0)
         try:
@@ -18003,6 +18025,7 @@ class ExecutionEngine:
                     fill_events_path=str(fill_events_path),
                     fill_events_max_records=int(max(fill_events_max_records or 0, 0)),
                     compact_matched_pending=bool(compact_matched_pending),
+                    reprice_root_of=passive_reprice_root_client_order_id,
                 )
                 if bool(backlog_summary.get("ok", False)):
                     summary["finalized"] = int(summary.get("finalized", 0) or 0) + int(

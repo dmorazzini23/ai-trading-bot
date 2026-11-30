@@ -219,17 +219,72 @@ def test_resolve_pending_tca_keeps_cycle_clock_latency_basis_for_new_rows() -> N
     assert benchmark["bar_ts"] == "2026-11-30T20:00:00+00:00"
 
 
-def test_build_tca_record_omits_unset_bar_and_cycle_times() -> None:
-    record = build_tca_record(
+def test_build_tca_record_bar_and_cycle_times_and_latency_basis() -> None:
+    cycle_ts = datetime(2026, 11, 30, 20, 5, 47, tzinfo=UTC)
+    submit_ts = datetime(2026, 11, 30, 20, 5, 57, tzinfo=UTC)
+    first_fill_ts = datetime(2026, 11, 30, 20, 5, 59, tzinfo=UTC)
+    fill = FillSummary(fill_vwap=100.1, total_qty=1.0, fees=0.0, status="filled")
+
+    new_style = build_tca_record(
+        client_order_id="cid-new",
+        symbol="AAPL",
+        side="buy",
+        benchmark=ExecutionBenchmark(
+            arrival_price=100.0,
+            submit_ts=submit_ts,
+            first_fill_ts=first_fill_ts,
+            bar_ts=datetime(2026, 11, 30, 20, 0, tzinfo=UTC),
+            cycle_ts=cycle_ts,
+        ),
+        fill=fill,
+    )
+    assert new_style["benchmark"]["bar_ts"] == "2026-11-30T20:00:00+00:00"
+    assert new_style["benchmark"]["cycle_ts"] == cycle_ts.isoformat()
+    assert new_style["fill_latency_ms"] == 12_000  # measured from cycle_ts
+
+    # Without them (the replay engine's records) the keys stay absent and the
+    # latency is measured from submit_ts, as before.
+    replay_style = build_tca_record(
         client_order_id="cid-replay",
         symbol="AAPL",
         side="buy",
-        benchmark=ExecutionBenchmark(arrival_price=100.0),
-        fill=FillSummary(fill_vwap=100.1, total_qty=1.0, fees=0.0, status="filled"),
+        benchmark=ExecutionBenchmark(
+            arrival_price=100.0, submit_ts=submit_ts, first_fill_ts=first_fill_ts
+        ),
+        fill=fill,
+    )
+    assert "bar_ts" not in replay_style["benchmark"]
+    assert "cycle_ts" not in replay_style["benchmark"]
+    assert replay_style["fill_latency_ms"] == 2_000
+
+
+def test_resolve_pending_tca_old_row_measures_latency_from_submit_ts() -> None:
+    # Rows written before the recording fixes have no cycle_ts; their
+    # submit_ts is the cycle clock, so latency keeps that basis.
+    pending = {
+        "client_order_id": "cid-old",
+        "symbol": "AMZN",
+        "side": "buy",
+        "decision_price": 100.0,
+        "qty": 1.0,
+        "pending_event": True,
+        "benchmark": {
+            "mid_at_arrival": 100.0,
+            "decision_ts": "2026-11-20T15:00:00+00:00",
+            "submit_ts": "2026-11-20T15:05:30+00:00",
+        },
+    }
+
+    resolved = resolve_pending_tca_from_fill(
+        pending_record=pending,
+        fill_price=100.2,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=datetime(2026, 11, 20, 15, 6, 0, tzinfo=UTC),
     )
 
-    assert "bar_ts" not in record["benchmark"]
-    assert "cycle_ts" not in record["benchmark"]
+    assert resolved["fill_latency_ms"] == 30_000
+    assert "cycle_ts" not in resolved["benchmark"]
 
 
 @pytest.mark.parametrize("fee", [None, 0.0, 0.03])
@@ -492,12 +547,11 @@ def test_reconcile_pending_tca_with_fill_supports_fallback_identifiers(tmp_path:
     assert rows[-1]["fill_price"] == 451.0
 
 
-@pytest.mark.parametrize("correlation_id", [None, "opp-shared"])
-def test_reconcile_pending_tca_never_resolves_without_order_identity(
-    tmp_path: Path, correlation_id: str | None
-) -> None:
-    # A fill that carries no order identity (only symbol, side, size and
-    # perhaps a shared correlation id) is not evidence about this order.
+def test_reconcile_pending_tca_never_resolves_on_correlation_alone(tmp_path: Path) -> None:
+    # A fill that carries only symbol, side, size and a shared correlation id
+    # (no order identity) is not evidence about this order. Before the
+    # recording fixes the correlation id alone resolved the row.
+    correlation_id = "opp-shared"
     path = tmp_path / "tca_records.jsonl"
     submit_ts = datetime(2026, 3, 13, 15, 0, tzinfo=UTC)
     pending = {
@@ -797,3 +851,177 @@ def test_finalize_stale_pending_tca_compacts_matched_pending_rows(tmp_path: Path
     compacted = [row for row in rows if row.get("pending_compacted") is True]
     assert len(compacted) == 2
     assert all(row.get("pending_event") is False for row in compacted)
+
+
+def _reprice_root_of(client_order_id: str) -> str | None:
+    from ai_trading.execution.passive_reprice import passive_reprice_root_client_order_id
+
+    return passive_reprice_root_client_order_id(client_order_id)
+
+
+def _root_pending_row(ts: datetime) -> dict[str, object]:
+    return {
+        "ts": ts.isoformat(),
+        "client_order_id": "f39b6cabe6f70842",
+        "order_id": "broker-root",
+        "broker_order_id": "broker-root",
+        "correlation_id": "opp-root",
+        "symbol": "AAPL",
+        "side": "buy",
+        "decision_price": 347.0,
+        "qty": 1.0,
+        "pending_event": True,
+        "benchmark": {"mid_at_arrival": 347.0, "submit_ts": ts.isoformat(), "cycle_ts": ts.isoformat()},
+    }
+
+
+@pytest.mark.parametrize(
+    ("child_client_id", "explicit_root"),
+    [
+        ("f39b6cabe6f70842-pr1", "f39b6cabe6f70842"),
+        ("f39b6cabe6f70842-pr1", None),
+        ("f39b6cabe6f70842-pr2", None),
+    ],
+)
+def test_reprice_child_fill_resolves_root_order_row(
+    tmp_path: Path, child_client_id: str, explicit_root: str | None
+) -> None:
+    path = tmp_path / "tca_records.jsonl"
+    ts = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    path.write_text(json.dumps(_root_pending_row(ts)) + "\n", encoding="utf-8")
+    kwargs = dict(
+        client_order_id=child_client_id,
+        order_id="broker-child",
+        correlation_id="opp-root",
+        symbol="AAPL",
+        side="buy",
+        fill_price=346.9,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=datetime(2026, 12, 1, 15, 2, tzinfo=UTC),
+        source="broker_reconcile",
+        root_client_order_id=explicit_root,
+        reprice_root_of=_reprice_root_of,
+    )
+
+    assert reconcile_pending_tca_with_fill(str(path), **kwargs) == (True, "reconciled")
+
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    resolved = rows[-1]
+    assert resolved["client_order_id"] == "f39b6cabe6f70842"
+    assert resolved["order_id"] == "broker-root"
+    assert resolved["fill_price"] == 346.9
+    assert resolved["resolved_fill_qty"] == 1.0
+    assert resolved["filled_by_client_order_id"] == child_client_id
+    assert resolved["filled_by_order_id"] == "broker-child"
+    assert resolved["fill_identity_basis"] == "passive_reprice_root"
+    assert resolved["paper_sampling_reservation_root"] == "f39b6cabe6f70842"
+    # The same child fill seen again (backfill) is not applied twice.
+    assert reconcile_pending_tca_with_fill(str(path), **kwargs) == (False, "already_resolved")
+
+
+@pytest.mark.parametrize(
+    ("child_client_id", "explicit_root", "symbol"),
+    [
+        ("0ef430ce4c06856a-pr1", None, "AAPL"),  # another chain's child
+        ("0ef430ce4c06856a-pr1", "0ef430ce4c06856a", "AAPL"),
+        ("f39b6cabe6f70842-pr1", None, "MSFT"),  # same root, different symbol
+        ("f39b6cabe6f70842-pr0", None, "AAPL"),  # not a child id format
+        ("f39b6cabe6f70842-prx", None, "AAPL"),
+    ],
+)
+def test_reprice_child_fill_never_resolves_a_different_chain(
+    tmp_path: Path, child_client_id: str, explicit_root: str | None, symbol: str
+) -> None:
+    path = tmp_path / "tca_records.jsonl"
+    ts = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    path.write_text(json.dumps(_root_pending_row(ts)) + "\n", encoding="utf-8")
+    original = path.read_bytes()
+
+    result = reconcile_pending_tca_with_fill(
+        str(path),
+        client_order_id=child_client_id,
+        order_id="broker-child",
+        symbol=symbol,
+        side="buy",
+        fill_price=346.9,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=datetime(2026, 12, 1, 15, 2, tzinfo=UTC),
+        root_client_order_id=explicit_root,
+        reprice_root_of=_reprice_root_of,
+    )
+
+    assert result == (False, "pending_record_missing")
+    assert path.read_bytes() == original
+
+
+def _finalize_root_with_fill_events(tmp_path: Path, fill_events: list[dict[str, object]]) -> tuple[dict, list[dict]]:
+    tca_path = tmp_path / "tca_records.jsonl"
+    fill_events_path = tmp_path / "fill_events.jsonl"
+    ts = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    tca_path.write_text(json.dumps(_root_pending_row(ts)) + "\n", encoding="utf-8")
+    fill_events_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in fill_events), encoding="utf-8"
+    )
+    summary = finalize_stale_pending_tca(
+        str(tca_path),
+        stale_after_seconds=3600.0,
+        now=datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+        max_records=10,
+        source="unit_finalize",
+        fill_events_path=str(fill_events_path),
+        compact_matched_pending=True,
+        reprice_root_of=_reprice_root_of,
+    )
+    rows = [json.loads(line) for line in tca_path.read_text(encoding="utf-8").splitlines()]
+    return summary, rows
+
+
+def _child_fill_event(client_order_id: str, **extra: object) -> dict[str, object]:
+    return {
+        "ts": "2026-12-01T15:02:00+00:00",
+        "event": "fill_recorded",
+        "symbol": "AAPL",
+        "side": "buy",
+        "client_order_id": client_order_id,
+        "order_id": "broker-child",
+        "fill_price": 346.9,
+        "fill_qty": 1.0,
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "fill_event",
+    [
+        _child_fill_event("f39b6cabe6f70842-pr1", paper_sampling_reservation_root="f39b6cabe6f70842"),
+        _child_fill_event("f39b6cabe6f70842-pr2"),
+    ],
+)
+def test_finalize_keeps_root_row_whose_reprice_child_filled(
+    tmp_path: Path, fill_event: dict[str, object]
+) -> None:
+    summary, rows = _finalize_root_with_fill_events(tmp_path, [fill_event])
+
+    assert summary["finalized"] == 0
+    assert summary["compacted_fill_event_matches"] == 1
+    assert rows[0]["pending_compaction_kind"] == "fill_event_reprice_root_match"
+    assert rows[0]["pending_terminal_nonfill"] is False
+
+
+@pytest.mark.parametrize(
+    "fill_events",
+    [
+        [],  # cancelled chain, no fill anywhere
+        [_child_fill_event("0ef430ce4c06856a-pr1")],  # another chain's child
+    ],
+)
+def test_finalize_cancelled_reprice_chain_without_its_fill_is_nonfill(
+    tmp_path: Path, fill_events: list[dict[str, object]]
+) -> None:
+    summary, rows = _finalize_root_with_fill_events(tmp_path, fill_events)
+
+    assert summary["finalized"] == 1
+    assert rows[0]["pending_terminal_nonfill"] is True
+    assert rows[0]["fill_price"] is None
