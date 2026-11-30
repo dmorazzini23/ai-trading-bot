@@ -447,6 +447,23 @@ still requires broker-reported per-fill fees. The review's
 `broker_fee_allocation` block and the cost comparison's
 `observed_fee_source_counts` and `net_cost_fee_evidence` say what was used.
 
+What the gates cover:
+
+- The net-cost gate covers **paired orders only** (orders the replay
+  simulated). A fill the replay did not simulate is outside it, with or
+  without a fee; `unpaired_account_fills_without_usable_fee` counts this
+  account's fee-less fills outside the paired set, and
+  `fee_allocation_orders_skipped` counts orders the join did not use.
+- The session audit covers one session (the latest completed one, or
+  `--session`).
+- An order's rows are attached all-or-none; if any row fails a check, no row
+  of that order gets an allocated fee.
+- So `review_complete` means "this session reconciled and every paired order
+  has a fee", not "every fill has a fee".
+- `scheduled_evidence_verification` reconciles the raw fill records without
+  this in-memory join, so it still reports the fee gap
+  (`fill_lineage_or_fee_gaps`) for the same session.
+
 Daily automation refreshes evidence and lightweight candidates. Weekly
 automation searches horizons, objectives, symbol expansion, exits, and sizing.
 Monthly automation performs broader architecture and capital-profile review.
