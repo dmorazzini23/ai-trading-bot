@@ -28,7 +28,6 @@ from functools import lru_cache
 
 from json import JSONDecodeError
 
-import requests  # type: ignore[import-untyped]
 from requests.exceptions import RequestException  # type: ignore[import-untyped]
 
 from ai_trading.net.http import HTTPSession, get_http_session
@@ -368,8 +367,6 @@ _OPEN_ORDER_TERMINAL_STATUSES = frozenset(
 _PENDING_ORDER_FORCE_CLEANUP_SEC_DEFAULT = 45.0
 _PENDING_ORDER_SAMPLE_LIMIT = 20
 _PENDING_ORDER_LOG_INTERVAL_SECONDS = 60.0
-_PENDING_ORDER_WARN_SEC_DEFAULT = 60.0
-_PENDING_ORDER_ERROR_SEC_DEFAULT = 180.0
 _PENDING_ORDER_TRACKER_KEY = "_pending_orders_tracker"
 _PENDING_ORDER_FIRST_SEEN_KEY = "first_seen_ts"
 _PENDING_ORDER_LAST_LOG_KEY = "last_log_ts"
@@ -1178,11 +1175,6 @@ from ai_trading.logging import (
     _get_metrics_logger,
     get_logger,  # AI-AGENT-REF: use sanitizing adapter
 )
-from ai_trading.utils import http
-from ai_trading.utils.timing import (
-    HTTP_TIMEOUT,
-)  # AI-AGENT-REF: enforce request timeouts
-from ai_trading.utils.http import clamp_request_timeout
 from ai_trading.core.alpaca_client import (
     _validate_trading_api,
     list_open_orders,
@@ -3019,7 +3011,6 @@ def _env_flag(key: str, default: bool = False) -> bool:
 
 
 # AI-AGENT-REF: ensure FinBERT disabled message logged once
-_finbert_logged = False
 
 
 # AI-AGENT-REF: normalize arbitrary inputs into DataFrames
@@ -3030,7 +3021,6 @@ from collections import OrderedDict
 # Lazy pandas proxy
 pd = load_pandas()
 _FEATURE_CACHE: "OrderedDict[tuple[str, pd.Timestamp], pd.DataFrame]" = OrderedDict()
-_FEATURE_CACHE_LIMIT = 128
 _PRICE_SOURCE: dict[str, str] = {}
 _CANONICAL_FALLBACK_FEEDS = frozenset({"iex", "sip", "yahoo", "finnhub"})
 _ALPACA_COMPATIBLE_FALLBACK_FEEDS = frozenset({"iex", "sip"})
@@ -3056,7 +3046,6 @@ _ALPACA_TERMINAL_PRICE_SOURCES = frozenset(
         "alpaca_minute_close",
     }
 )
-_TERMINAL_FALLBACK_PRICE_SOURCES = frozenset({"last_close", "latest_close_used"})
 _PRICE_PROVIDER_ORDER_CACHE: tuple[str, ...] | None = None
 _PRICE_WARNING_TS: dict[tuple[str, str], float] = {}
 _PRICE_WARNING_INTERVAL = 60.0
@@ -4427,7 +4416,6 @@ def _cache_cycle_fallback_feed(
     _cache_cycle_fallback_feed_internal(feed, symbol=symbol)
 
 
-_CACHE_CYCLE_FALLBACK_FEED_CANONICAL = _cache_cycle_fallback_feed
 
 
 def _call_cycle_cache_hook(feed: object | None, *, symbol: str | None = None) -> None:
@@ -5732,7 +5720,6 @@ import csv
 import json
 import logging
 import random
-import re
 import signal
 import sys
 import threading
@@ -6194,7 +6181,6 @@ else:
 
     ta.ichimoku = mock_ichimoku
 
-_FULL_DATETIME_RANGE = None
 
 
 # AI-AGENT-REF: add simple timeout helper for API calls
@@ -6330,9 +6316,6 @@ def _stock_quote_request_ready() -> bool:
     _ensure_alpaca_classes()
     return StockLatestQuoteRequest is not None
 
-
-# AI-AGENT-REF: beautifulsoup4 is a hard dependency in pyproject.toml
-from bs4 import BeautifulSoup
 
 # AI-AGENT-REF: lazy import to avoid import-time races and optional deps
 def _alpaca_symbols():
@@ -6784,7 +6767,6 @@ class StrategyAllocator:
 
 
 # AI-AGENT-REF: lazy import heavy data_fetcher module to speed up import for tests
-finnhub_client = None
 
 logger = get_logger(__name__)
 
@@ -8914,7 +8896,6 @@ def reconcile_positions(ctx: BotContext) -> None:
 import warnings
 
 # ─── A. CONFIGURATION CONSTANTS ─────────────────────────────────────────────────
-RUN_HEALTH = RUN_HEALTHCHECK == "1"
 
 # Logging: set root logger to INFO, send to both stderr and a log file
 get_logger("alpaca").setLevel(logging.WARNING)
@@ -8930,8 +8911,6 @@ warnings.filterwarnings(
 # FinBERT: lazy singleton loader to avoid startup RAM spike
 import importlib.util
 
-_finbert_tokenizer = None
-_finbert_model = None
 
 
 # REMOVED: module-scope get_disaster_dd_limit() = CFG.disaster_dd_limit
@@ -9032,8 +9011,6 @@ def _log_peak_equity_permission() -> None:
 HALT_FLAG_PATH = abspath("runtime/halt.flag")  # AI-AGENT-REF: absolute halt flag path
 SLIPPAGE_LOG_FILE = str(paths.LOG_DIR / "slippage.csv")
 REWARD_LOG_FILE = str(paths.LOG_DIR / "reward_log.csv")
-FEATURE_PERF_FILE = abspath_safe("feature_perf.csv")
-INACTIVE_FEATURES_FILE = abspath_safe("inactive_features.json")
 
 # Hyperparameter files (repo root, not core/)
 HYPERPARAMS_FILE = abspath_repo_root("hyperparams.json")
@@ -9412,11 +9389,9 @@ _mode_effective_snapshot: dict[str, Any] = {}
 params: dict[str, Any] = {}
 
 TRAILING_FACTOR = 1.0
-SECONDARY_TRAIL_FACTOR = 1.0
 
 
 SCALING_FACTOR = 1.0
-ORDER_TYPE = "market"
 LIMIT_ORDER_SLIPPAGE = 0.001
 # Resolved during runtime build to avoid premature network calls.
 # Initialized from TradingConfig so env overrides match runtime resolution.
@@ -9440,11 +9415,8 @@ MARKET_CLOSE = dt_time(13, 0)
 ENTRY_START_OFFSET = timedelta(minutes=0)
 ENTRY_END_OFFSET = timedelta(minutes=0)
 REGIME_ATR_THRESHOLD = 20.0
-RF_ESTIMATORS = 300
 
 # AI-AGENT-REF: Initialize trading parameters from centralized configuration
-RF_MAX_DEPTH = 3
-RF_MIN_SAMPLES_LEAF = 5
 CONF_THRESHOLD = float(get_conf_threshold())
 
 
@@ -9892,7 +9864,6 @@ def bootstrap_runtime_defaults(*, log_import_checks: bool = True) -> None:
         validate_trading_parameters()
     _BOT_ENGINE_RUNTIME_BOOTSTRAPPED = True
 
-PACIFIC = ZoneInfo("America/Los_Angeles")
 # Regime symbols (makes SPY configurable)
 REGIME_SYMBOLS = ["SPY"]
 
@@ -9930,18 +9901,6 @@ alpaca_breaker = pybreaker.CircuitBreaker(
     fail_max=3,  # Alpaca should be more reliable, fail after 3 attempts
     reset_timeout=30,  # Shorter reset timeout for trading API
     name="alpaca_api",
-)
-
-data_breaker = pybreaker.CircuitBreaker(
-    fail_max=5,  # Data services can be less reliable
-    reset_timeout=120,  # Longer timeout for data recovery
-    name="data_services",
-)
-
-finnhub_breaker = pybreaker.CircuitBreaker(
-    fail_max=3,  # External data API
-    reset_timeout=300,  # 5 minutes for external services
-    name="finnhub_api",
 )
 
 from ai_trading.core import executors as _executors
@@ -13512,7 +13471,6 @@ def _emit_test_capture(message: str, level: int = logging.WARNING) -> None:
 # They will be initialized on-demand by the functions that need them.
 
 
-init_alpaca_clients = _initialize_alpaca_clients
 
 
 async def on_trade_update(event):
@@ -13908,45 +13866,6 @@ def pre_trade_health_check(
 
 
 # ─── I. SENTIMENT & EVENTS ────────────────────────────────────────────────────
-@sleep_and_retry
-@limits(calls=30, period=60)
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=1, max=10),
-    retry=retry_if_exception_type(requests.exceptions.RequestException),
-)
-def get_sec_headlines(ctx: BotContext, ticker: str) -> str:
-    with ctx.sem:
-        r = http.get(
-            f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany"
-            f"&CIK={ticker}&type=8-K&count=5",
-            headers={"User-Agent": "AI Trading Bot"},
-            timeout=clamp_request_timeout(HTTP_TIMEOUT),  # AI-AGENT-REF: explicit timeout
-        )
-        r.raise_for_status()
-
-    try:
-        soup = BeautifulSoup(r.content, "lxml")
-        texts = []
-        soup_obj = cast(Any, soup)
-        for a in soup_obj.find_all("a", string=re.compile(r"8[- ]?K")):
-            tr = a.find_parent("tr")
-            tds = cast(Any, tr).find_all("td") if tr is not None else []
-            if len(tds) >= 4:
-                texts.append(tds[-1].get_text(strip=True))
-        return " ".join(texts)
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.warning(f"[get_sec_headlines] parse failed for {ticker}: {e}")
-        return ""
 
 
 def _check_sentiment_circuit_breaker() -> bool:
@@ -15173,18 +15092,6 @@ def _extract_quote_timestamp(payload: Any) -> datetime | None:
             if isinstance(child, (Mapping, list, tuple, set, frozenset)) or hasattr(child, "__dict__"):
                 queue.append(child)
     return None
-
-
-_TRANSIENT_FALLBACK_REASONS = frozenset(
-    {
-        "quote_source_unavailable",
-        "quote_fetch_error",
-        "quote_timestamp_missing",
-    }
-)
-
-
-_MAX_PRICE_DEVIATION = 0.15
 
 
 def _safe_mode_failsoft_enabled() -> bool:
@@ -26067,38 +25974,6 @@ def run_all_trades_worker(state: BotState, runtime) -> None:
 
     bootstrap_runtime_defaults()
     run_all_trades_worker_cycle(state=state, runtime=runtime)
-
-
-@profile
-def prepare_indicators_simple(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None or df.empty:
-        logger.error("Input dataframe is None or empty in prepare_indicators.")
-        raise ValueError("Input dataframe is None or empty")
-
-    try:
-        macd_line, signal_line, hist = simple_calculate_macd(df["close"])
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as e:  # AI-AGENT-REF: narrow exception
-        logger.error(f"MACD calculation failed: {e}", exc_info=True)
-        raise ValueError("MACD calculation failed") from e
-
-    if macd_line is None or signal_line is None or hist is None:
-        logger.error("MACD returned None")
-        raise ValueError("MACD returned None")
-
-    df["macd_line"] = macd_line
-    df["signal_line"] = signal_line
-    df["histogram"] = hist
-
-    return df
 
 
 def simple_calculate_macd(
