@@ -27,10 +27,17 @@ of silently writing a repo-local fallback env file.
 
 Alpaca credentials come from the managed secrets backend once, at service
 start. Since November 30, 2026 the go/no-go report no longer re-fetches them
-inside the running bot when both are already loaded (it did on every
-evaluation, about 1.5 s on the order path), so a rotated Alpaca key reaches
-the running bot only through `sudo systemctl restart ai-trading.service`.
-Offline report commands in a fresh process still fetch them as before.
+when `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` are both present (as process
+overrides from that startup fetch, or as environment values); it did on every
+evaluation, about 1.5 s on the order path. Until a restart
+(`sudo systemctl restart ai-trading.service`) the running bot therefore no
+longer refreshes, per evaluation: the Alpaca credentials (a rotated key is not
+picked up), any extra keys listed in `AI_TRADING_MANAGED_SECRET_KEYS`, the
+`MANAGED_SECRETS_HYDRATED` log line, and the
+`AI_TRADING_REQUIRE_MANAGED_SECRETS` check on this path. A fresh report
+process hydrates from the managed backend only when no Alpaca keys are present
+in its environment (the packaged `.env` leaves them empty); with keys set in
+`.env` or the shell it now uses those instead.
 
 Use `RUN_HEALTHCHECK=1 python -m ai_trading.app` only when you want the
 standalone lightweight health app. In that mode the standalone health server

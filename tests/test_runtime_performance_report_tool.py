@@ -148,6 +148,37 @@ def test_report_hydration_skips_only_when_both_credentials_are_loaded(
     assert calls == ([("ALPACA_API_KEY", "ALPACA_SECRET_KEY")] if expect_hydrate else [])
 
 
+@pytest.mark.no_test_credentials
+def test_report_hydration_skips_when_credentials_are_runtime_overrides(monkeypatch) -> None:
+    """In the bot, startup hydration leaves the keys as process overrides, not env vars."""
+    from ai_trading.config import managed_secrets
+    from ai_trading.config.management import (
+        clear_runtime_env_override,
+        set_runtime_env_override,
+    )
+
+    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+    monkeypatch.setenv("AI_TRADING_RUNTIME_PERF_HYDRATE_MANAGED_SECRETS", "1")
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        managed_secrets,
+        "hydrate_managed_secrets",
+        lambda *, required_keys=(): calls.append(tuple(required_keys)) or {},
+    )
+    set_runtime_env_override("ALPACA_API_KEY", "override-key")
+    set_runtime_env_override("ALPACA_SECRET_KEY", "override-secret")
+    try:
+        rpt._hydrate_runtime_report_broker_credentials()
+    finally:
+        clear_runtime_env_override("ALPACA_API_KEY")
+        clear_runtime_env_override("ALPACA_SECRET_KEY")
+
+    assert calls == []
+    rpt._hydrate_runtime_report_broker_credentials()
+    assert calls == [("ALPACA_API_KEY", "ALPACA_SECRET_KEY")]
+
+
 @pytest.mark.parametrize("positions", [
     [SimpleNamespace(symbol="AAPL", qty="bad")],
     [SimpleNamespace(symbol="AAPL", qty="1"), SimpleNamespace(symbol="AAPL", qty="2")],
