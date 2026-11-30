@@ -29,11 +29,6 @@ def test_signal_manager_shell_and_dead_sentiment_helpers_are_gone() -> None:
     assert "signal_manager" not in BotRuntime.__dataclass_fields__
 
 
-def test_signal_weights_path_remains() -> None:
-    # The daily meta-learning optimizers still default to this output path.
-    assert bot_engine.SIGNAL_WEIGHTS_FILE.endswith("signal_weights.csv")
-
-
 def test_enhance_runtime_copies_remaining_context_attributes() -> None:
     runtime = BotRuntime(cfg=SimpleNamespace())  # type: ignore[arg-type]
     lazy = SimpleNamespace(

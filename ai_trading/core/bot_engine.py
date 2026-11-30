@@ -4868,38 +4868,6 @@ def _default_trade_log_path_unchecked() -> str:
 
 
 # Delayed import: not all environments have pandas-market-calendars
-def _load_mcal():  # AI-AGENT-REF: lazy calendar import
-    try:
-        import pandas_market_calendars as _mcal  # type: ignore
-
-        return _mcal
-    except ImportError:
-        return None
-
-
-def _is_market_open_now(cfg=None) -> bool:
-    """Check if market is currently open. Returns True if unable to determine (conservative)."""
-    try:
-        import pandas as pd
-    except ImportError:
-        return True
-    mcal = _load_mcal()
-    if not mcal:
-        return True
-    market_calendar = "XNYS"  # Default to NYSE
-    if cfg is not None:
-        market_calendar = getattr(cfg, "market_calendar", "XNYS")
-    cal = mcal.get_calendar(market_calendar)
-    # AI-AGENT-REF: use timezone-aware UTC now to avoid naive timestamps
-    now = pd.Timestamp.now(tz="UTC")
-    schedule = cal.schedule(start_date=now.date(), end_date=now.date())
-    if schedule.empty:
-        return False
-    open_, close_ = (
-        schedule.iloc[0]["market_open"],
-        schedule.iloc[0]["market_close"],
-    )
-    return bool(open_ <= now <= close_)
 
 
 # Import emit-once logger for startup banners
@@ -5256,11 +5224,6 @@ def _resolve_runtime_trading_mode() -> str:
     except COMMON_EXC:
         env_mode = get_env("AI_TRADING_TRADING_MODE") or DEFAULT_TRADING_MODE
         return _normalize_runtime_trading_mode(env_mode)
-
-
-def is_runtime_ready() -> bool:
-    """Check if runtime context is fully initialized."""
-    return _RUNTIME_READY
 
 
 _HEALTH_CHECK_FAILURES = 0
@@ -6230,54 +6193,6 @@ else:
         return (pd.DataFrame(), {})
 
     ta.ichimoku = mock_ichimoku
-
-_MARKET_SCHEDULE = None
-NY = None  # Lazy-init to avoid optional dependency at import time
-
-
-def get_market_schedule():
-    global _MARKET_SCHEDULE
-    cal = get_market_calendar()
-    if _MARKET_SCHEDULE is None:
-        if hasattr(cal, "schedule"):
-            today = date.today()
-            _MARKET_SCHEDULE = cal.schedule(
-                start_date="2020-01-01", end_date=today
-            )
-        else:
-            _MARKET_SCHEDULE = pd.DataFrame()
-    return _MARKET_SCHEDULE
-
-
-def get_market_calendar():
-    """
-    Return a pandas_market_calendars calendar, or a harmless dummy object
-    if the optional dependency is unavailable. Memoized via module-global NY.
-    """
-    global NY
-    if NY is not None:
-        return NY
-    mcal = _load_mcal()
-    if not mcal:
-        NY = types.SimpleNamespace(
-            valid_days=lambda *a, **k: pd.DatetimeIndex([]),
-            schedule=pd.DataFrame(),
-            open_at_time=lambda *a, **k: False,
-            is_session_open=lambda *a, **k: True,
-        )
-        return NY
-    cal_name = "XNYS"
-    try:
-        NY = mcal.get_calendar(cal_name)
-    except COMMON_EXC:
-        NY = types.SimpleNamespace(
-            valid_days=lambda *a, **k: pd.DatetimeIndex([]),
-            schedule=pd.DataFrame(),
-            open_at_time=lambda *a, **k: False,
-            is_session_open=lambda *a, **k: True,
-        )
-    return NY
-
 
 _FULL_DATETIME_RANGE = None
 
@@ -9078,7 +8993,6 @@ def get_git_hash() -> str:
 
 # AI-AGENT-REF: use centralized trade log path without import-time filesystem writes
 TRADE_LOG_FILE = _default_trade_log_path_unchecked()
-SIGNAL_WEIGHTS_FILE = str(paths.DATA_DIR / "signal_weights.csv")
 EQUITY_FILE = str(paths.DATA_DIR / "last_equity.txt")
 PEAK_EQUITY_FILE = str(paths.DATA_DIR / "peak_equity.txt")
 _PEAK_EQUITY_PERMISSION_LOGGED = False
@@ -13143,76 +13057,6 @@ def _parse_local_positions() -> dict[str, int]:
     return positions
 
 
-def _position_audit_remediation_enabled() -> bool:
-    return _env_flag("AI_TRADING_POSITION_AUDIT_REMEDIATE", False)
-
-
-def audit_positions(ctx) -> None:
-    """
-    Fetch local vs. broker positions and report mismatches.
-
-    Startup and prep-cycle reconciliation must be observe-only by default.  Older
-    behavior submitted market orders directly from this audit, which bypassed the
-    canonical OMS/pretrade/provider/risk path.  Keep the audit as an operator
-    signal and require a separate canonical remediation path for any future fix.
-    """
-    logger = get_logger(__name__)
-    # 1) Read local open positions from the trade log
-    local = _parse_local_positions()
-
-    # 2) Fetch remote (broker) positions
-    try:
-        remote = {p.symbol: int(p.qty) for p in ctx.api.get_all_positions()}
-    except APIError as e:
-        logger = get_logger(__name__)
-        logger.exception(
-            "bot_engine: failed to fetch remote positions from broker",
-            exc_info=e,
-            extra={"cause": e.__class__.__name__},
-        )
-        return
-
-    remediation_enabled = _position_audit_remediation_enabled()
-    if remediation_enabled:
-        logger.error(
-            "POSITION_AUDIT_REMEDIATION_UNAVAILABLE",
-            extra={
-                "reason": "direct_audit_market_orders_removed",
-                "required_path": "canonical_oms_pretrade_remediation",
-            },
-        )
-
-    # 3) For any symbol in remote whose remote_qty != local_qty, correct via market order
-    for sym, rq in remote.items():
-        lq = local.get(sym, 0)
-        if lq != rq:
-            diff = rq - lq
-            logger.warning(
-                "POSITION_AUDIT_MISMATCH_OBSERVED",
-                extra={
-                    "symbol": sym,
-                    "local_qty": lq,
-                    "broker_qty": rq,
-                    "diff_qty": diff,
-                    "remediation_enabled": False,
-                },
-            )
-
-    # 4) For any symbol in local that is not in remote, submit order matching the local side
-    for sym, lq in local.items():
-        if sym not in remote:
-            logger.warning(
-                "POSITION_AUDIT_LOCAL_ONLY_POSITION_OBSERVED",
-                extra={
-                    "symbol": sym,
-                    "local_qty": lq,
-                    "broker_qty": 0,
-                    "diff_qty": -lq,
-                    "remediation_enabled": False,
-                },
-            )
-
-
 # ─── F. SIGNAL HELPER FUNCTIONS ───────────────────────────────────────────────
 # AI-AGENT-REF: Enhanced sentiment caching for rate limiting
 SENTIMENT_RATE_LIMITED_TTL_SEC = 3600  # 1 hour cache when rate limited
@@ -14362,31 +14206,6 @@ def check_weekly_loss(ctx: BotContext, state: BotState) -> bool:
     return loss >= WEEKLY_DRAWDOWN_LIMIT
 
 
-def set_halt_flag(reason: str) -> None:
-    """Persist a halt flag with the provided reason."""
-    try:
-        halt_flag_path = resolve_runtime_artifact_path(
-            HALT_FLAG_PATH,
-            default_relative="runtime/halt.flag",
-            for_write=True,
-        )
-        halt_flag_path.parent.mkdir(parents=True, exist_ok=True)
-        with halt_flag_path.open("w", encoding="utf-8") as f:
-            f.write(f"{reason} " + dt_.now(UTC).isoformat())
-        logger.info("TRADING_HALTED set due to %s", reason, extra={"halt_flag_path": str(halt_flag_path)})
-    except (
-        FileNotFoundError,
-        PermissionError,
-        IsADirectoryError,
-        JSONDecodeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        OSError,
-    ) as exc:  # pragma: no cover - disk issues  # AI-AGENT-REF: narrow exception
-        logger.error(f"Failed to write halt flag: {exc}")
-
-
 def check_halt_flag(runtime) -> bool:
     """
     Determine whether the trading loop should halt for safety/ops.
@@ -14881,41 +14700,6 @@ def poll_order_fill_status(ctx: BotContext, order_id: str, timeout: int = 120) -
             break
         pytime.sleep(min(interval, remaining))
         _iter += 1
-
-
-def vwap_pegged_submit(
-    ctx: BotContext, symbol: str, total_qty: int, side: str, duration: int = 300
-) -> None:
-    from ai_trading.core.execution_flow import vwap_pegged_submit as _impl
-    return _impl(ctx, symbol, total_qty, side, duration)
-
-@dataclass(frozen=True)
-class SliceConfig:
-    pct: float = 0.1
-    sleep_interval: int = 60
-    max_retries: int = 3
-    backoff_factor: float = 2.0
-    max_backoff_interval: int = 300
-
-
-DEFAULT_SLICE_CFG = SliceConfig(
-    pct=POV_SLICE_PCT,
-    sleep_interval=60,
-    max_retries=3,
-    backoff_factor=2.0,
-    max_backoff_interval=300,
-)
-
-
-def pov_submit(
-    ctx: BotContext,
-    symbol: str,
-    total_qty: int,
-    side: str,
-    cfg: SliceConfig = DEFAULT_SLICE_CFG,
-) -> bool:
-    from ai_trading.core.execution_flow import pov_submit as _impl
-    return _impl(ctx, symbol, total_qty, side, cfg)
 
 
 def exit_all_positions(ctx: BotContext) -> None:

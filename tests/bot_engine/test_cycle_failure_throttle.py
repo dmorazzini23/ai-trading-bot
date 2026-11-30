@@ -189,7 +189,6 @@ def test_broker_api_failure_does_not_throttle(monkeypatch, caplog):
 
     _patch_minimal_runtime(monkeypatch)
     monkeypatch.setattr(be, "datetime", _FixedDateTime)
-    monkeypatch.setattr(be, "audit_positions", lambda _rt: None)
 
     runtime = _stub_runtime(monkeypatch)
     state = be.BotState()
@@ -223,7 +222,6 @@ def test_warmup_resets_last_run_timestamp(monkeypatch, caplog):
 
     _patch_minimal_runtime(monkeypatch)
     monkeypatch.setattr(be, "datetime", _FixedDateTime)
-    monkeypatch.setattr(be, "audit_positions", lambda _rt: None)
 
     runtime = _stub_runtime(monkeypatch)
     state = be.BotState()

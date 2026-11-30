@@ -141,9 +141,8 @@
   `update_bot_mode`, `check_disaster_halt`, `daily_summary`, `daily_reset`,
   `run_meta_learning_weight_optimizer`, `run_bayesian_meta_learning_optimizer`,
   `start_metrics_server`, `start_healthcheck`, `init_runtime_config`,
-  `validate_open_orders`, `audit_positions`, `_update_risk_engine_exposure`,
-  `_emit_periodic_metrics`, `in_trading_hours`, `maybe_rebalance`, the
-  `pov_submit`/`vwap_pegged_submit` wrappers; in execution_flow `pov_submit`,
+  `validate_open_orders`, `_update_risk_engine_exposure`,
+  `_emit_periodic_metrics`, `in_trading_hours`, `maybe_rebalance`; in execution_flow `pov_submit`,
   `vwap_pegged_submit`; `run_reference_reconciliation_once`. Verify each
   before removing. `docs/OPERATIONS.md` (around line 606) still describes mode
   switching through `update_bot_mode` as if it runs; `.env.example` still
@@ -586,8 +585,8 @@
 - **Not covered:** the last two commits had no second independent review;
   no run against the broker, so better fills are unproven until paper runs.
 - **Left as is:** a crossed quote blocks every exit (`QUOTE_SANITY_BLOCK`);
-  a remainder under one share is never exited; `audit_positions` and
-  `portfolio/core.py` still use `int(qty)`; sub-dollar names use a 0.01
+  a remainder under one share is never exited; `portfolio/core.py` still uses
+  `int(qty)`; sub-dollar names use a 0.01
   tick; quote age is measured from cycle start; real money: an unfilled
   closing order is never cancelled or repriced, and a failed post-submit
   sync leaves a stale open-order index for closing sells.

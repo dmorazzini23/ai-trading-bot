@@ -58,64 +58,6 @@ class TestOrderExecutionTracking(unittest.TestCase):
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_order_slicing_quantity_mismatch(self):
-        """Test that order slicing properly tracks actual vs intended quantities."""
-        # This test validates the core issue: signals generate qty X but only Y is filled
-
-        symbol = "AAPL"
-        total_qty = 100
-        side = "buy"
-
-        # Mock market data for POV calculation
-        mock_df = pd.DataFrame({
-            'volume': [1000000],
-            'close': [150.0]
-        })
-
-        # Mock quote data for spread calculation
-        mock_quote = Mock()
-        mock_quote.ask_price = 150.10
-        mock_quote.bid_price = 150.00
-        mock_quote.spread = 0.10  # High spread to trigger liquidity retry
-
-        with patch('ai_trading.core.bot_engine.fetch_minute_df_safe', return_value=mock_df), \
-             patch.object(self.mock_ctx.data_client, 'get_stock_latest_quote', return_value=mock_quote), \
-             patch('ai_trading.services.execution.submit_order', return_value=self.mock_order) as mock_submit:
-
-            # Test that we can access the POV submit function
-            if hasattr(bot_engine, 'pov_submit'):
-                # This would expose the quantity tracking issue
-                result = bot_engine.pov_submit(self.mock_ctx, symbol, total_qty, side)
-
-                # Ensure POV submit succeeded and partial fill tracking is captured
-                self.assertTrue(result)
-                tracker = getattr(self.mock_ctx, "partial_fill_tracker", None)
-                self.assertIsInstance(tracker, dict)
-                self.assertIn(symbol, tracker)
-
-                summary = tracker[symbol]
-                self.assertIsInstance(summary.get("partial_fills"), list)
-                self.assertGreater(len(summary["partial_fills"]), 0)
-                self.assertEqual(summary.get("symbol"), symbol)
-
-                first_partial = summary["partial_fills"][0]
-                self.assertEqual(first_partial.get("symbol"), symbol)
-                self.assertEqual(
-                    first_partial.get("actual_slice_filled"),
-                    int(self.mock_order.filled_qty),
-                )
-                self.assertEqual(first_partial.get("order_id"), self.mock_order.id)
-
-                # Verify that submit_order was called with sliced quantities
-                self.assertTrue(mock_submit.called)
-                calls = mock_submit.call_args_list
-
-                # Calculate total intended vs actual filled
-                sum(call[0][2] for call in calls)  # qty parameter
-                # The issue: we track total_intended but actual filled might be different
-
-                # This test currently fails because we don't track actual fills properly
-
     def test_order_status_polling_integration(self):
         """Test that order status polling properly feeds back to slicing logic."""
         # This tests the disconnect between order polling and slice tracking
