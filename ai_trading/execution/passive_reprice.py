@@ -45,8 +45,12 @@ def passive_reprice_root_client_order_id(client_order_id: Any) -> str | None:
     """Return the root id of a :func:`deterministic_passive_reprice_id` child.
 
     ``None`` unless *client_order_id* is exactly the id that function builds
-    for some root and generation, so an ordinary id is never mistaken for a
-    child and a truncated root is never reported.
+    for the returned root and generation, so an ordinary id is never mistaken
+    for a child. The guarantee is only that the returned root rebuilds to this
+    exact child id: the builder truncates roots longer than 44 characters, so
+    for such a root this returns the truncated prefix. Real roots are 16 hex
+    characters, and a fill's explicit ``paper_sampling_reservation_root``
+    takes precedence over this parse.
     """
 
     text = str(client_order_id or "").strip()

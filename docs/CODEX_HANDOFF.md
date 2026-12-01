@@ -30,8 +30,9 @@
 
 - **Scope:** bookkeeping only; the order sent, its client order id and every
   gate input are unchanged (a test pins the engine call for a passive limit
-  entry). Ten commits on top of `main` `0a2ea4548` (six from the first
-  round, four from the review fix round).
+  entry, with and without a fallback price source). Twelve commits on top
+  of `main` `0a2ea4548` (six from the first round, six from the review
+  rounds).
 - **TCA times:** `benchmark.submit_ts` is each order's own submit time and
   `benchmark.decision_ts` its decision time; the bar open and cycle clock
   are kept as `benchmark.bar_ts` / `benchmark.cycle_ts` (new rows only).
@@ -70,10 +71,18 @@
   (`contracts/decisioning.py`), decision-event lineage
   (`oms/decision_events.py`) and the TCA row's own
   `spread_bps`/`decision_spread_bps`; the TCA field feeds the live cost
-  model and so the pretrade spread threshold, so it is left alone. Offline
+  model and so the pretrade spread threshold, so it is left alone (that
+  path is idle today: `runtime/live_cost_model_latest.json` was last written
+  2026-10-09 with status `warming_up`, older than the 1,440-minute max age,
+  so the model supplies no thresholds). Offline
   reports reading `metrics.spread_bps` will see a step change at deploy.
   The liquidity regime, capacity throttle and no-quote pretrade spread
   check still use the bar range as a spread; not changed here.
+- **Known limits (reprice chains):** once the root row is resolved, a later
+  fill in the same chain returns `already_resolved`, so the chain's filled
+  quantity is understated after a root partial fill followed by a child
+  fill, or when two children fill. A child fill that arrives after the
+  stale sweep has compacted or finalized the root row is not recorded on it.
 - **Checks:** targeted tests, ruff and mypy on changed files; see the
   branch's last commit messages. Full suite,
   `agent_validate_changed.sh` and the release/config-hash check not run.
