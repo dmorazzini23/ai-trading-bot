@@ -1,6 +1,43 @@
 # Current handoff
 
-## November 30 (evening): cleanup batches 5 and 6 and slippage placeholder removal deployed (`5ab134e86`) (start here)
+## December 1 (evening): recording fixes and passive sampling deployed (`3f15d2191`) (start here)
+
+- **Running bot:** `3f15d2191` since 23:33 UTC December 1 (after the close,
+  flat at deploy), owner-approved. `main` = `origin/main` = the same commit.
+  Config hash unchanged (`043df350…`). Full suite on `3f15d2191`: 7,154
+  passed, 2 skipped; release check passes both phases. First four minutes:
+  no restarts, health `healthy`, no errors, mode `paper_rule_sampling`.
+  Rollback: stop, `git checkout --detach 5ab134e86`, restore
+  `runtime/release_spec.5ab134e86.bak.json`, start.
+- **What is new on the running bot:** the order-recording fixes (section
+  below) and the passive-sampling branch. Passive sampling as the broker sees
+  it: buys rest at the bid; an unfilled bid is cancelled after 45 s and
+  re-posted up to twice; a chain that never fills returns its daily slot;
+  protective, backstop and full-close exits price 10 bps through the touch;
+  opening limits never go beyond the far touch.
+- **First stale sweep after the deploy** finalized four pending TCA rows as
+  non-fills: the three expected old ones and the December 1 AMZN buy that
+  did not fill.
+- **December 1 session review (on `5ab134e86`):** clean. No errors, no
+  watchdog stalls, six orders (AMZN buy unfilled; AAPL round trip; two MSFT
+  buys closed by one sell), flat at the close. The service was restarted at
+  06:06 UTC by Ubuntu's unattended package upgrade (clean stop and start,
+  market closed).
+- **Watch on December 2 (first passive session):**
+  `PAPER_SAMPLING_PASSIVE_REPRICE_ACTION` reasons,
+  `PAPER_SAMPLING_PASSIVE_REPRICE_SUBMIT_FAILED`,
+  `PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED`, `PAPER_SAMPLING_SLOT_RELEASED`
+  against entries, `OPENING_LIMIT_CLAMPED_TO_FAR_TOUCH`; new TCA rows carry
+  `benchmark.bar_ts` / `cycle_ts`, new ledger rows `requested_qty` /
+  `limit_price_source`.
+- **Known gaps (owner: fix before real money, not now):** a resting bid can
+  outlive a halt by one or two cycles; an accepted but unconfirmed
+  replacement is untracked after a restart; a slow cancel gets no re-post.
+- **Next:** `claude/entry-timing` (rebased onto this commit) is approved to
+  deploy after one clean passive session, so after the December 2 close at
+  the earliest. Not merged.
+
+## November 30 (evening): cleanup batches 5 and 6 and slippage placeholder removal deployed (`5ab134e86`)
 
 - **Running bot:** `5ab134e86` since 22:23 UTC November 30 (after the close,
   flat at deploy). Config hash unchanged (`043df350…`). Full suite on
@@ -26,7 +63,7 @@
   each five-minute bar close, skip the repeated secrets fetch; built on the
   passive branch). Each needs review, a suite run and its own deploy decision.
 
-## November 30: order-recording fixes on `claude/recording-fixes` (not merged, not deployed)
+## November 30: order-recording fixes (`claude/recording-fixes`, deployed December 1 in `3f15d2191`)
 
 - **Scope:** bookkeeping only; the order sent, its client order id and every
   gate input are unchanged (a test pins the engine call for a passive limit
