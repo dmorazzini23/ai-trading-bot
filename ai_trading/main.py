@@ -3125,13 +3125,28 @@ def _bar_aligned_min_spacing_seconds() -> float:
     return float(RUN_INTERVAL_SECONDS) + _BAR_ALIGNED_RUN_SPACING_MARGIN_SECONDS
 
 
-# End-of-day exits treat the last two attempt intervals (2 x 60 s) before the
-# close as the window end (execution_flow.exit_all_positions: window_ending).
-_SESSION_END_FINAL_WINDOW_SECONDS = 120.0
-# When plain interval sleeps would start no cycle in that final window, the last
-# open cycle starts this long before the close instead (10 s inside the window,
-# for the time a cycle takes to reach the end-of-day exit).
-_SESSION_END_LAST_START_LEAD_SECONDS = 110.0
+# Final stretch (after the last bar-aligned cycle, at close - 297 s, which opens
+# the 300 s end-of-day exit window): the end-of-day exit runs in the trading
+# run's finalizer, a cycle's duration after its start (journal, Nov 9-27, 2026,
+# 3,324 open cycles: min 5.85 s, median 8.8 s, p99 26.6 s, max 54.7 s). Later
+# cycles start at these leads before the close, interval-independent:
+# - 210 s: between the window-open cycle and the next target (87 s and 86 s gaps).
+# - 124 s: its exit call (start + at least 5.85 s) is inside the final 120 s
+#   (window_ending in exit_all_positions).
+# - 32 s: its exit call is before the close for cycles up to 27 s (p99), and
+#   92 s after the 124 s start keeps the two calls 60 s apart (the end-of-day
+#   attempt throttle) when their durations differ by up to 32 s.
+_SESSION_END_START_LEADS_SECONDS = (210.0, 124.0, 32.0)
+# A start comes at least this long after the sleep decision: the previous
+# cycle's exit call was before then, so the next call (at least 5 s after its
+# start; 5.85 s measured) is 60 s or more after it and is not dropped by the
+# end-of-day attempt throttle (60 s). A target that is too early is delayed to
+# this point, not skipped.
+_SESSION_END_ATTEMPT_GAP_SECONDS = 55.0
+# No final-stretch start later than this before the close: its exit call (median
+# 8.8 s after the start) still comes before the close for a typical cycle; a
+# later start would mostly be a wasted cycle.
+_SESSION_END_LAST_START_LEAD_SECONDS = 10.0
 _SESSION_CLOSE_CACHE: dict[dt_date, datetime | None] = {}
 
 
@@ -3195,14 +3210,18 @@ def _bar_aligned_sleep_seconds(
     (one cycle per bar). With ``interval_s < G`` alignment is off and the plain
     interval applies, as before. Every sleep is at least the minimum sleep.
 
-    No alignment targets a wake point at or after ``session_close`` (the cycle
-    there is a closed-market cycle): from the last bar close before the session
-    close the plain interval applies (``interval_session_end``), except that
-    when the regular wake would fall at or after the close and the previous
-    cycle started before the final 120 s window, the last open cycle starts at
-    ``max(close - 110 s, s + G)`` (``session_end_last_start``) so the end-of-day
-    exit runs inside that window. ``session_close`` of ``None`` (calendar
-    unavailable) means the plain interval (``interval_session_close_unknown``).
+    No alignment targets a wake point at or after ``session_close``. In the
+    final stretch (next wake point at or after the close) the next start is the
+    first of ``close - 210 s``, ``close - 124 s`` and ``close - 32 s`` later than
+    ``s``, delayed if needed to ``max(s + G, now + 55 s)``
+    (``session_end_target``), unless that is later than ``close - 10 s``; then,
+    or with no target left, the loop waits for ``max(close + offset, s + G)``
+    (``session_end_wait_close``). This schedule does not depend on
+    ``interval_s``; its sleeps can exceed it, by at most a few seconds at an
+    85 s interval (longest about 87 s, from a ``close - 124 s`` start to
+    ``close - 32 s``). ``session_close`` of ``None``
+    (calendar unavailable) means the plain interval
+    (``interval_session_close_unknown``).
     Five-minute boundaries are taken on the UTC epoch: New York's UTC offset is
     whole hours, so they fall on the exchange's :00, :05, ... minutes,
     including the session open and close.
@@ -3222,16 +3241,19 @@ def _bar_aligned_sleep_seconds(
         wake_at += _DECISION_BAR_SECONDS
     regular_at = epoch_s + interval
     if wake_at >= close_s:
-        if regular_at < close_s or started_s >= close_s - _SESSION_END_FINAL_WINDOW_SECONDS:
-            return interval, "interval_session_end"
-        last_start = max(
-            close_s - _SESSION_END_LAST_START_LEAD_SECONDS,
+        earliest = max(started_s + spacing, epoch_s + _SESSION_END_ATTEMPT_GAP_SECONDS)
+        for lead_s in _SESSION_END_START_LEADS_SECONDS:
+            if close_s - lead_s > started_s:
+                start_at = max(close_s - lead_s, earliest)
+                if start_at <= close_s - _SESSION_END_LAST_START_LEAD_SECONDS:
+                    return start_at - epoch_s, "session_end_target"
+                break
+        wait_until = max(
+            close_s + _BAR_ALIGNED_WAKE_OFFSET_SECONDS,
             started_s + spacing,
             epoch_s + _BAR_ALIGNED_MIN_SLEEP_SECONDS,
         )
-        if last_start >= close_s:
-            return interval, "interval_session_end"
-        return last_start - epoch_s, "session_end_last_start"
+        return wait_until - epoch_s, "session_end_wait_close"
     if regular_at >= wake_at:
         reason = "bar_close"
         target = wake_at

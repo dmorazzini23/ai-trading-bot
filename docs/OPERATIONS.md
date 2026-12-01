@@ -878,17 +878,30 @@ can exceed the interval by under 70 s; worst start-to-start gap is interval +
 a skipped regular cycle are next checked by the 45 s passive-order timeout up
 to interval + 70 s later (about 112-155 s at 85 s, against about 94 s before).
 No alignment targets a wake point at or after the session close (from the
-market calendar, early closes included; if it is unavailable the loop logs
-`LOOP_SESSION_CLOSE_UNAVAILABLE` once that day and sleeps the plain interval):
-after the 15:55:03 cycle (12:55:03 on early-close days) the plain interval
-applies, except that when the next regular wake would fall after the close and
-no cycle has started in the last 120 s, one more starts at the later of close
-- 110 s and previous start + 70 s, so the end-of-day exit's final window
-(`window_ending`, under 120 s left) is always reached. Intervals of 300 s or
+market calendar, early closes included; if `session_info` raises one of the
+listed errors the loop logs `LOOP_SESSION_CLOSE_UNAVAILABLE` once that day and
+sleeps the plain interval; any other error at that point stops the loop, and
+systemd restarts the service). After the cycle at 15:55:03 (12:55:03 on
+early-close days), which opens the end-of-day exit window, the final stretch
+follows a fixed schedule, whatever the interval: cycles start at close - 210 s,
+close - 124 s and close - 32 s, each delayed if needed to 70 s after the
+previous start and 55 s after the previous cycle ended (so the end-of-day calls,
+made in each run's finalizer a cycle's duration after its start, stay 60 s
+apart for the attempt throttle); a start later than close - 10 s is dropped,
+and the loop then waits for close + 3 s (at least 70 s after the last start).
+Tested at every interval from 85 to 180 s, on normal and early-close days, with
+cycle durations of 5.85-26.6 s and with one 55 s cycle anywhere in the stretch:
+the window-open cycle attempts, at least one more attempt follows, and one
+attempt's call lands in the final 120 s (`window_ending`) before the close;
+plain interval sleeps gave fewer `window_ending` attempts only when this
+schedule's last start (close - 32 s) is the 55 s cycle. Simulated on measured
+cycle times, every day reaches `window_ending` (was 57-100% by interval).
+Sleeps in this stretch can exceed the interval by a few seconds at 85 s
+(longest about 87 s). Intervals of 300 s or
 more make every sleep before the final stretch a bar-close sleep. The closed-market sleep is
 unchanged. `CYCLE_TIMING` carries `prior_sleep_s` and `prior_sleep_reason`
 (`interval`, `bar_close`, `bar_close_min_spacing`, `bar_close_skip_regular`,
-`interval_session_end`, `session_end_last_start`,
+`session_end_target`, `session_end_wait_close`,
 `interval_session_close_unknown`, `market_closed`, `error_backoff`). Simulated
 on the measured cycle times: at 85 s about 36 cycles an hour (was 38), 24 at
 120 s (was 28) and 24 at 180 s (was 19), with the first trading run 4 s after

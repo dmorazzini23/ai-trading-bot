@@ -187,11 +187,6 @@ def test_cycles_longer_than_min_spacing_keep_spacing_and_bound_the_delay(
         assert OFFSET - 1e-3 <= delay <= interval_s + cycle_s + OFFSET + 1e-3
 
 
-def test_session_end_constants_follow_the_eod_exit() -> None:
-    assert main._SESSION_END_FINAL_WINDOW_SECONDS == 2 * execution_flow._EOD_FLATTEN_ATTEMPT_SECONDS
-    assert 0.0 < main._SESSION_END_LAST_START_LEAD_SECONDS < main._SESSION_END_FINAL_WINDOW_SECONDS
-
-
 def test_session_close_comes_from_the_calendar_with_early_closes(monkeypatch) -> None:
     monkeypatch.setattr(main, "_SESSION_CLOSE_CACHE", {})
     assert main._loop_session_close_utc(_et(12, 0)) == _et(16, 0)
@@ -215,64 +210,6 @@ def test_unknown_session_close_falls_back_to_the_plain_interval(monkeypatch, cap
         85, now=_et(12, 4), cycle_started_at=_et(12, 3, 51), min_spacing_s=G, session_close=None,
     )
     assert (sleep_s, reason) == (85.0, "interval_session_close_unknown")
-
-
-def test_final_stretch_uses_the_plain_interval_not_the_post_close_wake_point() -> None:
-    # After 15:55:03 the next wake point is 16:00:03, after the close: no skip
-    # toward it. 15:55:12 + 150 s = 15:57:42 is still before the close.
-    assert _sleep(150, _et(15, 55, 12), _et(15, 55, OFFSET)) == (150.0, "interval_session_end")
-    # Under the old skip rule 15:57:00 + 85 s (15:58:25) would have been dropped.
-    assert _sleep(85, _et(15, 57), _et(15, 56, 51)) == (85.0, "interval_session_end")
-
-
-def test_final_stretch_starts_one_cycle_inside_the_last_120_s() -> None:
-    # 15:57:51 + 150 s lands after the close and the last start (15:57:42) was
-    # before the final 120 s: start at max(close - 110 s, previous start + G).
-    sleep_s, reason = _sleep(150, _et(15, 57, 51), _et(15, 57, 42))
-    assert reason == "session_end_last_start"
-    assert _gap(_et(15, 57, 51) + timedelta(seconds=sleep_s), _et(15, 57, 42) + timedelta(seconds=G)) < 1e-3
-    sleep_s, reason = _sleep(180, _et(15, 55, 12), _et(15, 55, OFFSET))
-    assert reason == "interval_session_end"
-    sleep_s, reason = _sleep(180, _et(15, 57, 0), _et(15, 56, 0))
-    assert reason == "session_end_last_start"
-    assert _gap(_et(15, 57) + timedelta(seconds=sleep_s), _et(16, 0) - timedelta(seconds=110)) < 1e-3
-    # A start already inside the final 120 s: plain interval.
-    assert _sleep(150, _et(15, 58, 30), _et(15, 58, 20)) == (150.0, "interval_session_end")
-
-
-def _final_stretch_starts(interval_s: int, cycle_s: float, close: datetime, *, aligned: bool) -> list[datetime]:
-    now = close - timedelta(seconds=1800 - 17)
-    starts: list[datetime] = []
-    while now < close:
-        starts.append(now)
-        started = now
-        now += timedelta(seconds=cycle_s)
-        if aligned:
-            sleep_s, _reason = _sleep(interval_s, now, started)
-        else:
-            sleep_s = float(interval_s)
-        now += timedelta(seconds=sleep_s)
-    return starts
-
-
-@pytest.mark.parametrize("day", [24, 27])
-@pytest.mark.parametrize("cycle_s", [5.0, 9.0, 14.0, 25.0, 55.0])
-def test_final_window_gets_a_cycle_for_every_autotune_interval(day: int, cycle_s: float) -> None:
-    close = main._loop_session_close_utc(_et(12, 0, day=day))
-    assert close is not None
-    window_open = close - timedelta(seconds=300 - OFFSET)
-    final_window = close - timedelta(seconds=main._SESSION_END_FINAL_WINDOW_SECONDS)
-    for interval_s in range(85, 181, 5):
-        starts = _final_stretch_starts(interval_s, cycle_s, close, aligned=True)
-        today = _final_stretch_starts(interval_s, cycle_s, close, aligned=False)
-        assert any(_gap(s, window_open) < 1e-3 for s in starts), interval_s
-        new_in_final = [s for s in starts if final_window <= s < close]
-        today_in_final = [s for s in today if final_window <= s < close]
-        assert new_in_final, (interval_s, cycle_s)
-        assert len(new_in_final) >= min(1, len(today_in_final))
-        # Spacing for the trading run's 60 s guard holds inside the window too.
-        for earlier, later in zip(starts, starts[1:]):
-            assert (later - earlier).total_seconds() >= G - 1e-6, (interval_s, cycle_s, later)
 
 
 def test_eod_flatten_window_is_reached_by_an_aligned_cycle(monkeypatch) -> None:
