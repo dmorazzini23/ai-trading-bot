@@ -832,8 +832,13 @@ class _WrappedBrokerOrderEngine(_DummyExecEngine):
         return ExecutionResult(broker_order, "pending_new", 0.0, float(qty), None)
 
 
-def _run_passive_limit_entry(monkeypatch, tmp_path) -> tuple[_WrappedBrokerOrderEngine, list[object]]:
+def _run_passive_limit_entry(
+    monkeypatch, tmp_path, *, price_sources: dict[str, str] | None = None
+) -> tuple[_WrappedBrokerOrderEngine, list[object]]:
     recorded: list[object] = []
+    # The last recorded price source per symbol decides using_fallback_price;
+    # pin it rather than inherit whatever an earlier test left behind.
+    monkeypatch.setattr(bot_engine, "_PRICE_SOURCE", dict(price_sources or {}))
 
     class _Ledger:
         def seen_client_order_id(self, _client_order_id: str) -> bool:
@@ -924,6 +929,47 @@ def test_passive_limit_entry_broker_call_is_unchanged_by_ledger_recording(
     assert kwargs["price_hint"] == 100.0
     assert kwargs["source_timestamp"] == "2026-11-20T15:00:00+00:00"
     assert kwargs["client_order_id"] == kwargs["decision_trace_id"]
+    assert kwargs["client_order_id"] == "9aae8454127fee12"
+    assert kwargs["annotations"]["price_source"] == "unknown"
+    assert "using_fallback_price" not in kwargs["annotations"]
+
+
+def test_passive_limit_entry_broker_call_with_fallback_price_source(
+    monkeypatch, tmp_path
+) -> None:
+    # Same entry while the symbol's last price came from a non-primary
+    # source: the engine call gains exactly using_fallback_price=True; the
+    # same assertions hold on the commit before the recording fixes.
+    engine, _ = _run_passive_limit_entry(
+        monkeypatch, tmp_path, price_sources={"MSFT": "yahoo"}
+    )
+
+    assert len(engine.calls) == 1
+    call = engine.calls[0]
+    assert (call["symbol"], call["qty"], call["price"]) == ("MSFT", 1, 100.0)
+    kwargs = call["kwargs"]
+    assert sorted(kwargs) == [
+        "annotations",
+        "client_order_id",
+        "correlation_id",
+        "decision_trace_id",
+        "decision_ts",
+        "limit_price",
+        "metadata",
+        "order_type",
+        "paper_sampling_reservation_token",
+        "price_hint",
+        "quote_timestamp",
+        "source_timestamp",
+        "time_in_force",
+        "using_fallback_price",
+    ]
+    assert kwargs["using_fallback_price"] is True
+    assert kwargs["annotations"]["using_fallback_price"] is True
+    assert kwargs["annotations"]["price_source"] == "yahoo"
+    assert kwargs["order_type"] == "limit"
+    assert kwargs["limit_price"] == 99.9
+    assert kwargs["time_in_force"] == "day"
     assert kwargs["client_order_id"] == "9aae8454127fee12"
 
 

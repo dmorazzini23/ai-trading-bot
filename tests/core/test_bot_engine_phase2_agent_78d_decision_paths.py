@@ -12,6 +12,13 @@ import pytest
 from ai_trading.core import bot_engine
 
 
+@pytest.fixture(autouse=True)
+def _isolate_price_source_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The price paths below record per-symbol sources in the module-level
+    # registry; without this they leak into later tests in the session.
+    monkeypatch.setattr(bot_engine, "_PRICE_SOURCE", {})
+
+
 def _patch_get_env(monkeypatch: pytest.MonkeyPatch, values: dict[str, Any]) -> None:
     def _fake_get_env(key: str, default: Any = None, *, cast: Any = None, **_: Any) -> Any:
         value = values.get(key, default)
