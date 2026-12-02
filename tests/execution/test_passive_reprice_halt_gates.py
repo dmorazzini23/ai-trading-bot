@@ -376,3 +376,48 @@ def test_no_worker_halt_posts_the_replacement(monkeypatch, tmp_path, caplog, wor
 
     assert g.submitted == [_EXPECTED_REPLACEMENT]
     assert _blocked(caplog) == []
+
+
+def test_chain_ended_by_a_gate_is_not_revived_by_the_next_policy_pass(
+    monkeypatch, tmp_path, caplog
+):
+    # The parent's cancel was requested in an earlier cycle and not yet
+    # final, so the store holds it in the cancel_requested phase. The next
+    # pass finds the cancel final but a halt blocks the replacement: the
+    # chain ends and the slot is released. The pass after that, before any
+    # reconcile has dropped the parent, must not re-post it on the released
+    # token (the child's fill would then go uncounted).
+    g = _gated(monkeypatch, tmp_path)
+    parent = g.engine._pending_orders["sampling-order-1"]
+    parent.update(
+        {
+            "status": "pending_cancel",
+            "paper_sampling_reprice_phase": "cancel_requested",
+            "paper_sampling_pending_generation": 1,
+            "paper_sampling_pending_child_client_order_id": "sampling-client-1-pr1",
+            "updated_at": "2020-01-02T14:00:00+00:00",
+        }
+    )
+    # The broker no longer lists the cancelled parent as open.
+    g.engine.trading_client.list_orders = lambda status="open": []
+    # A requested cancel gets one status read (a zero-length wait), which a
+    # clock that advances on every read would skip.
+    monkeypatch.setattr(lt, "monotonic_time", lambda: 0.0)
+    g.engine._worker_halt_this_cycle = (True, "operator halt")
+    caplog.set_level(logging.INFO)
+
+    assert g.engine._apply_pending_new_timeout_policy() is True
+    assert g.submitted == []
+    assert [r.gate for r in _blocked(caplog)] == ["worker_halt"]
+    assert _state(g.tmp_path)["count"] == 0
+    assert len(_released(caplog)) == 1
+
+    g.engine._worker_halt_this_cycle = (False, None)
+    g.engine._engine_cycle_index = 2
+    g.engine._apply_pending_new_timeout_policy()
+
+    assert g.submitted == []
+    assert [event for event in g.events if event.get("event") == _PLANNED] == []
+    _reconcile(g.engine)
+    assert _state(g.tmp_path)["count"] == 0
+    assert len(_released(caplog)) == 1

@@ -821,3 +821,61 @@ def test_cancelled_parent_with_no_replacement_releases_the_slot_once(
 
     assert _state(tmp_path)["count"] == 0
     assert [record.order_id for record in _released(caplog)] == [_PARENT]
+
+
+@pytest.mark.parametrize("reconcile_in_checks", [True, False])
+def test_exception_in_the_replacement_checks_releases_the_slot_and_propagates(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog, reconcile_in_checks
+):
+    # The parent is marked replaced before the checks; an exception there
+    # sends nothing, so the unfilled parent is the chain's end and the mark
+    # must not hold the slot for the rest of the day.
+    broker, engine, sent, _checks = _chain(monkeypatch, sampling_cfg)
+
+    def _check(_payload: Any) -> bool:
+        if reconcile_in_checks:
+            _reconcile(engine)
+        raise ValueError("order check failed unexpectedly")
+
+    engine._pre_execution_order_checks = _check
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    with pytest.raises(ValueError, match="unexpectedly"):
+        _reprice(engine, broker)
+
+    assert sent == []
+    assert _state(tmp_path)["count"] == 0
+    assert all(
+        "paper_sampling_replaced_by" not in entry for entry in engine._pending_orders.values()
+    )
+    _reconcile(engine)
+    _reconcile(engine)
+    _reconcile(_session(monkeypatch, broker))
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.order_id for record in _released(caplog)] == [_PARENT]
+
+
+def test_recovered_deterministic_child_does_not_inherit_a_replaced_mark(
+    monkeypatch, sampling_cfg, order_events
+):
+    token = _reserve(sampling_cfg)
+    broker = _LookupBroker()
+    engine = _session(monkeypatch, broker)
+    _submit_parent(engine, token)
+    engine._lookup_order_by_client_order_id = lambda *_, **__: SimpleNamespace(
+        id=_CHILD, client_order_id=_CHILD_CLIENT, status="new"
+    )
+    parent = engine._pending_orders[_PARENT]
+
+    outcome = engine._replace_paper_sampling_limit_passively(
+        order=parent | {"id": _PARENT},
+        context=dict(parent) | {"paper_sampling_replaced_by": _CHILD_CLIENT},
+        config=_CONFIG,
+        generation=1,
+        now_dt=_NOW,
+    )
+
+    assert outcome["action"] == "passive_reprice_recovered"
+    assert list(engine._pending_orders) == [_CHILD]
+    assert "paper_sampling_replaced_by" not in engine._pending_orders[_CHILD]

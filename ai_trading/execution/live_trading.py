@@ -3491,6 +3491,10 @@ class ExecutionEngine:
         reconcile during the replacement's checks may already have seen the
         marked parent, kept the slot and dropped the entry. A later reconcile
         of the parent releases nothing more (the token is already released).
+        The entry also leaves the ``cancel_requested`` phase, which would
+        have the next timeout pass reprice it again on the released token.
+        Its status is left alone: the reconcile drops a terminal entry
+        without booking its fills, so it must still settle the parent.
         """
 
         store = getattr(self, "_pending_orders", None)
@@ -3501,7 +3505,7 @@ class ExecutionEngine:
                 mutable_store[ref] = {
                     key: value
                     for key, value in parent.items()
-                    if key != "paper_sampling_replaced_by"
+                    if key not in {"paper_sampling_replaced_by", "paper_sampling_reprice_phase"}
                 }
         self._pending_orders = mutable_store
         self._settle_paper_sampling_slot(
@@ -3753,6 +3757,7 @@ class ExecutionEngine:
             pending_entry = dict(context)
             pending_entry.pop("lookup_missing_count", None)
             pending_entry.pop("lookup_missing_at", None)
+            pending_entry.pop("paper_sampling_replaced_by", None)
             pending_entry.update(
                 {
                     "status": _normalize_status(_extract_value(recovered, "status"))
@@ -3905,160 +3910,165 @@ class ExecutionEngine:
             }
         self._pending_orders = mutable_store
 
-        def _chain_ends(result: dict[str, Any]) -> dict[str, Any]:
-            self._settle_unreplaced_paper_sampling_parent(
-                context,
-                parent_refs,
-                status=status_text,
-                filled_qty=filled_qty,
-                order_id=order_id,
-            )
-            return result
-
-        # The parent is cancelled for good; a halt or a limit leaves it so.
-        # Nothing is planned or sent, so the unfilled parent ends the chain.
-        entry_block = self._paper_sampling_reprice_entry_block(
-            symbol=symbol,
-            side=side,
-            quantity=remaining_qty,
-        )
-        if entry_block is not None:
-            gate, gate_detail = entry_block
-            blocked_extra: dict[str, Any] = {
-                "gate": gate,
-                "detail": gate_detail,
-                "symbol": symbol,
-                "order_id": order_id,
-                "client_order_id": client_order_id or None,
-                "root_client_order_id": root_client_order_id or None,
-                "replacement_client_order_id": child_client_order_id,
-            }
-            if gate == "worker_halt":
-                blocked_extra["halt_reason"] = gate_detail
-            logger.warning("PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED", extra=blocked_extra)
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": "replacement_entry_gate_blocked",
-                "gate": gate,
-            })
+        # Until the replacement is sent no child can exist, so every exit
+        # before the submit (a return or an exception, which still
+        # propagates) ends the chain with the unfilled parent.
+        submit_attempted = False
         try:
-            from ai_trading.core.bot_engine import _resolve_order_quote_basis
-
-            quote_source, bid, ask, _, _, quote_ts = _resolve_order_quote_basis(
-                self.ctx,
+            # The parent is cancelled for good; a halt or a limit leaves it so.
+            # Nothing is planned or sent, so the unfilled parent ends the chain.
+            entry_block = self._paper_sampling_reprice_entry_block(
                 symbol=symbol,
-                side=side or "buy",
-                fallback_price=None,
+                side=side,
+                quantity=remaining_qty,
             )
-        except LIVE_TRADING_FALLBACK_EXC as exc:
-            logger.warning(
-                "PAPER_SAMPLING_PASSIVE_REPRICE_QUOTE_FAILED",
-                extra={"symbol": symbol, "error": str(exc)},
-            )
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": "quote_lookup_failed",
-            })
-        if str(quote_source).strip().lower() != "broker_nbbo":
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": "quote_source_not_broker_nbbo",
-            })
-        quote_decision = validate_passive_reprice_quote(
-            side=side or "",
-            bid=bid,
-            ask=ask,
-            quote_ts=quote_ts,
-            now=(now_dt if _pytest_mode_active() else datetime.now(UTC)),
-            tick_size=float(get_tick_size(symbol)),
-            max_quote_age_ms=float(config.get("quote_max_age_ms") or 0.0),
-            max_spread_bps=float(config.get("max_spread_bps") or 0.0),
-        )
-        if not quote_decision.allowed or quote_decision.limit_price is None:
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": quote_decision.reason,
-                "quote_age_ms": quote_decision.quote_age_ms,
-                "spread_bps": quote_decision.spread_bps,
-            })
-        notional = float(quote_decision.limit_price) * float(remaining_qty)
-        if notional > float(config.get("max_notional") or 0.0):
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": "notional_above_sampling_cap",
-            })
-        replacement_payload: dict[str, Any] = {
-            "symbol": symbol,
-            "side": side,
-            "quantity": remaining_qty,
-            "type": "limit",
-            "limit_price": float(quote_decision.limit_price),
-            "time_in_force": "day",
-            "extended_hours": False,
-            "client_order_id": child_client_order_id,
-        }
-        if not self._pre_execution_order_checks(replacement_payload):
-            failure = getattr(self, "_last_pre_execution_order_check_failure", {})
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": "replacement_precheck_failed",
-                "precheck": dict(failure) if isinstance(failure, Mapping) else None,
-            })
-        event_payload = {
-            "event": "paper_sampling_passive_reprice_planned",
-            "symbol": symbol,
-            "side": side,
-            "quantity": remaining_qty,
-            "order_id": order_id,
-            "client_order_id": client_order_id or None,
-            "replacement_client_order_id": child_client_order_id,
-            "root_client_order_id": root_client_order_id,
-            "correlation_id": context.get("correlation_id"),
-            "paper_sampling": True,
-            "paper_sampling_policy": "passive_only",
-            "paper_sampling_reservation_token": context.get(
-                "paper_sampling_reservation_token"
-            ),
-            "paper_sampling_reprice_generation": generation,
-            "paper_sampling_reservation_root": root_client_order_id,
-            "paper_sampling_generation": generation,
-            "order_type": "limit",
-            "time_in_force": "day",
-            "decision_bid": bid,
-            "decision_ask": ask,
-            "decision_quote_age_ms": quote_decision.quote_age_ms,
-            "decision_spread_bps": quote_decision.spread_bps,
-            "limit_price": quote_decision.limit_price,
-        }
-        # After a restart only this row keeps the parent's slot while the
-        # replacement may be live, so no replacement goes out without it.
-        if self._record_runtime_order_event(event_payload) is False:
-            logger.warning(
-                "PAPER_SAMPLING_PASSIVE_REPRICE_PLAN_NOT_DURABLE",
-                extra={
+            if entry_block is not None:
+                gate, gate_detail = entry_block
+                blocked_extra: dict[str, Any] = {
+                    "gate": gate,
+                    "detail": gate_detail,
                     "symbol": symbol,
                     "order_id": order_id,
+                    "client_order_id": client_order_id or None,
+                    "root_client_order_id": root_client_order_id or None,
                     "replacement_client_order_id": child_client_order_id,
-                },
+                }
+                if gate == "worker_halt":
+                    blocked_extra["halt_reason"] = gate_detail
+                logger.warning("PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED", extra=blocked_extra)
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": "replacement_entry_gate_blocked",
+                    "gate": gate,
+                }
+            try:
+                from ai_trading.core.bot_engine import _resolve_order_quote_basis
+
+                quote_source, bid, ask, _, _, quote_ts = _resolve_order_quote_basis(
+                    self.ctx,
+                    symbol=symbol,
+                    side=side or "buy",
+                    fallback_price=None,
+                )
+            except LIVE_TRADING_FALLBACK_EXC as exc:
+                logger.warning(
+                    "PAPER_SAMPLING_PASSIVE_REPRICE_QUOTE_FAILED",
+                    extra={"symbol": symbol, "error": str(exc)},
+                )
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": "quote_lookup_failed",
+                }
+            if str(quote_source).strip().lower() != "broker_nbbo":
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": "quote_source_not_broker_nbbo",
+                }
+            quote_decision = validate_passive_reprice_quote(
+                side=side or "",
+                bid=bid,
+                ask=ask,
+                quote_ts=quote_ts,
+                now=(now_dt if _pytest_mode_active() else datetime.now(UTC)),
+                tick_size=float(get_tick_size(symbol)),
+                max_quote_age_ms=float(config.get("quote_max_age_ms") or 0.0),
+                max_spread_bps=float(config.get("max_spread_bps") or 0.0),
             )
-            return _chain_ends({
-                "action_taken": True,
-                "replaced": False,
-                "action": "cancel",
-                "reason": "reprice_plan_not_durable",
-            })
+            if not quote_decision.allowed or quote_decision.limit_price is None:
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": quote_decision.reason,
+                    "quote_age_ms": quote_decision.quote_age_ms,
+                    "spread_bps": quote_decision.spread_bps,
+                }
+            notional = float(quote_decision.limit_price) * float(remaining_qty)
+            if notional > float(config.get("max_notional") or 0.0):
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": "notional_above_sampling_cap",
+                }
+            replacement_payload: dict[str, Any] = {
+                "symbol": symbol,
+                "side": side,
+                "quantity": remaining_qty,
+                "type": "limit",
+                "limit_price": float(quote_decision.limit_price),
+                "time_in_force": "day",
+                "extended_hours": False,
+                "client_order_id": child_client_order_id,
+            }
+            if not self._pre_execution_order_checks(replacement_payload):
+                failure = getattr(self, "_last_pre_execution_order_check_failure", {})
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": "replacement_precheck_failed",
+                    "precheck": dict(failure) if isinstance(failure, Mapping) else None,
+                }
+            event_payload = {
+                "event": "paper_sampling_passive_reprice_planned",
+                "symbol": symbol,
+                "side": side,
+                "quantity": remaining_qty,
+                "order_id": order_id,
+                "client_order_id": client_order_id or None,
+                "replacement_client_order_id": child_client_order_id,
+                "root_client_order_id": root_client_order_id,
+                "correlation_id": context.get("correlation_id"),
+                "paper_sampling": True,
+                "paper_sampling_policy": "passive_only",
+                "paper_sampling_reservation_token": context.get(
+                    "paper_sampling_reservation_token"
+                ),
+                "paper_sampling_reprice_generation": generation,
+                "paper_sampling_reservation_root": root_client_order_id,
+                "paper_sampling_generation": generation,
+                "order_type": "limit",
+                "time_in_force": "day",
+                "decision_bid": bid,
+                "decision_ask": ask,
+                "decision_quote_age_ms": quote_decision.quote_age_ms,
+                "decision_spread_bps": quote_decision.spread_bps,
+                "limit_price": quote_decision.limit_price,
+            }
+            # After a restart only this row keeps the parent's slot while the
+            # replacement may be live, so no replacement goes out without it.
+            if self._record_runtime_order_event(event_payload) is False:
+                logger.warning(
+                    "PAPER_SAMPLING_PASSIVE_REPRICE_PLAN_NOT_DURABLE",
+                    extra={
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "replacement_client_order_id": child_client_order_id,
+                    },
+                )
+                return {
+                    "action_taken": True,
+                    "replaced": False,
+                    "action": "cancel",
+                    "reason": "reprice_plan_not_durable",
+                }
+            submit_attempted = True
+        finally:
+            if not submit_attempted:
+                self._settle_unreplaced_paper_sampling_parent(
+                    context,
+                    parent_refs,
+                    status=status_text,
+                    filled_qty=filled_qty,
+                    order_id=order_id,
+                )
         child_unconfirmed = False
         try:
             replacement = self._submit_order_to_alpaca(replacement_payload)
@@ -4083,12 +4093,19 @@ class ExecutionEngine:
             child_unconfirmed = True
         elif replacement_status in {"skipped", "rejected"}:
             # No replacement exists: the cancelled parent is the chain's end.
-            return _chain_ends({
+            self._settle_unreplaced_paper_sampling_parent(
+                context,
+                parent_refs,
+                status=status_text,
+                filled_qty=filled_qty,
+                order_id=order_id,
+            )
+            return {
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": f"replacement_{replacement_status}",
-            })
+            }
         replacement_order_id = (
             child_client_order_id
             if child_unconfirmed
