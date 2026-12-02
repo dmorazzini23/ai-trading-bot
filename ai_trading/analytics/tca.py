@@ -137,8 +137,10 @@ class ExecutionBenchmark:
     ``submit_ts`` this order's submit time. ``submit_ts_source`` says where
     ``submit_ts`` came from: ``engine_broker_send`` (local clock read just
     before the broker submit call) or ``submit_path_entry`` (read before the
-    submit path ran, also kept as ``submit_attempt_ts``); rows without it
-    hold the submit path entry time. ``bar_ts`` is
+    submit path ran, also kept as ``submit_attempt_ts``). Live rows without
+    it but with ``cycle_ts`` hold the submit path entry time; replay-engine
+    rows never carry it and set ``submit_ts`` to the replayed event time.
+    ``bar_ts`` is
     the decision bar's open time and ``cycle_ts`` the trading cycle's shared
     clock reading. ``fill_latency_ms`` is measured from ``cycle_ts`` when it is
     set, so runtime consumers of that figure keep their established basis;
