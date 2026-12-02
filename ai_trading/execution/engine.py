@@ -558,6 +558,7 @@ class ExecutionResult(str):
         "signal_weight",
         "reconciled",
         "ack_timed_out",
+        "broker_submit_ts",
     )
     order: Order | None
     status: OrderStatus | None
@@ -566,6 +567,9 @@ class ExecutionResult(str):
     signal_weight: float | None
     reconciled: bool
     ack_timed_out: bool
+    # Local clock read just before the broker submit call that produced
+    # ``order``; ``None`` when the engine did not record one.
+    broker_submit_ts: datetime | None
 
     def __new__(
         cls,
@@ -584,6 +588,7 @@ class ExecutionResult(str):
         obj.signal_weight = signal_weight
         obj.reconciled = True
         obj.ack_timed_out = False
+        obj.broker_submit_ts = None
         return obj
 
     @staticmethod

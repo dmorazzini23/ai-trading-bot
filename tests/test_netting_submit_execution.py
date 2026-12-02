@@ -232,6 +232,67 @@ def test_execute_netting_submission_gives_tca_the_order_submit_time() -> None:
     # time is read immediately before the submit call.
     assert tca_kwargs["now"] == kwargs["now"]
     assert before <= tca_kwargs["submit_ts"] <= submit_window["during"]
+    # The order carries no broker send time, so the submit path entry is used.
+    assert tca_kwargs["submit_ts_source"] == "submit_path_entry"
+    assert tca_kwargs["submit_attempt_ts"] == tca_kwargs["submit_ts"]
+
+
+@pytest.mark.parametrize("status", ["filled", "rejected"])
+def test_execute_netting_submission_gives_tca_the_engine_broker_send_time(status: str) -> None:
+    kwargs = _base_kwargs()
+    tca_kwargs: dict[str, Any] = {}
+    broker_send: dict[str, datetime] = {}
+
+    def _submit_order(*args: Any, **call_kwargs: Any) -> SimpleNamespace:
+        # The engine runs its own checks first, then reads the clock just
+        # before the broker call and carries it back on the result.
+        broker_send["ts"] = datetime.now(UTC)
+        return SimpleNamespace(status=status, broker_submit_ts=broker_send["ts"])
+
+    kwargs["submit_order_func"] = _submit_order
+    kwargs["normalize_submitted_order_func"] = lambda order, **_kw: SimpleNamespace(
+        status_text=status, status_token=status
+    )
+    kwargs["build_order_metrics_and_tca_func"] = lambda **call_kwargs: (
+        tca_kwargs.update(call_kwargs) or ({}, None)
+    )
+    before = datetime.now(UTC)
+
+    execute_netting_submission(**cast(Any, kwargs))
+
+    assert tca_kwargs["submit_ts"] == broker_send["ts"]
+    assert tca_kwargs["submit_ts_source"] == "engine_broker_send"
+    assert before <= tca_kwargs["submit_attempt_ts"] <= broker_send["ts"]
+    assert tca_kwargs["now"] == kwargs["now"]
+
+
+@pytest.mark.parametrize(
+    "broker_submit_ts",
+    [
+        None,
+        "2026-12-01T15:15:58.530000+00:00",
+        datetime(2026, 12, 1, 15, 15, 58),
+        datetime(2000, 1, 1, tzinfo=UTC),
+    ],
+    ids=["missing", "text", "naive", "before_submit_path"],
+)
+def test_execute_netting_submission_falls_back_without_usable_broker_send_time(
+    broker_submit_ts: Any,
+) -> None:
+    kwargs = _base_kwargs()
+    tca_kwargs: dict[str, Any] = {}
+    kwargs["submit_order_func"] = lambda *args, **call_kwargs: SimpleNamespace(
+        status="filled", broker_submit_ts=broker_submit_ts
+    )
+    kwargs["build_order_metrics_and_tca_func"] = lambda **call_kwargs: (
+        tca_kwargs.update(call_kwargs) or ({}, None)
+    )
+
+    execute_netting_submission(**cast(Any, kwargs))
+
+    assert tca_kwargs["submit_ts_source"] == "submit_path_entry"
+    assert tca_kwargs["submit_ts"] == tca_kwargs["submit_attempt_ts"]
+    assert isinstance(tca_kwargs["submit_ts"], datetime)
 
 
 def test_execute_netting_submission_mirrors_expected_edge_evidence() -> None:

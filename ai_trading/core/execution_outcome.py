@@ -204,13 +204,16 @@ def build_order_metrics_and_tca(
     logger: Any,
     order_lineage_metadata: Mapping[str, Any] | None = None,
     submit_ts: datetime | None = None,
+    submit_ts_source: str | None = None,
+    submit_attempt_ts: datetime | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Build attribution metrics and TCA payload for a submitted order.
 
-    ``now`` is the cycle's shared clock reading; ``submit_ts`` is when this
-    order was handed to the submit path. The TCA benchmark records the
-    order's own decision time (lineage ``decision_ts``) and submit time, and
-    keeps the bar open (``bar_ts``) and cycle clock (``cycle_ts``) under
+    ``now`` is the cycle's shared clock reading; ``submit_ts`` is this
+    order's submit time, labelled by ``submit_ts_source``, and
+    ``submit_attempt_ts`` when it was handed to the submit path. The TCA
+    benchmark records the order's own decision time (lineage
+    ``decision_ts``) and submit time, and keeps the bar open (``bar_ts``) and cycle clock (``cycle_ts``) under
     their own names; ``fill_latency_ms`` stays measured from the cycle clock.
     """
     metrics: dict[str, Any] = {}
@@ -326,6 +329,8 @@ def build_order_metrics_and_tca(
         first_fill_ts=first_fill_ts,
         bar_ts=normalize_evidence_timestamp(net_target.bar_ts),
         cycle_ts=now,
+        submit_ts_source=submit_ts_source,
+        submit_attempt_ts=submit_attempt_ts,
     )
     fill_summary = FillSummary(
         fill_vwap=fill_vwap,

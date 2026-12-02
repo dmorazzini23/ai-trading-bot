@@ -2783,6 +2783,8 @@ class ExecutionEngine:
         self._position_correlation_ids: dict[str, str | None] = {}
         self._order_signal_meta: dict[str, _SignalMeta] = {}
         self._last_submit_outcome: dict[str, Any] = {}
+        # (client order id, local clock read just before the broker submit call)
+        self._last_broker_send: tuple[str, datetime] | None = None
         self._last_pre_execution_order_check_failure: dict[str, Any] = {}
         self._execution_skip_pressure_context: dict[str, Any] = {}
         self._last_initialize_attempt_mono: float = 0.0
@@ -23812,6 +23814,10 @@ class ExecutionEngine:
             )
             _release_capacity_reservation("durable_oms_unavailable")
             return None
+        # Set again by _submit_order_to_alpaca immediately before the broker
+        # call; read back below as this order's broker send time.
+        self._last_broker_send = None
+        broker_send_client_order_id = str(client_order_id or "")
         try:
             if order_type_submitted == "market":
                 order_kwargs.pop("price", None)
@@ -24913,6 +24919,15 @@ class ExecutionEngine:
         )
         setattr(execution_result, "reconciled", reconciled)
         setattr(execution_result, "ack_timed_out", ack_timed_out)
+        broker_send = getattr(self, "_last_broker_send", None)
+        if (
+            isinstance(broker_send, tuple)
+            and len(broker_send) == 2
+            and broker_send_client_order_id
+            and broker_send[0] == broker_send_client_order_id
+            and isinstance(broker_send[1], datetime)
+        ):
+            execution_result.broker_submit_ts = broker_send[1]
         # Only mark as failed when broker reports a terminal failure.
         try:
             order_status_lower = str(status).lower() if status is not None else ""
@@ -34844,6 +34859,7 @@ class ExecutionEngine:
                             req = limit_cls(limit_price=order_data["limit_price"], **common_kwargs)
                     else:
                         raise
+                self._last_broker_send = (client_order_id_text, datetime.now(UTC))
                 resp = self.trading_client.submit_order(order_data=req)
             if resp is None:
                 recovered = self._lookup_order_by_client_order_id(

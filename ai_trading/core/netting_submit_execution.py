@@ -125,6 +125,30 @@ def _terminal_context_from_outcome(outcome: Mapping[str, Any]) -> dict[str, Any]
     return terminal_context
 
 
+SUBMIT_TS_SOURCE_BROKER_SEND = "engine_broker_send"
+SUBMIT_TS_SOURCE_PATH_ENTRY = "submit_path_entry"
+
+
+def _order_submit_time(order: Any, submit_attempt_ts: datetime) -> tuple[datetime, str]:
+    """Return this order's TCA submit time and where it came from.
+
+    ``engine_broker_send``: the engine's local clock read just before the
+    broker submit call that produced ``order``. ``submit_path_entry``: the
+    clock read before the submit path ran (pretrade checks, quote
+    resolution, routing), used when the engine recorded no usable broker
+    send time.
+    """
+
+    broker_send_ts = getattr(order, "broker_submit_ts", None)
+    if (
+        isinstance(broker_send_ts, datetime)
+        and broker_send_ts.tzinfo is not None
+        and broker_send_ts >= submit_attempt_ts
+    ):
+        return broker_send_ts, SUBMIT_TS_SOURCE_BROKER_SEND
+    return submit_attempt_ts, SUBMIT_TS_SOURCE_PATH_ENTRY
+
+
 def execute_netting_submission(
     *,
     runtime: Any,
@@ -261,7 +285,8 @@ def execute_netting_submission(
         submit_metadata,
         decision_trace_id=decision_trace_id_for_order,
     )
-    # This order's own submit time (TCA submit_ts); ``now`` is the cycle clock
+    # Read before the submit path runs; TCA submit_ts falls back to it when
+    # the engine reports no broker send time. ``now`` is the cycle clock
     # shared by every order of the cycle.
     submit_attempt_ts = datetime.now(UTC)
     try:
@@ -400,6 +425,7 @@ def execute_netting_submission(
             terminal_context=_terminal_context_from_outcome(submit_outcome),
         )
 
+    order_submit_ts, order_submit_ts_source = _order_submit_time(order, submit_attempt_ts)
     order_state = normalize_submitted_order_func(
         order,
         delta_shares=int(delta_shares),
@@ -475,7 +501,9 @@ def execute_netting_submission(
             safe_float=safe_float,
             logger=logger,
             order_lineage_metadata=execution_metadata,
-            submit_ts=submit_attempt_ts,
+            submit_ts=order_submit_ts,
+            submit_ts_source=order_submit_ts_source,
+            submit_attempt_ts=submit_attempt_ts,
         )
         return NettingSubmitExecutionResult(
             status=status_token,
@@ -549,7 +577,9 @@ def execute_netting_submission(
         safe_float=safe_float,
         logger=logger,
         order_lineage_metadata=execution_metadata,
-        submit_ts=submit_attempt_ts,
+        submit_ts=order_submit_ts,
+        submit_ts_source=order_submit_ts_source,
+        submit_attempt_ts=submit_attempt_ts,
     )
     return NettingSubmitExecutionResult(
         status="submitted",

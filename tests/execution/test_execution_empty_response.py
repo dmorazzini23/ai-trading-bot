@@ -575,3 +575,117 @@ def test_submit_limit_order_records_submit_exception(monkeypatch):
     assert result is None
     assert captured
     assert captured[-1]["reason"] == "submit_exception"
+
+
+class _ClockedTradingClient(_DummyTradingClient):
+    """Records when the broker call happened; can overwrite the engine's slot."""
+
+    def __init__(self, response, *, engine=None, overwrite_with=None):
+        super().__init__(response)
+        self.called_at: list[object] = []
+        self._engine = engine
+        self._overwrite_with = overwrite_with
+
+    def submit_order(self, *, order_data):
+        from datetime import UTC, datetime
+
+        self.called_at.append(datetime.now(UTC))
+        if self._engine is not None and self._overwrite_with is not None:
+            # Another order's send landing in between (e.g. another thread).
+            self._engine._last_broker_send = self._overwrite_with
+        return super().submit_order(order_data=order_data)
+
+
+def _accepted_response(client_order_id="ignored"):
+    return {
+        "id": "broker-1",
+        "client_order_id": client_order_id,
+        "status": "accepted",
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 7,
+        "limit_price": 99.5,
+    }
+
+
+def test_submit_order_records_local_clock_just_before_broker_call(monkeypatch):
+    from datetime import UTC, datetime
+
+    engine = _make_engine(monkeypatch, response=None)
+    engine.trading_client = _ClockedTradingClient(_accepted_response("send-cid-1"))
+    before = datetime.now(UTC)
+
+    engine._submit_order_to_alpaca(
+        {
+            "symbol": "AAPL",
+            "side": "buy",
+            "quantity": 7,
+            "type": "limit",
+            "limit_price": 99.5,
+            "time_in_force": "day",
+            "client_order_id": "send-cid-1",
+        }
+    )
+
+    client_order_id, sent_at = engine._last_broker_send
+    assert client_order_id == "send-cid-1"
+    assert before <= sent_at <= engine.trading_client.called_at[-1]
+    submitted = engine.trading_client.submitted[-1]
+    # The request itself carries nothing new.
+    assert sorted(vars(submitted)) == [
+        "client_order_id",
+        "limit_price",
+        "qty",
+        "side",
+        "symbol",
+        "time_in_force",
+    ]
+
+
+def test_execute_order_result_carries_broker_send_time(monkeypatch):
+    from datetime import UTC, datetime
+
+    engine = _make_engine(monkeypatch, response=None)
+    engine.trading_client = _ClockedTradingClient(_accepted_response())
+    before = datetime.now(UTC)
+
+    result = engine.execute_order("AAPL", "buy", 7, order_type="limit", limit_price=99.5)
+
+    assert result is not None
+    assert engine.trading_client.called_at, "broker call expected"
+    assert before <= result.broker_submit_ts <= engine.trading_client.called_at[-1]
+    submitted = engine.trading_client.submitted[-1]
+    assert (submitted.symbol, submitted.qty, submitted.limit_price) == ("AAPL", 7, 99.5)
+    assert engine._last_broker_send[0] == submitted.client_order_id
+
+
+def test_execute_order_result_has_no_broker_send_time_for_another_order(monkeypatch):
+    from datetime import UTC, datetime
+
+    engine = _make_engine(monkeypatch, response=None)
+    engine.trading_client = _ClockedTradingClient(
+        _accepted_response(),
+        engine=engine,
+        overwrite_with=("some-other-order", datetime.now(UTC)),
+    )
+
+    result = engine.execute_order("AAPL", "buy", 7, order_type="limit", limit_price=99.5)
+
+    assert result is not None
+    assert engine.trading_client.called_at, "broker call expected"
+    assert result.broker_submit_ts is None
+
+
+def test_execute_order_result_has_no_broker_send_time_without_broker_call(monkeypatch):
+    engine = _make_engine(monkeypatch, response=None)
+    engine._last_broker_send = None
+    monkeypatch.setattr(
+        engine,
+        "_submit_order_to_alpaca",
+        lambda order_data: {**_accepted_response(order_data.get("client_order_id"))},
+    )
+
+    result = engine.execute_order("AAPL", "buy", 7, order_type="limit", limit_price=99.5)
+
+    assert result is not None
+    assert result.broker_submit_ts is None

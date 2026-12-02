@@ -255,7 +255,51 @@ def test_build_tca_record_bar_and_cycle_times_and_latency_basis() -> None:
     )
     assert "bar_ts" not in replay_style["benchmark"]
     assert "cycle_ts" not in replay_style["benchmark"]
+    assert "submit_ts_source" not in replay_style["benchmark"]
+    assert "submit_attempt_ts" not in replay_style["benchmark"]
     assert replay_style["fill_latency_ms"] == 2_000
+
+
+def test_build_tca_record_labels_submit_time_source_without_moving_latency() -> None:
+    cycle_ts = datetime(2026, 12, 1, 15, 15, 30, tzinfo=UTC)
+    submit_attempt_ts = datetime(2026, 12, 1, 15, 15, 42, 700000, tzinfo=UTC)
+    broker_send_ts = datetime(2026, 12, 1, 15, 15, 58, 500000, tzinfo=UTC)
+    first_fill_ts = datetime(2026, 12, 1, 15, 16, 30, tzinfo=UTC)
+    fill = FillSummary(fill_vwap=351.38, total_qty=1.0, fees=0.0, status="filled")
+
+    record = build_tca_record(
+        client_order_id="cid-broker-send",
+        symbol="AAPL",
+        side="buy",
+        benchmark=ExecutionBenchmark(
+            arrival_price=351.55,
+            submit_ts=broker_send_ts,
+            first_fill_ts=first_fill_ts,
+            cycle_ts=cycle_ts,
+            submit_ts_source="engine_broker_send",
+            submit_attempt_ts=submit_attempt_ts,
+        ),
+        fill=fill,
+    )
+
+    benchmark = record["benchmark"]
+    assert benchmark["submit_ts"] == broker_send_ts.isoformat()
+    assert benchmark["submit_ts_source"] == "engine_broker_send"
+    assert benchmark["submit_attempt_ts"] == submit_attempt_ts.isoformat()
+    # Still measured from the cycle clock, whatever submit_ts holds.
+    assert record["fill_latency_ms"] == 60_000
+
+    resolved = resolve_pending_tca_from_fill(
+        pending_record={**record, "decision_price": 351.55, "qty": 1.0, "pending_event": True},
+        fill_price=351.38,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=first_fill_ts,
+    )
+    assert resolved["fill_latency_ms"] == 60_000
+    assert resolved["benchmark"]["submit_ts"] == broker_send_ts.isoformat()
+    assert resolved["benchmark"]["submit_ts_source"] == "engine_broker_send"
+    assert resolved["benchmark"]["submit_attempt_ts"] == submit_attempt_ts.isoformat()
 
 
 def test_resolve_pending_tca_old_row_measures_latency_from_submit_ts() -> None:

@@ -588,12 +588,16 @@ def test_tca_benchmark_records_order_decision_and_submit_times(
             "source_timestamp": bar_open.isoformat(),
         },
         submit_ts=submit_ts,
+        submit_ts_source="engine_broker_send",
+        submit_attempt_ts=decision_ts,
     )
 
     assert tca_record is not None
     benchmark = tca_record["benchmark"]
     assert benchmark["decision_ts"] == decision_ts.isoformat()
     assert benchmark["submit_ts"] == submit_ts.isoformat()
+    assert benchmark["submit_ts_source"] == "engine_broker_send"
+    assert benchmark["submit_attempt_ts"] == decision_ts.isoformat()
     assert benchmark["bar_ts"] == bar_open.isoformat()
     assert benchmark["cycle_ts"] == cycle_now.isoformat()
     assert benchmark["first_fill_ts"] == fill_ts.isoformat()

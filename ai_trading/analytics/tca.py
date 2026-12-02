@@ -134,7 +134,11 @@ class ExecutionBenchmark:
     """Prices and times an execution is measured against.
 
     ``decision_ts`` is when the decision for this order was made and
-    ``submit_ts`` when this order was handed to the submit path. ``bar_ts`` is
+    ``submit_ts`` this order's submit time. ``submit_ts_source`` says where
+    ``submit_ts`` came from: ``engine_broker_send`` (local clock read just
+    before the broker submit call) or ``submit_path_entry`` (read before the
+    submit path ran, also kept as ``submit_attempt_ts``); rows without it
+    hold the submit path entry time. ``bar_ts`` is
     the decision bar's open time and ``cycle_ts`` the trading cycle's shared
     clock reading. ``fill_latency_ms`` is measured from ``cycle_ts`` when it is
     set, so runtime consumers of that figure keep their established basis;
@@ -152,6 +156,8 @@ class ExecutionBenchmark:
     first_fill_ts: datetime | None = None
     bar_ts: datetime | None = None
     cycle_ts: datetime | None = None
+    submit_ts_source: str | None = None
+    submit_attempt_ts: datetime | None = None
 
 
 @dataclass
@@ -280,9 +286,15 @@ def build_tca_record(
         "submit_ts": benchmark.submit_ts.isoformat() if benchmark.submit_ts else None,
         "first_fill_ts": benchmark.first_fill_ts.isoformat() if benchmark.first_fill_ts else None,
     }
-    for key, value in (("bar_ts", benchmark.bar_ts), ("cycle_ts", benchmark.cycle_ts)):
+    for key, value in (
+        ("bar_ts", benchmark.bar_ts),
+        ("cycle_ts", benchmark.cycle_ts),
+        ("submit_attempt_ts", benchmark.submit_attempt_ts),
+    ):
         if value is not None:
             benchmark_payload[key] = value.isoformat()
+    if benchmark.submit_ts_source:
+        benchmark_payload["submit_ts_source"] = str(benchmark.submit_ts_source)
     record = {
         "ts": (generated_ts if generated_ts is not None else datetime.now(UTC)).isoformat(),
         "correlation_id": str(correlation_id or "").strip() or None,
