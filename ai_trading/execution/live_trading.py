@@ -3393,10 +3393,14 @@ class ExecutionEngine:
         Called for a broker-reported terminal state of an order the pending
         store tracks. Any fill marks the chain's reservation filled, so the
         slot is kept for the day. A parent the passive reprice replaced
-        (``paper_sampling_replaced_by``, set when the store is rebuilt from
-        the order-event log) never releases: its replacement carries the same
-        token. Otherwise an unfilled end releases the slot; releasing an
-        already released token changes nothing. Returns whether it released.
+        (``paper_sampling_replaced_by``) never releases: its replacement
+        carries the same token. The reprice sets that mark once the parent's
+        cancel is final, before the replacement's checks (which can run this
+        reconcile) and takes it off, settling the slot itself, if no
+        replacement is sent; a store rebuilt from the order-event log sets it
+        for a parent a planned row names. Otherwise an unfilled end releases
+        the slot; releasing an already released token changes nothing.
+        Returns whether it released.
         """
 
         if not _safe_bool(entry.get("paper_sampling")):
@@ -3469,6 +3473,43 @@ class ExecutionEngine:
                 },
             )
         return released
+
+    def _settle_unreplaced_paper_sampling_parent(
+        self,
+        context: Mapping[str, Any],
+        parent_refs: Iterable[str],
+        *,
+        status: str,
+        filled_qty: int,
+        order_id: str,
+    ) -> None:
+        """End a chain whose cancelled parent got no replacement after all.
+
+        The parent was marked replaced once its cancel was final. With no
+        replacement sent it is the chain's end: the mark comes off any store
+        entry that still holds it, and the slot is settled here, because a
+        reconcile during the replacement's checks may already have seen the
+        marked parent, kept the slot and dropped the entry. A later reconcile
+        of the parent releases nothing more (the token is already released).
+        """
+
+        store = getattr(self, "_pending_orders", None)
+        mutable_store = dict(store) if isinstance(store, Mapping) else {}
+        for ref in parent_refs:
+            parent = mutable_store.get(ref)
+            if isinstance(parent, Mapping):
+                mutable_store[ref] = {
+                    key: value
+                    for key, value in parent.items()
+                    if key != "paper_sampling_replaced_by"
+                }
+        self._pending_orders = mutable_store
+        self._settle_paper_sampling_slot(
+            {key: value for key, value in context.items() if key != "paper_sampling_replaced_by"},
+            status=status,
+            filled_qty=float(filled_qty),
+            order_id=order_id,
+        )
 
     def _resolve_unconfirmed_paper_sampling_child(
         self,
@@ -3844,6 +3885,36 @@ class ExecutionEngine:
                 "action": "filled_during_cancel",
                 "reason": "no_remaining_quantity",
             }
+        # The parent's cancel is final and a replacement is being prepared:
+        # mark it replaced before anything else runs. The replacement's own
+        # checks sync the broker, and that reconcile would otherwise settle
+        # the cancelled parent as the chain's unfilled end and release the
+        # slot the replacement inherits. Every exit below that sends no
+        # replacement ends the chain and settles the slot itself.
+        store = getattr(self, "_pending_orders", None)
+        mutable_store = dict(store) if isinstance(store, Mapping) else {}
+        parent_refs = [
+            ref
+            for ref in (order_id, client_order_id)
+            if ref and isinstance(mutable_store.get(ref), Mapping)
+        ]
+        for ref in parent_refs:
+            mutable_store[ref] = {
+                **mutable_store[ref],
+                "paper_sampling_replaced_by": child_client_order_id,
+            }
+        self._pending_orders = mutable_store
+
+        def _chain_ends(result: dict[str, Any]) -> dict[str, Any]:
+            self._settle_unreplaced_paper_sampling_parent(
+                context,
+                parent_refs,
+                status=status_text,
+                filled_qty=filled_qty,
+                order_id=order_id,
+            )
+            return result
+
         # The parent is cancelled for good; a halt or a limit leaves it so.
         # Nothing is planned or sent, so the unfilled parent ends the chain.
         entry_block = self._paper_sampling_reprice_entry_block(
@@ -3865,13 +3936,13 @@ class ExecutionEngine:
             if gate == "worker_halt":
                 blocked_extra["halt_reason"] = gate_detail
             logger.warning("PAPER_SAMPLING_PASSIVE_REPRICE_BLOCKED", extra=blocked_extra)
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": "replacement_entry_gate_blocked",
                 "gate": gate,
-            }
+            })
         try:
             from ai_trading.core.bot_engine import _resolve_order_quote_basis
 
@@ -3886,19 +3957,19 @@ class ExecutionEngine:
                 "PAPER_SAMPLING_PASSIVE_REPRICE_QUOTE_FAILED",
                 extra={"symbol": symbol, "error": str(exc)},
             )
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": "quote_lookup_failed",
-            }
+            })
         if str(quote_source).strip().lower() != "broker_nbbo":
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": "quote_source_not_broker_nbbo",
-            }
+            })
         quote_decision = validate_passive_reprice_quote(
             side=side or "",
             bid=bid,
@@ -3910,22 +3981,22 @@ class ExecutionEngine:
             max_spread_bps=float(config.get("max_spread_bps") or 0.0),
         )
         if not quote_decision.allowed or quote_decision.limit_price is None:
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": quote_decision.reason,
                 "quote_age_ms": quote_decision.quote_age_ms,
                 "spread_bps": quote_decision.spread_bps,
-            }
+            })
         notional = float(quote_decision.limit_price) * float(remaining_qty)
         if notional > float(config.get("max_notional") or 0.0):
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": "notional_above_sampling_cap",
-            }
+            })
         replacement_payload: dict[str, Any] = {
             "symbol": symbol,
             "side": side,
@@ -3938,13 +4009,13 @@ class ExecutionEngine:
         }
         if not self._pre_execution_order_checks(replacement_payload):
             failure = getattr(self, "_last_pre_execution_order_check_failure", {})
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": "replacement_precheck_failed",
                 "precheck": dict(failure) if isinstance(failure, Mapping) else None,
-            }
+            })
         event_payload = {
             "event": "paper_sampling_passive_reprice_planned",
             "symbol": symbol,
@@ -3982,26 +4053,12 @@ class ExecutionEngine:
                     "replacement_client_order_id": child_client_order_id,
                 },
             )
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": "reprice_plan_not_durable",
-            }
-        # From here the parent is replaced: it never releases the chain's slot.
-        store = getattr(self, "_pending_orders", None)
-        mutable_store = dict(store) if isinstance(store, Mapping) else {}
-        parent_refs = [
-            ref
-            for ref in (order_id, client_order_id)
-            if ref and isinstance(mutable_store.get(ref), Mapping)
-        ]
-        for ref in parent_refs:
-            mutable_store[ref] = {
-                **mutable_store[ref],
-                "paper_sampling_replaced_by": child_client_order_id,
-            }
-        self._pending_orders = mutable_store
+            })
         child_unconfirmed = False
         try:
             replacement = self._submit_order_to_alpaca(replacement_payload)
@@ -4026,18 +4083,12 @@ class ExecutionEngine:
             child_unconfirmed = True
         elif replacement_status in {"skipped", "rejected"}:
             # No replacement exists: the cancelled parent is the chain's end.
-            for ref in parent_refs:
-                self._pending_orders[ref] = {
-                    key: value
-                    for key, value in self._pending_orders[ref].items()
-                    if key != "paper_sampling_replaced_by"
-                }
-            return {
+            return _chain_ends({
                 "action_taken": True,
                 "replaced": False,
                 "action": "cancel",
                 "reason": f"replacement_{replacement_status}",
-            }
+            })
         replacement_order_id = (
             child_client_order_id
             if child_unconfirmed
@@ -4048,6 +4099,8 @@ class ExecutionEngine:
         # zero, so an unconfirmed child needs the full count to release.
         pending_entry.pop("lookup_missing_count", None)
         pending_entry.pop("lookup_missing_at", None)
+        # The parent's replaced mark is the parent's: the child can end the chain.
+        pending_entry.pop("paper_sampling_replaced_by", None)
         pending_entry.update(
             {
                 "status": (

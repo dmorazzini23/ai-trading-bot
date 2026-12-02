@@ -130,9 +130,11 @@ def _assert_blocked_at_the_cancel(
         ("cancel", "replacement_entry_gate_blocked")
     ]
     # The cancelled parent, unfilled and not replaced, ends the chain: the
-    # reconcile's unfilled-terminal rule gives the daily slot back once.
+    # reprice gives the daily slot back once, and the reconcile that later
+    # settles the parent releases nothing more.
     assert g.engine._pending_orders["sampling-order-1"].get("paper_sampling_replaced_by") is None
-    assert _state(g.tmp_path)["count"] == 1
+    assert _state(g.tmp_path)["count"] == 0
+    assert len(_released(caplog)) == 1
     _reconcile(g.engine)
     _reconcile(g.engine)
     assert _state(g.tmp_path)["count"] == 0

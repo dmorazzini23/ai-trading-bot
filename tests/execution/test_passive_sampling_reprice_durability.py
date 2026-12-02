@@ -583,21 +583,22 @@ def test_planned_then_rejected_replacement_releases_once_in_a_normal_run(
     assert broker.lookups == []
 
 
-def test_planned_then_rejected_replacement_before_any_reconcile_holds_the_slot_after_a_restart(
+def test_planned_then_rejected_replacement_before_any_reconcile_releases_once_across_a_restart(
     monkeypatch, sampling_cfg, order_events, tmp_path, caplog
 ):
-    # Pinned safe side: the log names the parent as replaced and holds no
-    # row for the rejected child, so the restarted reconcile keeps the slot
-    # (until the day's state rolls over) rather than release on a guess.
-    broker, _engine_before, _sent = _rejected(monkeypatch, sampling_cfg, order_events)
+    # The rejection ends the chain, so the reprice releases the slot itself.
+    # The log still names the parent as replaced, so the restarted reconcile
+    # keeps (does not release again) what is already released.
     caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+    broker, _engine_before, _sent = _rejected(monkeypatch, sampling_cfg, order_events)
+    assert _state(tmp_path)["count"] == 0
 
     restarted = _session(monkeypatch, broker)
     _reconcile(restarted)
     _reconcile(restarted)
 
-    assert _state(tmp_path)["count"] == 1
-    assert _released(caplog) == []
+    assert _state(tmp_path)["count"] == 0
+    assert [record.order_id for record in _released(caplog)] == [_PARENT]
     assert broker.lookups == []
 
 
@@ -643,3 +644,180 @@ def test_generation_two_chain_keeps_one_slot_across_a_restart_and_releases_once(
     assert state["count"] == 1
     assert [row["reservation_token"] for row in state["reservations"]] == [other_token]
     assert [record.order_id for record in _released(caplog)] == [_CHILD2]
+
+
+# --- The parent settled by a reconcile inside the replacement's own checks --
+#
+# The order check of a live opening syncs the broker, and that sync runs the
+# pending-order reconcile. It found the parent the reprice had just cancelled
+# ("canceled, 0 filled") before the parent was marked replaced and released
+# the chain's slot; a child that then filled marked a token that no longer
+# existed, so the day's sampling counts missed it.
+
+
+def _checks_reconcile(engine: Any, *, passes: bool = True) -> list[int]:
+    """Make the replacement's order check run the reconcile, as the real one does."""
+
+    calls: list[int] = []
+
+    def _check(_payload: Any) -> bool:
+        calls.append(len(engine._pending_orders))
+        _reconcile(engine)
+        return passes
+
+    engine._pre_execution_order_checks = _check
+    return calls
+
+
+def _accepting(engine: Any, sent: list[dict[str, Any]]) -> None:
+    ids = {_CHILD_CLIENT: _CHILD, _CHILD2_CLIENT: _CHILD2}
+
+    def _submit(payload: dict[str, Any]) -> dict[str, Any]:
+        sent.append(dict(payload))
+        return {
+            "id": ids[payload["client_order_id"]],
+            "client_order_id": payload["client_order_id"],
+            "status": "accepted",
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": payload["quantity"],
+        }
+
+    engine._submit_order_to_alpaca = _submit
+
+
+def _chain(
+    monkeypatch, sampling_cfg
+) -> tuple[_LookupBroker, Any, list[dict[str, Any]], list[int]]:
+    token = _reserve(sampling_cfg)
+    broker = _LookupBroker()
+    engine = _session(monkeypatch, broker)
+    _submit_parent(engine, token)
+    sent: list[dict[str, Any]] = []
+    _accepting(engine, sent)
+    return broker, engine, sent, _checks_reconcile(engine)
+
+
+def test_child_that_fills_after_the_checks_settled_the_parent_keeps_the_slot(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    broker, engine, sent, checks = _chain(monkeypatch, sampling_cfg)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    assert _reprice(engine, broker)["replaced"] is True
+
+    # The reconcile ran with the cancelled parent in the store.
+    assert checks == [1]
+    assert len(sent) == 1
+    assert list(engine._pending_orders) == [_CHILD]
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+
+    broker.orders[_CHILD] = (OrderStatus.FILLED, "2")
+    _reconcile(engine)
+    _reconcile(engine)
+
+    state = _state(tmp_path)
+    assert state["count"] == 1
+    assert state["reservations"][0]["filled"] is True
+    assert _released(caplog) == []
+
+    # A restart rebuilds the chain from the log and keeps the slot.
+    _reconcile(_session(monkeypatch, broker))
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+
+
+def test_chain_whose_checks_settled_each_parent_releases_once_at_its_unfilled_end(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    other_token = _reserve(sampling_cfg)
+    broker, engine, sent, checks = _chain(monkeypatch, sampling_cfg)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    assert _reprice(engine, broker, generation=1)["replaced"] is True
+    broker.orders[_CHILD] = (OrderStatus.NEW, "0")
+    _reconcile(engine)
+    assert _state(tmp_path)["count"] == 2
+    assert _reprice(engine, broker, generation=2)["replaced"] is True
+    broker.orders[_CHILD2] = (OrderStatus.NEW, "0")
+    _reconcile(engine)
+
+    # Never released while a child is working.
+    assert checks == [1, 1]
+    assert [payload["client_order_id"] for payload in sent] == [_CHILD_CLIENT, _CHILD2_CLIENT]
+    assert list(engine._pending_orders) == [_CHILD2]
+    assert _state(tmp_path)["count"] == 2
+    assert _released(caplog) == []
+
+    # The last child is cancelled unfilled (the retry limit): released once.
+    broker.orders[_CHILD2] = (OrderStatus.CANCELED, "0")
+    _reconcile(engine)
+    _reconcile(engine)
+    _reconcile(_session(monkeypatch, broker))
+
+    state = _state(tmp_path)
+    assert state["count"] == 1
+    assert [row["reservation_token"] for row in state["reservations"]] == [other_token]
+    assert [record.order_id for record in _released(caplog)] == [_CHILD2]
+
+
+def test_unknown_submit_after_the_checks_settled_the_parent_keeps_the_slot_until_not_found(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog
+):
+    monkeypatch.setenv("AI_TRADING_PENDING_RECONCILE_FRESH_LOOKUP_GRACE_SEC", "0")
+    broker, engine, sent, checks = _chain(monkeypatch, sampling_cfg)
+    _submit_raises(engine, sent)
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    outcome = _reprice(engine, broker)
+
+    assert outcome["reason"] == "replacement_submit_failed"
+    assert checks == [1]
+    assert len(sent) == 1
+    # The broker may hold the replacement: the slot is kept.
+    assert _state(tmp_path)["count"] == 1
+    assert _released(caplog) == []
+
+    broker.lookup = _not_found()
+    _reconcile(engine)
+    _reconcile(engine)
+    _reconcile(engine)
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.client_order_id for record in _released(caplog)] == [_CHILD_CLIENT]
+
+
+@pytest.mark.parametrize("ending", ["check_failed", "rejected", "entry_gate_blocked"])
+def test_cancelled_parent_with_no_replacement_releases_the_slot_once(
+    monkeypatch, sampling_cfg, order_events, tmp_path, caplog, ending
+):
+    broker, engine, sent, checks = _chain(monkeypatch, sampling_cfg)
+    expected_reason = {
+        "check_failed": "replacement_precheck_failed",
+        "rejected": "replacement_rejected",
+        "entry_gate_blocked": "replacement_entry_gate_blocked",
+    }[ending]
+    if ending == "check_failed":
+        checks = _checks_reconcile(engine, passes=False)
+    elif ending == "rejected":
+        engine._submit_order_to_alpaca = lambda payload: (
+            sent.append(dict(payload))
+            or {"id": _CHILD, "client_order_id": _CHILD_CLIENT, "status": "rejected"}
+        )
+    else:
+        engine._worker_halt_this_cycle = (True, "halted")
+    caplog.set_level(logging.INFO, logger="ai_trading.execution.live_trading")
+
+    outcome = _reprice(engine, broker)
+
+    assert outcome["replaced"] is False
+    assert outcome["reason"] == expected_reason
+    assert len(sent) == (1 if ending == "rejected" else 0)
+    assert checks == ([] if ending == "entry_gate_blocked" else [1])
+    _reconcile(engine)
+    _reconcile(engine)
+    _reconcile(_session(monkeypatch, broker))
+
+    assert _state(tmp_path)["count"] == 0
+    assert [record.order_id for record in _released(caplog)] == [_PARENT]
