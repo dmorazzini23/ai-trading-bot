@@ -590,6 +590,8 @@ class _ClockedTradingClient(_DummyTradingClient):
         from datetime import UTC, datetime
 
         self.called_at.append(datetime.now(UTC))
+        if self._engine is not None:
+            self.slot_at_call = getattr(self._engine, "_last_broker_send", None)
         if self._engine is not None and self._overwrite_with is not None:
             # Another order's send landing in between (e.g. another thread).
             self._engine._last_broker_send = self._overwrite_with
@@ -612,7 +614,8 @@ def test_submit_order_records_local_clock_just_before_broker_call(monkeypatch):
     from datetime import UTC, datetime
 
     engine = _make_engine(monkeypatch, response=None)
-    engine.trading_client = _ClockedTradingClient(_accepted_response("send-cid-1"))
+    engine.trading_client = _ClockedTradingClient(_accepted_response("send-cid-1"), engine=engine)
+    engine._last_broker_send = None
     before = datetime.now(UTC)
 
     engine._submit_order_to_alpaca(
@@ -629,6 +632,9 @@ def test_submit_order_records_local_clock_just_before_broker_call(monkeypatch):
 
     client_order_id, sent_at = engine._last_broker_send
     assert client_order_id == "send-cid-1"
+    # Stamped before the broker call was made (the test clock is frozen, so
+    # the time comparison alone cannot show the order).
+    assert engine.trading_client.slot_at_call == (client_order_id, sent_at)
     assert before <= sent_at <= engine.trading_client.called_at[-1]
     submitted = engine.trading_client.submitted[-1]
     # The request itself carries nothing new.
@@ -689,3 +695,82 @@ def test_execute_order_result_has_no_broker_send_time_without_broker_call(monkey
 
     assert result is not None
     assert result.broker_submit_ts is None
+
+
+def test_execute_order_ignores_stale_stamp_for_same_client_order_id(monkeypatch):
+    from datetime import UTC, datetime
+
+    engine = _make_engine(monkeypatch, response=None)
+    # Left over from an earlier send of this same client order id.
+    engine._last_broker_send = ("stale-cid-1", datetime(2026, 1, 2, tzinfo=UTC))
+    monkeypatch.setattr(
+        engine,
+        "_submit_order_to_alpaca",
+        lambda order_data: {**_accepted_response(order_data.get("client_order_id"))},
+    )
+
+    result = engine.execute_order(
+        "AAPL", "buy", 7, order_type="limit", limit_price=99.5, client_order_id="stale-cid-1"
+    )
+
+    assert result is not None
+    assert result.broker_submit_ts is None
+
+
+def test_failover_send_restamps_broker_send_time(monkeypatch, tmp_path):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from ai_trading.execution import live_trading as lt
+
+    engine = _make_engine(monkeypatch, response=None)
+    seen: dict[str, object] = {}
+
+    # The test clock is frozen, so the primary attempt's stamp is moved back
+    # to tell it apart from the failover send's.
+    primary_sent_at = datetime.now(UTC) - timedelta(seconds=5)
+
+    class _RateLimitedClient(_DummyTradingClient):
+        def submit_order(self, *, order_data):
+            seen["primary_stamp"] = engine._last_broker_send
+            engine._last_broker_send = (order_data.client_order_id, primary_sent_at)
+            # Not ambiguous (no timeout or 5xx), so the failover path runs.
+            raise lt.APIError(
+                json.dumps({"code": 42910000, "message": "too many requests"}),
+                status_code=429,
+            )
+
+    class _FailoverAdapter:
+        provider = "paper"
+
+        def submit_order(self, order_data):
+            seen["failover_called_at"] = datetime.now(UTC)
+            return {"id": "paper-1", "status": "accepted", "client_order_id": order_data.get("client_order_id")}
+
+    engine.trading_client = _RateLimitedClient(None)
+    monkeypatch.setenv("AI_TRADING_BROKER_FAILOVER_ENABLED", "1")
+    monkeypatch.setenv("AI_TRADING_BROKER_FAILOVER_PROVIDER", "paper")
+    monkeypatch.setenv("AI_TRADING_BROKER_RESILIENCE_PLAYBOOK_PATH", str(tmp_path / "playbook.jsonl"))
+    monkeypatch.setattr(lt, "build_broker_adapter", lambda **_kwargs: _FailoverAdapter())
+    monkeypatch.setattr(engine, "_failover_post_submit_reconcile", lambda **_kwargs: {})
+
+    response = engine._submit_order_to_alpaca(
+        {
+            "symbol": "AAPL",
+            "side": "buy",
+            "quantity": 7,
+            "type": "limit",
+            "limit_price": 99.5,
+            "time_in_force": "day",
+            "client_order_id": "failover-cid-1",
+        }
+    )
+
+    assert response["failover"] is True
+    # The primary attempt was stamped before its broker call ...
+    assert seen["primary_stamp"][0] == "failover-cid-1"
+    # ... and the failover send replaces that stamp with its own time.
+    client_order_id, sent_at = engine._last_broker_send
+    assert client_order_id == "failover-cid-1"
+    assert sent_at != primary_sent_at
+    assert sent_at == seen["failover_called_at"]

@@ -559,6 +559,9 @@ def _limit_quote_position(
 ) -> str:
     """Describe where an order's limit sits against the quote, for logs only.
 
+    The label describes the limit at the time of the log record that carries
+    it. Later routing, execution policy and far-touch steps can still change
+    the limit or the order type, so it is not necessarily the price sent.
     ``market`` when the order type sends no limit; ``no_limit`` for a limit
     order with no limit price; ``no_quote`` when there is no positive bid and
     ask; ``locked_or_crossed_quote`` when the ask is not above the bid.
@@ -19179,6 +19182,12 @@ class ExecutionEngine:
                     },
                 )
                 continue
+            # This send, not the failed primary call, is the order's broker
+            # send time; execute_order reads it back by client order id.
+            self._last_broker_send = (
+                str(payload.get("client_order_id") or "").strip(),
+                datetime.now(UTC),
+            )
             try:
                 response = submit(payload)
             except LIVE_TRADING_FALLBACK_EXC as exc:
@@ -22265,7 +22274,9 @@ class ExecutionEngine:
                 slippage_basis = "synthetic_quote"
 
         def _emit_quote_block_log(gate: str, extra: Mapping[str, Any] | None = None) -> None:
-            # limit_basis: where the limit sits against the quote;
+            # limit_basis: where the limit sits against the quote at this
+            # record, before routing, policy and far-touch steps that can still
+            # change the limit or order type (not necessarily the price sent);
             # basis_reference: the price the degraded-feed widening starts from.
             payload = {
                 "gap_ratio": gap_ratio_value,
@@ -22513,6 +22524,7 @@ class ExecutionEngine:
                     "provider": provider_for_log,
                     "type": quote_type,
                     "age_ms": age_ms_log,
+                    # The limit at this record (no order is sent on this path).
                     "basis": _limit_quote_position(
                         order_type_normalized,
                         resolved_limit_price if resolved_limit_price is not None else price_for_limit,
@@ -22586,8 +22598,10 @@ class ExecutionEngine:
                 "provider": provider_for_log,
                 "type": quote_type,
                 "age_ms": age_ms_log,
-                # Where this record's limit sits against the quote; the
-                # widening reference price is labelled basis_reference.
+                # Where this record's limit sits against the quote. Routing,
+                # policy and far-touch steps after this record can still change
+                # the limit or order type, so it is not necessarily the price
+                # sent. The widening reference price is basis_reference.
                 "basis": _limit_quote_position(
                     order_type_normalized,
                     resolved_limit_price if resolved_limit_price is not None else price_for_limit,
