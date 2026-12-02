@@ -526,3 +526,149 @@ def test_execute_order_logs_real_order_id(monkeypatch, caplog) -> None:
     )
     assert exec_record is not None
     assert getattr(exec_record, "order_id", None) == "test-order"
+
+
+@pytest.mark.parametrize(
+    ("order_type", "limit_price", "bid", "ask", "expected"),
+    [
+        ("limit", 351.38, 351.38, 351.72, "at_bid"),
+        ("limit", 351.72, 351.38, 351.72, "at_ask"),
+        ("limit", 351.55, 351.38, 351.72, "inside_spread"),
+        ("limit", 351.30, 351.38, 351.72, "below_bid"),
+        ("limit", 351.80, 351.38, 351.72, "above_ask"),
+        ("stop_limit", 351.38, 351.38, 351.72, "at_bid"),
+        ("market", 351.72, 351.38, 351.72, "market"),
+        ("limit", None, 351.38, 351.72, "no_limit"),
+        ("limit", 351.38, None, 351.72, "no_quote"),
+        ("limit", 351.38, 0.0, 351.72, "no_quote"),
+        ("limit", 351.38, 351.72, 351.38, "locked_or_crossed_quote"),
+        ("limit", 351.38, 351.38, 351.38, "locked_or_crossed_quote"),
+    ],
+)
+def test_limit_quote_position_labels(
+    order_type: str,
+    limit_price: float | None,
+    bid: float | None,
+    ask: float | None,
+    expected: str,
+) -> None:
+    assert live_trading._limit_quote_position(order_type, limit_price, bid, ask) == expected
+
+
+def test_limit_quote_position_tolerates_float_noise_at_the_touch() -> None:
+    assert live_trading._limit_quote_position("limit", 351.38 + 1e-9, 351.38, 351.72) == "at_bid"
+
+
+@pytest.mark.parametrize(
+    ("side", "limit_price", "expected_basis", "expected_reference"),
+    [
+        ("buy", 99.9, "at_bid", "ask"),
+        ("sell", 100.1, "at_ask", "bid"),
+    ],
+)
+def test_limit_basis_log_describes_the_limit_against_the_quote(
+    monkeypatch,
+    caplog,
+    side: str,
+    limit_price: float,
+    expected_basis: str,
+    expected_reference: str,
+) -> None:
+    """A passive limit at the near touch is logged as such, not as the far touch."""
+
+    engine = DummyLiveEngine()
+    config = SimpleNamespace(
+        min_quote_freshness_ms=1500,
+        degraded_feed_mode="widen",
+        degraded_feed_limit_widen_bps=12,
+        execution_require_realtime_nbbo=False,
+    )
+    _patch_config_getter(monkeypatch, config)
+    monkeypatch.setattr(live_trading.provider_monitor, "is_disabled", lambda *_a, **_k: False)
+    monkeypatch.setattr(engine, "_broker_lock_suppressed", lambda **_: False)
+    caplog.set_level(logging.INFO)
+
+    result = engine.execute_order(
+        "AAPL",
+        side,
+        2,
+        order_type="limit",
+        limit_price=limit_price,
+        quote={
+            "bid": 99.9,
+            "ask": 100.1,
+            "ts": datetime.now(UTC),
+            "synthetic": False,
+            "provider": "alpaca",
+        },
+    )
+
+    assert result is not None
+    limit_record = next(rec for rec in caplog.records if rec.msg == "LIMIT_BASIS")
+    assert limit_record.degraded is False
+    assert limit_record.basis == expected_basis
+    assert limit_record.basis_reference == expected_reference
+    # The label describes the limit in the same record. Later routing may
+    # still move the limit sent; LIMIT_BASIS is logged before routing.
+    assert limit_record.limit == pytest.approx(limit_price)
+
+
+def test_widened_limit_basis_log_reports_through_the_far_touch(monkeypatch, caplog) -> None:
+    engine = DummyLiveEngine()
+    config = SimpleNamespace(
+        min_quote_freshness_ms=1500,
+        degraded_feed_mode="widen",
+        degraded_feed_limit_widen_bps=12,
+        execution_require_realtime_nbbo=False,
+    )
+    _patch_config_getter(monkeypatch, config)
+    monkeypatch.setattr(engine, "_broker_lock_suppressed", lambda **_: False)
+    caplog.set_level(logging.INFO)
+
+    result = engine.execute_order(
+        "AAPL",
+        "buy",
+        10,
+        order_type="limit",
+        limit_price=100.0,
+        quote={"bid": 99.0, "ask": 101.0},
+    )
+
+    assert result is not None
+    limit_record = next(rec for rec in caplog.records if rec.msg == "LIMIT_BASIS")
+    assert limit_record.widen_bps == 12
+    assert limit_record.limit == pytest.approx(101.0 * 1.0012)
+    assert limit_record.basis == "above_ask"
+    assert limit_record.basis_reference == "ask"
+
+
+def test_quote_block_log_describes_the_limit_against_the_quote(monkeypatch, caplog) -> None:
+    engine = DummyLiveEngine()
+    config = SimpleNamespace(
+        min_quote_freshness_ms=1500,
+        degraded_feed_mode="block",
+        degraded_feed_limit_widen_bps=8,
+        execution_require_realtime_nbbo=False,
+    )
+    _patch_config_getter(monkeypatch, config)
+    monkeypatch.setattr(engine, "_broker_lock_suppressed", lambda **_: False)
+    caplog.set_level(logging.INFO)
+
+    result = engine.execute_order(
+        "AAPL",
+        "buy",
+        10,
+        order_type="limit",
+        limit_price=100.0,
+        quote=_quote_payload(),
+        annotations={"price_source": "backup"},
+    )
+
+    assert result is None
+    block_record = next(
+        rec for rec in caplog.records if rec.msg == "ENTRY_BLOCKED_BY_QUOTE_QUALITY"
+    )
+    assert block_record.limit_basis == "inside_spread"
+    assert block_record.basis_reference == "ask"
+    limit_record = next(rec for rec in caplog.records if rec.msg == "LIMIT_BASIS")
+    assert limit_record.basis == "inside_spread"

@@ -548,6 +548,50 @@ def _log_quote_entry_block(symbol: str, gate: str, extra: Mapping[str, Any] | No
     logger.warning("ENTRY_BLOCKED_BY_QUOTE_QUALITY", extra=payload)
 
 
+_LIMIT_QUOTE_PRICE_TOLERANCE = 1e-6
+
+
+def _limit_quote_position(
+    order_type: Any,
+    limit_price: Any,
+    bid: Any,
+    ask: Any,
+) -> str:
+    """Describe where an order's limit sits against the quote, for logs only.
+
+    ``market`` when the order type sends no limit; ``no_limit`` for a limit
+    order with no limit price; ``no_quote`` when there is no positive bid and
+    ask; ``locked_or_crossed_quote`` when the ask is not above the bid.
+    Otherwise ``below_bid``, ``at_bid``, ``inside_spread``, ``at_ask`` or
+    ``above_ask``, worded the same for both sides: a buy ``above_ask`` or a
+    sell ``below_bid`` is through the far touch.
+    """
+
+    if str(order_type or "").strip().lower() not in {"limit", "stop_limit"}:
+        return "market"
+    values: list[float | None] = []
+    for raw in (limit_price, bid, ask):
+        number = _safe_float(raw)
+        values.append(number if number is not None and math.isfinite(number) else None)
+    limit_value, bid_value, ask_value = values
+    if limit_value is None or limit_value <= 0.0:
+        return "no_limit"
+    if bid_value is None or ask_value is None or bid_value <= 0.0 or ask_value <= 0.0:
+        return "no_quote"
+    if ask_value <= bid_value:
+        return "locked_or_crossed_quote"
+    tolerance = _LIMIT_QUOTE_PRICE_TOLERANCE
+    if math.isclose(limit_value, bid_value, rel_tol=0.0, abs_tol=tolerance):
+        return "at_bid"
+    if math.isclose(limit_value, ask_value, rel_tol=0.0, abs_tol=tolerance):
+        return "at_ask"
+    if limit_value < bid_value:
+        return "below_bid"
+    if limit_value > ask_value:
+        return "above_ask"
+    return "inside_spread"
+
+
 def _broker_kwargs_for_route(route: str, extra: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return broker-safe keyword arguments for *route* without diagnostics."""
 
@@ -22219,11 +22263,19 @@ class ExecutionEngine:
                 slippage_basis = "synthetic_quote"
 
         def _emit_quote_block_log(gate: str, extra: Mapping[str, Any] | None = None) -> None:
+            # limit_basis: where the limit sits against the quote;
+            # basis_reference: the price the degraded-feed widening starts from.
             payload = {
                 "gap_ratio": gap_ratio_value,
                 "quote_timestamp_present": quote_timestamp_present,
                 "slippage_basis": slippage_basis,
-                "limit_basis": basis_label,
+                "limit_basis": _limit_quote_position(
+                    order_type_normalized,
+                    resolved_limit_price if resolved_limit_price is not None else price_for_limit,
+                    bid_val,
+                    ask_val,
+                ),
+                "basis_reference": basis_label,
             }
             if extra:
                 payload.update(extra)
@@ -22459,7 +22511,13 @@ class ExecutionEngine:
                     "provider": provider_for_log,
                     "type": quote_type,
                     "age_ms": age_ms_log,
-                    "basis": basis_label,
+                    "basis": _limit_quote_position(
+                        order_type_normalized,
+                        resolved_limit_price if resolved_limit_price is not None else price_for_limit,
+                        bid_val,
+                        ask_val,
+                    ),
+                    "basis_reference": basis_label,
                     "limit": None if limit_for_log is None else round(float(limit_for_log), 6),
                     "degraded": True,
                     "mode": degraded_mode,
@@ -22526,7 +22584,15 @@ class ExecutionEngine:
                 "provider": provider_for_log,
                 "type": quote_type,
                 "age_ms": age_ms_log,
-                "basis": basis_label,
+                # Where this record's limit sits against the quote; the
+                # widening reference price is labelled basis_reference.
+                "basis": _limit_quote_position(
+                    order_type_normalized,
+                    resolved_limit_price if resolved_limit_price is not None else price_for_limit,
+                    bid_val,
+                    ask_val,
+                ),
+                "basis_reference": basis_label,
                 "limit": None if limit_for_log is None else round(float(limit_for_log), 6),
                 "degraded": bool(degrade_active),
                 "mode": degraded_mode,
