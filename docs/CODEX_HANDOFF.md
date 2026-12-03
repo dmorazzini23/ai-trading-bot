@@ -1,6 +1,51 @@
 # Current handoff
 
-## December 1 (evening): recording fixes and passive sampling deployed (`3f15d2191`) (start here)
+## December 2 (evening): sampling-slot fix, limit-position label and broker-send time deployed (`cd85bc329`) (start here)
+
+- **Running bot:** `cd85bc329` since 23:58 UTC December 2 (after the close,
+  flat at deploy), owner-approved. `main` = `origin/main` = the same commit
+  plus this handoff note. Config hash unchanged (`043df350…`). Full suite on
+  `cd85bc329`: 7,194 passed, 2 skipped; release check passes both phases.
+  First four minutes: no restarts, health `healthy`, no errors, mode
+  `paper_rule_sampling`.
+  Rollback: stop, `git checkout --detach 3f15d2191`, restore
+  `runtime/release_spec.3f15d2191.bak.json`, start.
+- **December 2 session review (first passive session, on `3f15d2191`):** no
+  errors or stalls, 246 cycles, 17 orders, flat at the close. Entries went
+  out at the bid; eight re-post actions (six re-posts, two retry-limit
+  cancels), no failed or blocked re-posts, no far-touch clamps.
+- **Defect found in that session and fixed here:** the sampling slot was
+  released when a parent bid was cancelled for its re-post, because the
+  re-post's own order check syncs the broker and that reconcile settled the
+  cancelled parent as the chain's unfilled end. A child's fill then marked a
+  token that no longer existed, so the day counted 4 filled entries when 6
+  filled (the two missing were chains filled through `-pr1`). Now the parent
+  is marked replaced as soon as its cancel is final; every exit before the
+  re-post is sent (gate, quote, notional, order check, plan not durable, or
+  an exception) settles the slot in one `finally`; a chain ended that way
+  also loses its `cancel_requested` phase so the next timeout pass cannot
+  re-post it on a released token. December 2's state file was not
+  corrected; counts restart each day.
+- **Also new:** `LIMIT_BASIS` `basis` now says where the limit sits against
+  the quote (`at_bid`, `inside_spread`, `at_ask`, …) for the limit at that
+  log record, with the old value kept as `basis_reference`. TCA `submit_ts`
+  is the time taken immediately before the broker call
+  (`submit_ts_source` = `engine_broker_send`), with the old earlier time kept
+  as `submit_attempt_ts`; rows without a broker-send time say
+  `submit_path_entry`. `fill_latency_ms` still runs from `cycle_ts`.
+- **Check on December 3:** state-file filled count equals filled entries,
+  including any chain filled through `-pr1`; `PAPER_SAMPLING_SLOT_KEPT` for
+  re-posted parents and one `PAPER_SAMPLING_SLOT_RELEASED` per chain that
+  ends unfilled; a new TCA row's `benchmark.submit_ts` within about a second
+  of its `ALPACA_ORDER_SUBMIT_ATTEMPT`.
+- **Left alone:** an exception after the re-post's submit has started keeps
+  the slot (a child may exist); the broker-failover route looks unreachable
+  for real `alpaca-py` errors (not verified; failover is off).
+- **Next:** `claude/entry-timing` (`b97e41912`, based on `3f15d2191`) stays
+  held until the slot fix has had one clean session; it then needs a rebase
+  onto this commit and a fresh suite. Not merged.
+
+## December 1 (evening): recording fixes and passive sampling deployed (`3f15d2191`)
 
 - **Running bot:** `3f15d2191` since 23:33 UTC December 1 (after the close,
   flat at deploy), owner-approved. `main` = `origin/main` = the same commit.
