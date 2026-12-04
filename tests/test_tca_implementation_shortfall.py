@@ -960,8 +960,118 @@ def test_reprice_child_fill_resolves_root_order_row(
     assert resolved["filled_by_order_id"] == "broker-child"
     assert resolved["fill_identity_basis"] == "passive_reprice_root"
     assert resolved["paper_sampling_reservation_root"] == "f39b6cabe6f70842"
+    assert resolved["passive_reprice_count"] == int(child_client_id.rsplit("-pr", 1)[1])
     # The same child fill seen again (backfill) is not applied twice.
     assert reconcile_pending_tca_with_fill(str(path), **kwargs) == (False, "already_resolved")
+
+
+def _dec4_root_pending_row() -> dict[str, object]:
+    # December 4 AAPL sample: root sent 15:26:01, cancelled, re-posted as -pr1.
+    return {
+        "ts": "2026-12-04T15:26:01.541828+00:00",
+        "client_order_id": "fe3b3e29da28894d",
+        "order_id": "broker-root",
+        "broker_order_id": "broker-root",
+        "correlation_id": "opp-dec4",
+        "symbol": "AAPL",
+        "side": "buy",
+        "decision_price": 347.36,
+        "arrival_price": 347.36,
+        "qty": 1.0,
+        "pending_event": True,
+        "benchmark": {
+            "mid_at_arrival": 347.32,
+            "bid_at_arrival": 347.28,
+            "ask_at_arrival": 347.36,
+            "cycle_ts": "2026-12-04T15:25:39.154133+00:00",
+            "submit_ts": "2026-12-04T15:26:01.233895+00:00",
+            "submit_ts_source": "engine_broker_send",
+        },
+    }
+
+
+def _dec4_child_fill(path: Path, fill_row: dict[str, object] | None) -> dict[str, object]:
+    path.write_text(json.dumps(_dec4_root_pending_row()) + "\n", encoding="utf-8")
+    result = reconcile_pending_tca_with_fill(
+        str(path),
+        client_order_id="fe3b3e29da28894d-pr1",
+        order_id="broker-child",
+        correlation_id="opp-dec4",
+        symbol="AAPL",
+        side="buy",
+        fill_price=347.68,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=datetime(2026, 12, 4, 15, 27, 38, 722475, tzinfo=UTC),
+        source="broker_reconcile",
+        root_client_order_id="fe3b3e29da28894d",
+        reprice_root_of=_reprice_root_of,
+        fill_row=fill_row,
+    )
+    assert result == (True, "reconciled")
+    return json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+
+
+def test_reprice_child_fill_records_the_filling_orders_own_send(tmp_path: Path) -> None:
+    resolved = _dec4_child_fill(
+        tmp_path / "tca_records.jsonl",
+        {
+            "client_order_id": "fe3b3e29da28894d-pr1",
+            "paper_sampling_child_submit_ts": "2026-12-04T15:27:35.680000+00:00",
+            "paper_sampling_child_limit_price": 347.69,
+            "paper_sampling_child_bid": 347.69,
+            "paper_sampling_child_ask": 347.74,
+        },
+    )
+
+    assert resolved["filled_by_client_order_id"] == "fe3b3e29da28894d-pr1"
+    assert resolved["passive_reprice_count"] == 1
+    assert resolved["filled_by_submit_ts"] == "2026-12-04T15:27:35.680000+00:00"
+    assert resolved["filled_by_submit_to_fill_ms"] == 3042
+    assert resolved["filled_by_limit_price"] == 347.69
+    assert resolved["filled_by_bid_at_submit"] == 347.69
+    assert resolved["filled_by_ask_at_submit"] == 347.74
+    # Bought below the re-post's quoted mid: no spread paid by the child.
+    assert resolved["filled_by_spread_paid_bps"] == 0.0
+    # The chain's own measures keep their meaning: root send, root arrival
+    # quote, cycle-clock latency.
+    assert resolved["benchmark"]["submit_ts"] == "2026-12-04T15:26:01.233895+00:00"
+    assert resolved["fill_latency_ms"] == 119568
+    assert resolved["is_bps"] == pytest.approx(9.212344541685662)
+    assert resolved["spread_paid_bps"] == pytest.approx(10.365081193136406)
+
+
+def test_reprice_child_fill_without_send_facts_writes_only_the_count(tmp_path: Path) -> None:
+    resolved = _dec4_child_fill(tmp_path / "tca_records.jsonl", None)
+
+    assert resolved["passive_reprice_count"] == 1
+    assert not [key for key in resolved if key.startswith("filled_by_") and key not in {
+        "filled_by_client_order_id",
+        "filled_by_order_id",
+    }]
+
+
+def test_direct_fill_never_gets_reprice_child_fields(tmp_path: Path) -> None:
+    path = tmp_path / "tca_records.jsonl"
+    path.write_text(json.dumps(_dec4_root_pending_row()) + "\n", encoding="utf-8")
+
+    assert reconcile_pending_tca_with_fill(
+        str(path),
+        client_order_id="fe3b3e29da28894d",
+        order_id="broker-root",
+        symbol="AAPL",
+        side="buy",
+        fill_price=347.3,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=datetime(2026, 12, 4, 15, 26, 30, tzinfo=UTC),
+        reprice_root_of=_reprice_root_of,
+        fill_row={"paper_sampling_child_limit_price": 347.69},
+    ) == (True, "reconciled")
+
+    resolved = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    assert "passive_reprice_count" not in resolved
+    assert not [key for key in resolved if key.startswith("filled_by_")]
 
 
 @pytest.mark.parametrize(

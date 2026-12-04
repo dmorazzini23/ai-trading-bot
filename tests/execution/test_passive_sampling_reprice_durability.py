@@ -879,3 +879,94 @@ def test_recovered_deterministic_child_does_not_inherit_a_replaced_mark(
     assert outcome["action"] == "passive_reprice_recovered"
     assert list(engine._pending_orders) == [_CHILD]
     assert "paper_sampling_replaced_by" not in engine._pending_orders[_CHILD]
+
+
+# --- A re-post's own send facts reach its fill record ------------------------
+#
+# December 4: an AAPL bid was cancelled and re-posted as ``-pr1``, which filled.
+# The chain's TCA row is the root's, so the child's own broker send time,
+# limit and quote must travel with the child to its fill record.
+
+_CHILD_SEND_KEYS = (
+    "paper_sampling_child_submit_ts",
+    "paper_sampling_child_limit_price",
+    "paper_sampling_child_bid",
+    "paper_sampling_child_ask",
+)
+
+
+def _sending(engine: Any, sent: list[dict[str, Any]], send_times: dict[str, Any]) -> None:
+    """Accept like ``_accepting`` and read the send clock as the real submit does."""
+
+    _accepting(engine, sent)
+    accept = engine._submit_order_to_alpaca
+
+    def _submit(payload: dict[str, Any]) -> dict[str, Any]:
+        client_order_id = payload["client_order_id"]
+        if client_order_id in send_times:
+            engine._last_broker_send = (client_order_id, send_times[client_order_id])
+        return accept(payload)
+
+    engine._submit_order_to_alpaca = _submit
+
+
+def test_child_records_its_own_send_and_its_fill_record_carries_it(
+    monkeypatch, sampling_cfg, order_events
+):
+    from datetime import UTC, datetime
+
+    broker, engine, sent, _checks = _chain(monkeypatch, sampling_cfg)
+    sent_at = datetime(2026, 12, 4, 15, 27, 35, 680000, tzinfo=UTC)
+    _sending(engine, sent, {_CHILD_CLIENT: sent_at})
+    fill_events: list[dict[str, Any]] = []
+    engine._record_runtime_fill_event = lambda payload: fill_events.append(dict(payload))
+    tca_fill_rows: list[Any] = []
+    engine._reconcile_pending_tca_from_fill = lambda **kwargs: tca_fill_rows.append(
+        kwargs.get("fill_row")
+    )
+
+    assert _reprice(engine, broker)["replaced"] is True
+
+    planned = [
+        json.loads(line)
+        for line in order_events.read_text().splitlines()
+        if json.loads(line)["event"] == "paper_sampling_passive_reprice_planned"
+    ][-1]
+    child = engine._pending_orders[_CHILD]
+    assert child["paper_sampling_child_submit_ts"] == sent_at.isoformat()
+    assert child["paper_sampling_child_limit_price"] == planned["limit_price"]
+    assert child["paper_sampling_child_bid"] == planned["decision_bid"]
+    assert child["paper_sampling_child_ask"] == planned["decision_ask"]
+    # Recording only: the order sent is unchanged.
+    assert sent[0]["limit_price"] == planned["limit_price"]
+
+    broker.orders[_CHILD] = (OrderStatus.FILLED, "2")
+    broker.avg_price[_CHILD] = "99.95"
+    _reconcile(engine)
+
+    assert [row["client_order_id"] for row in fill_events] == [_CHILD_CLIENT]
+    for key in _CHILD_SEND_KEYS:
+        assert fill_events[0][key] == child[key]
+    assert len(tca_fill_rows) == 1
+    assert {key: tca_fill_rows[0][key] for key in _CHILD_SEND_KEYS} == {
+        key: child[key] for key in _CHILD_SEND_KEYS
+    }
+
+
+def test_second_repost_never_inherits_the_first_childs_send_facts(
+    monkeypatch, sampling_cfg, order_events
+):
+    from datetime import UTC, datetime
+
+    broker, engine, sent, _checks = _chain(monkeypatch, sampling_cfg)
+    # Only the first child's send clock is seen; the second's is not.
+    _sending(engine, sent, {_CHILD_CLIENT: datetime(2026, 12, 4, 15, 27, 35, tzinfo=UTC)})
+
+    assert _reprice(engine, broker, generation=1)["replaced"] is True
+    broker.orders[_CHILD] = (OrderStatus.NEW, "0")
+    _reconcile(engine)
+    assert _reprice(engine, broker, generation=2)["replaced"] is True
+
+    second = engine._pending_orders[_CHILD2]
+    assert "paper_sampling_child_submit_ts" not in second
+    assert second["paper_sampling_child_limit_price"] == sent[1]["limit_price"]

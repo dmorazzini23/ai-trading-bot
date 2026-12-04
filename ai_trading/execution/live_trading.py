@@ -1044,6 +1044,14 @@ _ORDER_STATUS_RANK: dict[str, int] = {
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "rejected", "canceled", "cancelled", "expired", "done_for_day"}
 )
+# A passive reprice child's own send facts, kept on its pending entry and
+# copied to its fill record so the chain's TCA row can name them.
+_PAPER_SAMPLING_CHILD_SEND_KEYS = (
+    "paper_sampling_child_submit_ts",
+    "paper_sampling_child_limit_price",
+    "paper_sampling_child_bid",
+    "paper_sampling_child_ask",
+)
 _ACK_TRIGGER_STATUSES = frozenset(
     {
         "new",
@@ -3758,6 +3766,10 @@ class ExecutionEngine:
             pending_entry.pop("lookup_missing_count", None)
             pending_entry.pop("lookup_missing_at", None)
             pending_entry.pop("paper_sampling_replaced_by", None)
+            # Send facts inherited from the parent's entry describe the
+            # parent; this run never sent the recovered child.
+            for inherited_key in _PAPER_SAMPLING_CHILD_SEND_KEYS:
+                pending_entry.pop(inherited_key, None)
             pending_entry.update(
                 {
                     "status": _normalize_status(_extract_value(recovered, "status"))
@@ -4111,6 +4123,16 @@ class ExecutionEngine:
             if child_unconfirmed
             else str(_extract_value(replacement, "id", "order_id") or child_client_order_id)
         )
+        # The submit path reads this clock just before the broker call.
+        broker_send = getattr(self, "_last_broker_send", None)
+        child_submit_ts = (
+            broker_send[1]
+            if isinstance(broker_send, tuple)
+            and len(broker_send) == 2
+            and broker_send[0] == child_client_order_id
+            and isinstance(broker_send[1], datetime)
+            else None
+        )
         pending_entry = dict(context)
         # The parent's not-found count is the parent's: the child starts at
         # zero, so an unconfirmed child needs the full count to release.
@@ -4118,6 +4140,15 @@ class ExecutionEngine:
         pending_entry.pop("lookup_missing_at", None)
         # The parent's replaced mark is the parent's: the child can end the chain.
         pending_entry.pop("paper_sampling_replaced_by", None)
+        # Recording only: the child's own send facts, for the chain's TCA row
+        # when this child fills. Inherited values describe an earlier order.
+        for inherited_key in _PAPER_SAMPLING_CHILD_SEND_KEYS:
+            pending_entry.pop(inherited_key, None)
+        pending_entry["paper_sampling_child_limit_price"] = float(quote_decision.limit_price)
+        pending_entry["paper_sampling_child_bid"] = bid
+        pending_entry["paper_sampling_child_ask"] = ask
+        if child_submit_ts is not None:
+            pending_entry["paper_sampling_child_submit_ts"] = child_submit_ts.isoformat()
         pending_entry.update(
             {
                 "status": (
@@ -17891,6 +17922,7 @@ class ExecutionEngine:
                 "paper_sampling_generation",
                 "paper_sampling_reprice_generation",
             ),
+            **{key: (key,) for key in _PAPER_SAMPLING_CHILD_SEND_KEYS},
         }
         for destination, aliases in lineage_aliases.items():
             for source_mapping in lineage_sources:
@@ -18142,6 +18174,7 @@ class ExecutionEngine:
                 str(fill_record.get("paper_sampling_reservation_root") or "").strip()
                 or None
             ),
+            fill_row=fill_record,
         )
 
     def _reconcile_pending_tca_from_fill(
@@ -18160,11 +18193,13 @@ class ExecutionEngine:
         correlation_id: str | None = None,
         fee_provenance: Mapping[str, Any] | None = None,
         root_client_order_id: str | None = None,
+        fill_row: Mapping[str, Any] | None = None,
     ) -> None:
         """Resolve pending TCA entries for a newly observed fill.
 
         A passive reprice child's fill resolves its root order's row through
-        the chain root (``root_client_order_id`` or the child id's suffix).
+        the chain root (``root_client_order_id`` or the child id's suffix);
+        *fill_row* (the fill record) supplies the child's own send facts.
         """
 
         if fill_qty <= 0.0 or fill_price <= 0.0:
@@ -18210,6 +18245,7 @@ class ExecutionEngine:
             fee_provenance=fee_provenance,
             root_client_order_id=root_client_order_id,
             reprice_root_of=passive_reprice_root_client_order_id,
+            fill_row=fill_row,
         )
         if resolved:
             logger.info(
@@ -18417,6 +18453,7 @@ class ExecutionEngine:
                     or None
                 ),
                 reprice_root_of=passive_reprice_root_client_order_id,
+                fill_row=row,
             )
             if resolved:
                 reconciled_count += 1

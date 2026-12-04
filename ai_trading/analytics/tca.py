@@ -102,6 +102,61 @@ def _reprice_chain_root(
     return root
 
 
+def _reprice_generation(client_order_id: Any, root: str | None) -> int | None:
+    """Return N for a fill from the reprice child ``<root>-prN``, else ``None``."""
+
+    if root is None:
+        return None
+    prefix = f"{root}-pr"
+    token = str(client_order_id or "").strip()
+    if not token.startswith(prefix):
+        return None
+    suffix = token[len(prefix):]
+    if not suffix.isdigit() or int(suffix) < 1:
+        return None
+    return int(suffix)
+
+
+def _filled_reprice_child_fields(
+    fill_row: Mapping[str, Any] | None,
+    *,
+    side: Any,
+    fill_price: float,
+    fill_ts: datetime | None,
+) -> dict[str, Any]:
+    """Return the filling reprice child's own send facts for a root's TCA row.
+
+    *fill_row* is the child's fill record. Its ``paper_sampling_child_*``
+    keys come from the child's pending entry, written when the child was sent:
+    the engine clock read just before the broker submit call, the limit sent
+    and the quote that limit was priced from. Each output field is written
+    only when its input is present, so a row without them stays as before.
+    """
+
+    if not isinstance(fill_row, Mapping):
+        return {}
+    fields: dict[str, Any] = {}
+    child_submit_ts = _coerce_utc_datetime(fill_row.get("paper_sampling_child_submit_ts"))
+    if child_submit_ts is not None:
+        fields["filled_by_submit_ts"] = child_submit_ts.isoformat()
+        if fill_ts is not None:
+            fields["filled_by_submit_to_fill_ms"] = fill_latency_ms(child_submit_ts, fill_ts)
+    limit_price = _safe_float(fill_row.get("paper_sampling_child_limit_price"))
+    if limit_price is not None and limit_price > 0.0:
+        fields["filled_by_limit_price"] = float(limit_price)
+    bid = _safe_float(fill_row.get("paper_sampling_child_bid"))
+    ask = _safe_float(fill_row.get("paper_sampling_child_ask"))
+    if bid is not None and bid > 0.0:
+        fields["filled_by_bid_at_submit"] = float(bid)
+    if ask is not None and ask > 0.0:
+        fields["filled_by_ask_at_submit"] = float(ask)
+    if bid is not None and ask is not None and 0.0 < bid <= ask:
+        fields["filled_by_spread_paid_bps"] = spread_paid_bps(
+            str(side or ""), (float(bid) + float(ask)) / 2.0, float(fill_price)
+        )
+    return fields
+
+
 def _row_is_reprice_root(
     row: Mapping[str, Any], root: str | None, symbol_token: str, side_token: str
 ) -> bool:
@@ -547,6 +602,7 @@ def reconcile_pending_tca_with_fill(
     fee_provenance: Mapping[str, Any] | None = None,
     root_client_order_id: str | None = None,
     reprice_root_of: Callable[[str], str | None] | None = None,
+    fill_row: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Append a resolved TCA row for a previously pending TCA order when available.
 
@@ -560,7 +616,15 @@ def reconcile_pending_tca_with_fill(
     the child id parsed by ``reprice_root_of``) equals that row's client
     order id and symbol and side agree. The resolved row keeps the root's
     ids and records the filling child under ``filled_by_client_order_id`` /
-    ``filled_by_order_id``.
+    ``filled_by_order_id``, its re-post count N (child ``<root>-prN``) as
+    ``passive_reprice_count`` and, from the child's fill record *fill_row*
+    when it carries them, the child's own broker send time, limit and quote
+    (``filled_by_submit_ts``, ``filled_by_limit_price``,
+    ``filled_by_bid_at_submit`` / ``filled_by_ask_at_submit``) with
+    ``filled_by_submit_to_fill_ms`` and ``filled_by_spread_paid_bps``
+    measured from them. The row's own benchmark, ``is_bps``,
+    ``spread_paid_bps`` and ``fill_latency_ms`` stay the chain root's: its
+    decision quote, first broker send and cycle clock.
 
     ``fee_provenance`` carries declared-schedule labels (``fee_source``,
     ``fee_basis``, ``fee_schedule_hash`` ...) so a declared fee is never read
@@ -737,6 +801,17 @@ def reconcile_pending_tca_with_fill(
         )
         resolved["filled_by_order_id"] = (
             str(order_id).strip() if order_id not in (None, "") else None
+        )
+        reprice_count = _reprice_generation(client_order_id, reprice_root)
+        if reprice_count is not None:
+            resolved["passive_reprice_count"] = reprice_count
+        resolved.update(
+            _filled_reprice_child_fields(
+                fill_row,
+                side=resolved.get("side") or resolved.get("order_side"),
+                fill_price=float(fill_price),
+                fill_ts=fill_ts_utc,
+            )
         )
     write_tca_record(path, resolved)
     return True, "reconciled"
