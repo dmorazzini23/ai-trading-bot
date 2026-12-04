@@ -525,6 +525,112 @@ def test_build_order_metrics_writes_terminal_nonfill_tca(
     assert terminal["config_snapshot_hash"] == "cfg-1"
 
 
+def _sampling_pending_row(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """December 4 AAPL sample: two shares requested, one share sent."""
+
+    now = datetime(2026, 12, 4, 17, 1, 1, tzinfo=UTC)
+    writes: list[tuple[str, Mapping[str, Any]]] = []
+    monkeypatch.setattr(
+        execution_outcome,
+        "get_env",
+        _env_getter(
+            {
+                "AI_TRADING_TCA_ENABLED": True,
+                "AI_TRADING_TCA_ALLOW_PROXY_QUOTES": True,
+                "AI_TRADING_TCA_PENDING_WRITE_SEC": 60,
+                "AI_TRADING_TCA_UPDATE_ON_FILL": True,
+                "AI_TRADING_TCA_WRITE_PENDING_EVENTS": True,
+            }
+        ),
+    )
+    execution_outcome.build_order_metrics_and_tca(
+        symbol="AAPL",
+        side="buy",
+        price=348.17,
+        delta_shares=2,
+        now=now,
+        net_target=SimpleNamespace(bar_ts=now - timedelta(minutes=6), proposals=[]),
+        order=SimpleNamespace(client_order_id="f75d2054a4b84888", id="broker-1"),
+        order_state=SubmittedOrderState(
+            status_text="orderstatus.pending_new",
+            status_token="pending_new",
+            broker_order_id="broker-1",
+            filled_qty=0.0,
+            requested_qty=1.0,
+            fill_price=None,
+            fill_timestamp=None,
+            fill_fees=0.0,
+            persistable_fill=False,
+            submitted_qty=1.0,
+            submitted_limit_price=348.34,
+        ),
+        submit_arrival_price=348.39,
+        submit_bid_at_arrival=348.36,
+        submit_ask_at_arrival=348.39,
+        submit_mid_at_arrival=348.375,
+        submit_quote_source="broker_nbbo",
+        candidate_expected_net_edge={},
+        candidate_expected_capture={},
+        get_regime_signal_profile_func=lambda: "regular",
+        normalize_quote_source_token_func=lambda value: str(value) if value else None,
+        resolve_quote_proxy_source_func=lambda *_args, **_kwargs: None,
+        resolved_tca_path_func=lambda: "resolved/path.jsonl",
+        write_tca_record_func=lambda path, payload: writes.append((path, dict(payload))),
+        session_bucket_from_ts_func=lambda _ts: "midday",
+        compute_attribution_metrics_func=lambda **_kwargs: {},
+        safe_float=_safe_float,
+        logger=SimpleNamespace(warning=lambda *_args, **_kwargs: None),
+    )
+    assert len(writes) == 1
+    return dict(writes[0][1])
+
+
+def test_pending_tca_row_records_the_quantity_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = _sampling_pending_row(monkeypatch)
+
+    assert pending["pending_event"] is True
+    # The ledger row of this order says qty 1.0, requested_qty 2.0.
+    assert pending["qty"] == 1.0
+    assert pending["pre_clamp_requested_qty"] == 2.0
+    assert "requested_qty" not in pending
+
+
+def test_sampling_pending_row_finalizes_and_resolves_at_the_sent_size(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    import json
+
+    from ai_trading.analytics.tca import finalize_stale_pending_tca, resolve_pending_tca_from_fill
+
+    pending = _sampling_pending_row(monkeypatch)
+
+    # Its one share filled: a full fill, not a partial one.
+    resolved = resolve_pending_tca_from_fill(
+        pending_record=pending,
+        fill_price=348.30,
+        fill_qty=1.0,
+        status="filled",
+        fill_ts=datetime(2026, 12, 4, 17, 3, tzinfo=UTC),
+    )
+    assert resolved["partial_fill"] is False
+    assert resolved["pre_clamp_requested_qty"] == 2.0
+
+    # Never filled: the non-fill keeps the size that was sent.
+    path = tmp_path / "tca_records.jsonl"
+    path.write_text(json.dumps(pending) + "\n", encoding="utf-8")
+    summary = finalize_stale_pending_tca(
+        str(path),
+        stale_after_seconds=3600.0,
+        now=datetime(2026, 12, 4, 23, 2, tzinfo=UTC),
+    )
+    assert summary["finalized"] == 1
+    terminal = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert terminal["pending_terminal_nonfill"] is True
+    assert terminal["qty"] == 0.0
+    assert terminal["requested_qty"] == 1.0
+    assert terminal["pre_clamp_requested_qty"] == 2.0
+
+
 def test_tca_benchmark_records_order_decision_and_submit_times(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

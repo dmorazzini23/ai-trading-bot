@@ -310,11 +310,15 @@ def build_order_metrics_and_tca(
         and float(order_state.filled_qty) < float(order_state.requested_qty)
     ):
         partial_fill = True
-    tca_qty = (
-        float(order_state.filled_qty)
-        if persistable_fill and order_state.filled_qty > 0
-        else float(abs(delta_shares))
-    )
+    # An unfilled row records the size sent to the broker (as the ledger
+    # does); the pre-clamp request is kept as pre_clamp_requested_qty.
+    sent_qty = safe_float(getattr(order_state, "submitted_qty", None))
+    if persistable_fill and order_state.filled_qty > 0:
+        tca_qty = float(order_state.filled_qty)
+    elif sent_qty is not None and sent_qty > 0:
+        tca_qty = float(abs(sent_qty))
+    else:
+        tca_qty = float(abs(delta_shares))
     mid_at_arrival = submit_mid_at_arrival
     if mid_at_arrival is None and allow_proxy_quotes:
         mid_at_arrival = float(arrival_price_for_metrics)
@@ -500,6 +504,11 @@ def build_order_metrics_and_tca(
         tca_record["is_bps"] = None
         tca_record["spread_paid_bps"] = None
         tca_record["fill_latency_ms"] = None
+    if delta_shares:
+        # The ledger's requested_qty. Not written as requested_qty here: on TCA
+        # rows that name is the order's own size (the stale-pending finalizer
+        # and fill-ratio readers derive and read it that way).
+        tca_record["pre_clamp_requested_qty"] = float(abs(delta_shares))
     tca_record["arrival_benchmark"] = arrival_benchmark
     tca_record["pending_write_sec"] = int(get_env("AI_TRADING_TCA_PENDING_WRITE_SEC", 60, cast=int))
     if allow_proxy_quotes:

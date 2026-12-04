@@ -425,3 +425,55 @@ def test_execute_netting_submission_does_not_count_failed_or_error_order_as_subm
     assert result.submitted_increment == 0
     assert recorded_success == []
     assert cooldowns[0]["reason"] == reason_code
+
+
+def test_pending_tca_row_and_ledger_agree_on_the_quantity_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # December 4 AAPL sample: the netting asked for 2 shares, the sampling
+    # clamp sent 1. The ledger said qty 1 / requested 2; the pending TCA row
+    # said qty 2.
+    from ai_trading.core import execution_outcome
+
+    env = {
+        "AI_TRADING_TCA_ENABLED": True,
+        "AI_TRADING_TCA_ALLOW_PROXY_QUOTES": True,
+        "AI_TRADING_TCA_PENDING_WRITE_SEC": 60,
+        "AI_TRADING_TCA_UPDATE_ON_FILL": True,
+        "AI_TRADING_TCA_WRITE_PENDING_EVENTS": True,
+    }
+    monkeypatch.setattr(
+        execution_outcome,
+        "get_env",
+        lambda key, default=None, *, cast=None: env.get(key, default),
+    )
+    ledger_rows: list[Any] = []
+    tca_rows: list[dict[str, Any]] = []
+    kwargs = _base_kwargs()
+    kwargs["delta_shares"] = 2
+    kwargs["state"] = SimpleNamespace(
+        last_order_bar_ts={}, last_order_client_id={}, turnover_dollars={}
+    )
+    kwargs["ledger"] = SimpleNamespace(record=ledger_rows.append)
+    kwargs["submit_order_func"] = lambda *args, **values: SimpleNamespace(
+        id="broker-1", client_order_id="cid-1", status="pending_new", qty="1",
+        limit_price="348.34", filled_qty="0",
+    )
+    kwargs["extract_order_value_func"] = lambda order, *keys: next(
+        (getattr(order, key) for key in keys if getattr(order, key, None) is not None),
+        None,
+    )
+    kwargs["has_persistable_fill_func"] = lambda **values: False
+    kwargs["normalize_submitted_order_func"] = execution_outcome.normalize_submitted_order
+    kwargs["record_successful_submission_func"] = execution_outcome.record_successful_submission
+    kwargs["build_order_metrics_and_tca_func"] = execution_outcome.build_order_metrics_and_tca
+    kwargs["write_tca_record_func"] = lambda _path, payload: tca_rows.append(dict(payload))
+
+    result = execute_netting_submission(**cast(Any, kwargs))
+
+    assert result.status == "submitted"
+    assert [(row.qty, row.requested_qty) for row in ledger_rows] == [(1.0, 2.0)]
+    assert len(tca_rows) == 1
+    assert tca_rows[0]["pending_event"] is True
+    assert tca_rows[0]["qty"] == 1.0
+    assert tca_rows[0]["pre_clamp_requested_qty"] == 2.0
