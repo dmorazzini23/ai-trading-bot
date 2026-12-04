@@ -1,6 +1,37 @@
 # Current handoff
 
-## December 2 (evening): sampling-slot fix, limit-position label and broker-send time deployed (`cd85bc329`) (start here)
+## December 4 (evening): entry timing deployed (`917c01414`) (start here)
+
+- **Running bot:** `917c01414` since 23:31 UTC December 4 (Friday, after the
+  close, flat at deploy), owner-approved. `main` = `origin/main` = the same
+  commit plus this handoff note. Config hash unchanged (`043df350…`). Full
+  suite on `917c01414`: 7,269 passed, 2 skipped; release check passes both
+  phases. First four minutes: no restarts, health `healthy`, no errors, mode
+  `paper_rule_sampling`. Rollback: stop, `git checkout --detach cd85bc329`,
+  restore `runtime/release_spec.cd85bc329.bak.json`, start.
+- **What is new on the running bot:** the entry-timing section below (loop
+  wakes about 3 s after each five-minute bar close; go/no-go secrets fetch
+  skipped when Alpaca credentials are loaded; end-of-day final window kept
+  reachable). First session on it: Monday December 7.
+- **December 3 and 4 session reviews (on `cd85bc329`):** both clean, flat at
+  the close. The slot fix held on real re-posts on December 4: two entries
+  filled through `-pr1` and were counted (state file 4, filled entries 4);
+  an AMZN chain re-posted twice returned its slot once at the retry limit;
+  an AAPL bid cancelled for a wide spread released once. TCA `submit_ts`
+  matches the broker send to the second. 18
+  `TRADE_UPDATES_STREAM_DISCONNECTED` warnings 17:45–19:00 UTC December 4,
+  cause not investigated; orders and fills were recorded.
+- **Check on December 7:** cycles start about 3 s after bar closes; the
+  end-of-day exit still runs; then the bar-revision measurement.
+- **Open recording gaps (branch `claude/repost-tca-recording`, in
+  progress):** a fill through a re-post is recorded with the parent bid's
+  send time; a pending TCA row records the requested quantity, not the sent
+  one.
+- **Nightly restarts:** `apt-daily-upgrade` (unattended upgrades) restarted
+  the service around 06:00–06:30 UTC on December 1, 2 and 3. No system
+  setting has been changed.
+
+## December 2 (evening): sampling-slot fix, limit-position label and broker-send time deployed (`cd85bc329`)
 
 - **Running bot:** `cd85bc329` since 23:58 UTC December 2 (after the close,
   flat at deploy), owner-approved. `main` = `origin/main` = the same commit
@@ -45,7 +76,7 @@
   held until the slot fix has had one clean session; it then needs a rebase
   onto this commit and a fresh suite. Not merged.
 
-## November 30 (evening): entry timing, branch `claude/entry-timing` (not merged, not deployed)
+## November 30 (evening): entry timing (`claude/entry-timing`, deployed December 4 in `917c01414`)
 
 - **Loop wakes after bar closes (`ai_trading/main.py`):** during an open
   session the cycle after each 5-minute close starts at close + 3 s, and the
