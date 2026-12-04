@@ -45,6 +45,37 @@
   held until the slot fix has had one clean session; it then needs a rebase
   onto this commit and a fresh suite. Not merged.
 
+## November 30 (evening): entry timing, branch `claude/entry-timing` (not merged, not deployed)
+
+- **Loop wakes after bar closes (`ai_trading/main.py`):** during an open
+  session the cycle after each 5-minute close starts at close + 3 s, and the
+  aligned sleeps start no cycle under 70 s (the 60 s
+  `RUN_ALL_TRADES_SKIPPED_RECENT` guard + 10 s) after the previous one (error
+  backoff, intervals under 70 s and the final stretch excepted); a regular
+  wake that would land within 70 s before that point is skipped (sleep can
+  exceed the interval by under 70 s; the passive-order timeout check after it
+  comes up to interval + 70 s later). No alignment toward a wake point at or
+  after the session close: after 15:55:03 a fixed schedule (starts at close -
+  210 s, - 124 s, - 32 s, delayed to keep 70 s between starts and 55 s after
+  each cycle end, none after close - 10 s, then wait for close + 3 s). Tested
+  at intervals 85-180 s, normal and early close, cycle times 5.85-26.6 s plus
+  one 55 s cycle: the window-open cycle attempts, another attempt follows and
+  one end-of-day call lands in the final 120 s before the close. A calendar
+  error outside the listed types at the sleep stops the loop (systemd
+  restarts the service).
+  The first version's 30 s pre-close lead made the guard skip the bar-close
+  run every bar; replaced. Simulated with the guard modelled: first trading run
+  a median 4 s after each close (was 50 s at 85 s), 0 skips, about 36 cycles
+  an hour at 85 s (was 38). Closed-market sleep unchanged. `CYCLE_TIMING`
+  gains `prior_sleep_s` and `prior_sleep_reason`.
+- **Go/no-go report skips the secrets fetch when both Alpaca credentials are
+  loaded (`runtime_performance_report.py`):** about 1.5 s off each first
+  entry of a cycle. A rotated key, extra managed keys, the per-evaluation
+  `MANAGED_SECRETS_HYDRATED` line and `AI_TRADING_REQUIRE_MANAGED_SECRETS` on
+  this path now wait for a service restart.
+- **Checks:** targeted tests, ruff and mypy only; no full suite, no release
+  check, no replay. Owner decides deploy (changes paper sampling timing).
+
 ## December 1 (evening): recording fixes and passive sampling deployed (`3f15d2191`)
 
 - **Running bot:** `3f15d2191` since 23:33 UTC December 1 (after the close,
