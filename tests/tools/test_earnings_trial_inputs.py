@@ -1211,3 +1211,18 @@ def test_the_manifest_cli_writes_into_the_inputs_directory(tmp_path):
     (inputs / "filings.csv").unlink()
     with pytest.raises(ValueError, match="filings: filings.csv is missing"):
         manifest_writer.main(["--repository-root", str(tmp_path), "--contract", "config/trial.json", "--inputs-dir", str(inputs)])
+
+
+def test_a_body_failing_its_check_gets_its_own_short_budget(tmp_path):
+    url = fetch.submissions_url("1001")
+    check = fetch.check_main("1001", "CIK0000001001.json")
+    fetcher, sec, clock = _fetcher({url: [fetch.Reply(200, b"{not json")]}, backoff=10.0)  # transport budget: 6
+    with pytest.raises(fetch.FetchRefused, match=r"submissions of CIK 1001: no valid reply: the body failed its check 2"):
+        fetcher.get(url, label="submissions of CIK 1001", check=check)
+    assert len(sec.requests) == fetch.INVALID_BODY_ATTEMPTS == 2
+    assert [s for s in clock.sleeps if s >= 1.0] == [fetch.INVALID_BODY_WAIT_SECONDS]  # one short wait, no backoff
+    good = json.dumps(dict(cik="0000001001", filings=dict(recent=_arrays(MAIN_ROWS[:1]), files=[]))).encode()
+    fetcher, sec, clock = _fetcher({url: [fetch.Reply(503, b""), fetch.Reply(200, b"{bad"), fetch.Reply(503, b""),
+                                          fetch.Reply(200, good)]}, max_attempts=3, backoff=10.0)
+    assert fetcher.get(url, label="t", check=check) == good  # one bad body spends nothing of the transport budget
+    assert len(sec.requests) == 4 and [s for s in clock.sleeps if s >= 1.0] == [10.0, 2.0, 20.0]

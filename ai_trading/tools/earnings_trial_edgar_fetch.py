@@ -77,6 +77,10 @@ MAX_REQUESTS_PER_SECOND = 5.0
 RETRY_STATUSES = (429, 503)
 MAX_ATTEMPTS = 6
 BACKOFF_SECONDS = 10.0
+# A body that fails its content check is fetched at most this many times in all, with a short fixed wait between:
+# a wrong guess about a file's layout fails the same way every time, so it is not worth the transport backoff.
+INVALID_BODY_ATTEMPTS = 2
+INVALID_BODY_WAIT_SECONDS = 2.0
 ALLOWED_HOSTS = ("data.sec.gov", "www.sec.gov")
 CIK = re.compile(r"\d{1,10}")
 # Failures of a connection or of reading a reply, retried like a 503.
@@ -187,12 +191,15 @@ class Fetcher:
         self._last = self._clock()
 
     def get(self, url: str, *, label: str, check: Check | None = None) -> bytes | None:
-        """The body of a 200 reply that passes ``check``; ``None`` for a 404. A 429 or 503, a dropped or broken
-        connection, or a body that fails its check is retried with backoff (no wait after the last attempt); a
-        redirect, any other status, a reply from elsewhere, or too many failures stops the run, naming ``label``."""
+        """The body of a 200 reply that passes ``check``; ``None`` for a 404. A 429 or 503, or a dropped or broken
+        connection, is retried with backoff within ``max_attempts``; a body that fails its check is fetched at most
+        ``INVALID_BODY_ATTEMPTS`` times in all, ``INVALID_BODY_WAIT_SECONDS`` apart, a budget of its own. No wait
+        follows a final attempt. A redirect, any other status, a reply from elsewhere, or a spent budget stops the
+        run, naming ``label``."""
         if not _allowed(url):
             raise ValueError(f"only https requests to {', '.join(ALLOWED_HOSTS)} are made: {url}")
-        for attempt in range(self._max_attempts):
+        attempt = invalid = 0
+        while attempt < self._max_attempts:
             wait = self._backoff * 2 ** attempt
             self._pace()
             self.counts["requests"] += 1
@@ -215,15 +222,22 @@ class Fetcher:
                         return reply.body
                     except ValueError as error:  # json, unicode and layout errors are all ValueErrors
                         self.counts["invalid_bodies"] += 1
-                        LOGGER.warning("EARNINGS_TRIAL_EDGAR_FETCH_INVALID", extra=dict(target=label, attempt=attempt + 1,
+                        invalid += 1
+                        LOGGER.warning("EARNINGS_TRIAL_EDGAR_FETCH_INVALID", extra=dict(target=label, attempt=invalid,
                                                                                        error=str(error)[:200]))
+                        if invalid >= INVALID_BODY_ATTEMPTS:
+                            raise FetchRefused(f"{label}: no valid reply: the body failed its check {invalid} times "
+                                               f"({str(error)[:200]})") from None
+                        self._sleep(INVALID_BODY_WAIT_SECONDS)
+                        continue
                 elif reply.status in RETRY_STATUSES:
                     wait = max(reply.retry_after or 0.0, wait)
                     LOGGER.warning("EARNINGS_TRIAL_EDGAR_FETCH_RETRY", extra=dict(target=label, status=reply.status,
                                                                                   attempt=attempt + 1))
                 else:
                     raise FetchRefused(f"{label}: SEC replied {reply.status}; not retried")
-            if attempt + 1 < self._max_attempts:
+            attempt += 1
+            if attempt < self._max_attempts:
                 self._sleep(wait)
         raise FetchRefused(f"{label}: no valid reply after {self._max_attempts} attempts; stop and try later")
 
