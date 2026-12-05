@@ -16,6 +16,12 @@
 > whose null fields are the items still open. The approval fixes values; it
 > does not register this draft or claim the trial. This file is still a draft.
 >
+> **Vendor and SEC facts settled by recommendation, December 5, 2026** (owner
+> delegated; [decision sheet](EARNINGS_TRIAL_DECISION_SHEET.md), section 3).
+> Each is marked `SETTLED (Dec 5):` below. Still open: the point-in-time
+> securities master, the EDGAR acceptance-time basis (IR1), the benchmark
+> parser and the SEC User-Agent.
+>
 > Fields marked `OWNER DECISION:` or `PENDING DATA:` must be settled before
 > registration. Once the contract is registered, every rule below is frozen,
 > and any change needs a new campaign id (precedent: the opening-range
@@ -160,11 +166,11 @@ sessions follow the exchange calendar, with early closes treated as sessions.
 
 | Item | Fixed value | Why |
 | --- | --- | --- |
-| Universe | Rebuilt on the first session of each month from data through the prior session. Members: category *Domestic Common Stock* (primary listing NYSE, NASDAQ or NYSE American) as of the ranking date, delisted names included. `UNRESOLVED (owner decision):` per vendor documentation, unverified on real files, Sharadar TICKERS is a snapshot giving each security's current category and exchange only, with no dated history, so it cannot supply these as of a past date; the point-in-time source is open, and the runner refuses a snapshot; unadjusted close ≥ $10 on the prior session; at least 63 sessions of history; the **500** with the highest median daily dollar volume (unadjusted close × volume) over the prior 63 sessions. Never re-ranked mid-month. | After 2004 the announcement premium survives in the 500 largest names and not in the full universe (OXY Table 1). No paper ranks by dollar volume; how closely this list matches a market-cap top 500 is reported. |
+| Universe | Rebuilt on the first session of each month from data through the prior session. Members: category *Domestic Common Stock* (primary listing NYSE, NASDAQ or NYSE American; the vendor labels NYSE American `NYSEMKT`) as of the ranking date, delisted names included. `UNRESOLVED (owner decision):` per vendor documentation, and as the export shows, Sharadar TICKERS is a snapshot with one row per security and its last recorded category and exchange, with no dated history, so it cannot supply these as of a past date; the runner refuses a snapshot. Recommended (decision sheet, section 3): rule that the universe uses each security's last recorded category and exchange over its priced life, dated by its first and last price dates, then change the runner to accept that declared basis; unadjusted close ≥ $10 on the prior session; at least 63 sessions of history; the **500** with the highest median daily dollar volume (unadjusted close × volume) over the prior 63 sessions. Never re-ranked mid-month. | After 2004 the announcement premium survives in the 500 largest names and not in the full universe (OXY Table 1). No paper ranks by dollar volume; how closely this list matches a market-cap top 500 is reported. |
 | Release events | SEC Form 8-K filings that list **Item 2.02**, per issuer CIK, with the EDGAR acceptance date-time. The first Item 2.02 filing per CIK in any 60-calendar-day span is the release; later ones in that span are ignored for **history**, but see the exit rule. | Public, time-stamped, and includes issuers that later delisted. |
 | Release session R (history) | The first session whose close is after the acceptance time; on an early-close session that is the actual close (13:00), not 16:00 (`APPROVED (Nov 26):` A9 = `actual_session_close`). **Acceptance-lag rule:** if the filing's period-of-report (event) date is earlier than its acceptance date, R = the first session on or after the period-of-report date. The time of day is then unknown, and such events are counted. | The first close that can reflect the news. The lag rule stops a late filing from moving the prediction one session late (settlement §5). |
 | Predicted session P | From the firm's own past release sessions known before the 15:45 decision on P−6: **(1)** P₀ = the first session on or after R(k−4) + 364 calendar days. **(2)** If 56 ≤ P₀ − R(k−1) ≤ 119 calendar days, P = P₀. **(3)** Otherwise, or if R(k−4) is missing, P = the first session on or after R(k−1) + G, where G = the median of the firm's last up to four inter-release gaps (calendar days). Fewer than two gaps: not traded, counted. Steps 1–3 never use a release accepted at or after the decision time. | Savor–Wilson steps 1 and 3 with fixed bounds instead of fitted size-peer percentiles (settlement §3). P is a predicted **reaction** session, because the history uses R. |
-| Ticker mapping | CIK → ticker from a point-in-time securities master as of the entry date. A CIK that is missing, or that maps to more than one ticker that day, is not traded (counted). `UNRESOLVED (owner decision):` per vendor documentation, unverified on real files, Sharadar TICKERS has no CIK column (only a `secfilings` link whose content is undocumented) and no dated history (one row per security, current values), so it cannot give the mapping as of the entry date; which source does is open. | Reused tickers broke earlier probes. |
+| Ticker mapping | CIK → ticker from a point-in-time securities master as of the entry date. A CIK that is missing, or that maps to more than one ticker that day, is not traded (counted). `SETTLED (Dec 5):` the CIK comes from the TICKERS `secfilings` link, which per vendor documentation carries it. `UNRESOLVED (owner decision):` TICKERS has no dated history (one row per security, last recorded values), so the mapping as of the entry date depends on the point-in-time master ruling above. | Reused tickers broke earlier probes. |
 | **Entry** | Market-on-close at the close of session **P−6**, decided at 15:45 ET from information available then. | Six sessions of lead time put a release up to five sessions earlier than predicted inside the hold; it is not lost. Returns were positive from t−6 in 1993–2012 (J&S Table 4). `APPROVED (Nov 26):` P−6 (OD6 = 6). The alternative was P−3. |
 | **Exit (hold through the release)** | At 15:45 ET on each session D after the entry session, check whether an Item 2.02 8-K by the CIK has been **accepted at or after the 15:45 entry decision and before 15:45 ET on D** (a filing stamped exactly 15:45:00 is seen at the next session's decision; `APPROVED (Nov 26):` A2 = `accepted_strictly_before_decision_time`, one rule for prediction, no-entry and exit; this replaces the earlier wording "no later than 15:45"). If yes, sell market-on-close at the close of D. If none has been accepted by 15:45 ET on **P+5**, sell market-on-close at the close of P+5 (**time stop**). At most one entry per CIK per predicted event; no re-entry. | Uses only releases that have **publicly occurred** on EDGAR by the decision time. See "How the exit works" below. |
 | Exit session relative to R | Release accepted before 09:30 on D (before the open): exit at the close of D = **R**. Accepted 09:30–15:45 on D: exit at the close of D = R. Accepted after 16:00 on D, or on a non-session day (after the close): R is the next session D′; known at 15:45 on D′; exit at the close of D′ = **R**. Accepted 15:45–16:00 on D: R = D, but it is not known at 15:45, so exit at the close of D+1 = R+1 (counted). Acceptance later than the press release: exit at R+1 or later (counted). | Johnson & So: the reaction-corrected day t is insignificant pooled and positive in low-volatility stocks. Days t+1 and t+2 are negative against non-announcers (−6.7 bps, t = −4.8; −5.3 bps, t = −4.4). So the exit is at the close of R, not R+1. `APPROVED (Nov 26):` close of R (OD4 = `close_of_R`); R+1 is reported only. |
@@ -175,7 +181,7 @@ sessions follow the exchange calendar, with early closes treated as sessions.
 | Sizing | Each new position gets 1% of equity, held at that weight (no drift), never resized. Gross exposure is capped at 100%: if a session's new entries would exceed the cap, all of that session's new entries are scaled down equally to fit. No leverage. | No sizing parameter to fit. `APPROVED (Nov 26):` 1% (OD8, `sizing.slot_weight: 0.01`). |
 | Costs | **2 bps per side decides.** At 5 bps per side the strategy must still beat the control (stress). 1 bp and 10 bps are reported. Costs apply to every entry and exit. | Auction fills pay no spread against the auction price; the SEC fee on sales is about 0.28 bps. |
 | Deciding control | **Exposure-matched equal-weight universe:** each session, the strategy's gross weight spread equally over all current universe members, at no cost. | Closest analogue to the literature's non-announcer benchmark; removes market, size and earnings-season drift. |
-| Second control | **Exposure-matched SPY**, at no cost. | The owner's practical question and the real-money gate's benchmark. `PENDING DATA:` SPY daily bars (Alpaca). |
+| Second control | **Exposure-matched SPY**, at no cost. | The owner's practical question and the real-money gate's benchmark. `SETTLED (Dec 5):` SPY `closeadj` from Sharadar Fund Prices (in the Prices plan; same adjustment as OD13). Needs its download and a benchmark parser. |
 | Statistic | Mean net strategy return per close-to-close session over all scoring sessions (zero when flat), and the mean paired difference against each control. | Keeps calendar order for the block bootstrap and absorbs same-day cross-correlation. |
 | Uncertainty | Circular block bootstrap of the session series: 21-session blocks, 10,000 replicates, seed **20261124**, lower bound = 1.25th percentile. Blocks are not lengthened after seeing data. | As in the last four contracts. |
 
@@ -200,9 +206,12 @@ EDGAR acceptance can come later than the press release. The rule is then
 **late, never early**: it never uses information before it is public. The
 share of exits at R+1 or later is reported.
 
-`PENDING DATA:` confirm on SEC.gov how EDGAR dates and disseminates 8-Ks
-accepted after 17:30 ET. This does not change the rule: a filing accepted the
-previous evening is public before 15:45 the next session.
+`SETTLED (Dec 5):` per Regulation S-T Rule 13 (17 CFR 232.13), a filing
+that starts after 17:30 ET gets the next business day's filing date and is
+disseminated the next business day; Form 8-K is not among the forms allowed
+until 22:00. This does not change the rule: the runner uses the acceptance
+time and its New York date, never the EDGAR filing date, and a filing accepted
+the previous evening is public before 15:45 the next session.
 
 ### Pass (all required; one version, long-only)
 
@@ -368,7 +377,9 @@ on its own evidence of overlap.
 ## Usable date range
 
 `APPROVED (Nov 26):` window B (OD2 = B, full history). The tier itself is
-bought on the owner's word; its first price date is still `PENDING DATA:`.
+bought on the owner's word. `SETTLED (Dec 5):` its first price date is
+1997-12-31; `price_history_start` and `development_start` are 2004-01-02, so
+every trailing window has full data at the first scoring session.
 
 - **Window A (Prices, 10 years):** prices from about December 2016
   (`PENDING DATA:` the tier's exact first date). Scoring sessions
@@ -400,7 +411,15 @@ Either way the window ends 2025-12-31.
 All fields that depend on the unpurchased survivorship-free price
 subscription, or on facts not yet checked, are listed here once.
 
-| `PENDING DATA:` item | What settles it |
+Settled on December 5, 2026 (decision sheet, section 3): the tier is full
+history from 1997-12-31; TICKERS carries the CIK in its `secfilings` link and
+includes delisted stocks with first and last price dates, but no dated
+history; `closeadj` is a total-return close (OD13); EVENTS has no time of day;
+EDGAR hours and after-17:30 dating are documented; SPY comes from Sharadar
+Fund Prices; market caps are unavailable in the Prices plan. Still open: the
+point-in-time master, the acceptance-time basis (IR1) and the User-Agent.
+
+| `PENDING DATA:` item (as drafted) | What settles it |
 | --- | --- |
 | Sharadar tier: window A (10 years) or B (full history), and the tier's exact first price date | The owner's subscription choice (December 3 reminder); the vendor's documentation for that tier |
 | Whether TICKERS carries a CIK or SEC-filings link, and delisted common stocks with listing/delisting dates | Vendor documentation, then a dates-only probe after purchase |
@@ -412,7 +431,7 @@ subscription, or on facts not yet checked, are listed here once.
 | Share of releases within P±1 and P±5 for this universe | Support audit (dates only) |
 | Overlap of the dollar-volume top 500 with a market-cap top 500 | Support audit (dates and shares outstanding; no returns) |
 | Final support-threshold numbers | Window choice, then the owner |
-| SPY daily bars for the second control | Alpaca SIP, `adjustment=all`, one request, same window |
+| SPY daily bars for the second control | `SETTLED (Dec 5):` Sharadar Fund Prices, SPY `closeadj`, 2004-01-02 to 2025-12-31 (Alpaca history is understood to start in 2016, too late for window B) |
 | Data volume and licence terms on retention after cancelling | Vendor documentation, recorded before acquisition. Rough size: 10,000–15,000 tickers of daily rows, 0.5–2 GB uncompressed for full history; kept out of git |
 
 Acquisition is done once, after registration, outside market hours, with a
@@ -706,7 +725,8 @@ exit-session cases and `time_stop: P+5`), `no_entry`, `sizing`,
     **Approved (Nov 26): adopted** (recorded only by the runner).
 13. **Dividend handling.** *Recommendation:* a total-return adjusted close if
     the tier has one; otherwise price return, with omission reported.
-    **Still open:** it depends on the tier's documentation.
+    **Settled (Dec 5): `total_return_adjusted_close`** (SEP `closeadj`, adjusted
+    for splits, stock dividends, cash dividends and spinoffs).
 14. **Item 12 filings (2003–2004) for window B.** *Recommendation:* no. Keep
     the 2005 start; it is post-break and needs no unverified source.
     **Approved (Nov 26): `["2.02"]` only.**
@@ -721,7 +741,9 @@ set each field below, where the draft is silent or can be read two ways. A
 field with one supported value asks the owner to confirm the runner's only
 implemented reading; any other value is refused. **Approved (Nov 26):** every
 row below except A8 and A23, at the decision sheet's section 2 values (they
-are in the JSON draft); A8 and A23 stay `PENDING DATA:`.
+are in the JSON draft). **Settled (Dec 5):** A8 = 06:00–22:00 (EDGAR's
+hours); A23 = expected window 16:00–18:00 with at least 0.15, implausible
+window 11:00–14:00 with at most 0.30.
 
 | No. | Contract field | What it decides | Supported values |
 | --- | --- | --- | --- |
@@ -780,7 +802,12 @@ acquisition. No parser exists yet for the benchmark (its source is open), for
 market caps, or for a point-in-time master (its source is open).
 
 Readings that change how the inputs are built are contract fields
-(`input_readings`), all open: IR1 the EDGAR acceptance-time basis
+(`input_readings`). Settled on December 5, 2026: IR2
+`drop_after_loading_whole_file`, IR3 the vendor's column names with
+`closeadj`, IR4 `split_adjusted_rescaled_by_close_ratio`. IR1 stays open: the
+submissions JSON time is reported to mix bases between files, so the
+recommended source is each filing's own header (decision sheet, section 3).
+As drafted: IR1 the EDGAR acceptance-time basis
 (`utc_instant` or `new_york_wall_time`); IR2 EDGAR rows dated after
 development end (`refuse`, which also serves files bounded by date at
 acquisition, or `drop_after_loading_whole_file`, which parses every field of

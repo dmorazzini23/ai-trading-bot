@@ -5,7 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
-from datetime import timedelta
+from datetime import time, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -21,22 +21,10 @@ POLICY = REPO / "config/research_reset.json"
 EXAMPLE = REPO / "tests/fixtures/earnings_preannouncement_trial/example_contract.json"
 DRAFT = REPO / "docs/drafts/EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json"
 HOLDOUT = trial.policy_holdout(REPO)
-OPEN_FIELDS = {"campaign_id", "development_start", "price_history_start", "event_source.plausible_acceptance_window_new_york",
-               "prices.return_basis", "support_thresholds.acceptance_hours", "input_readings.edgar_acceptance_time_basis",
-               "input_readings.edgar_rows_after_development_end", "input_readings.sharadar_sep_columns",
-               "input_readings.as_traded_volume_rebuild"}
+# Still null in the draft after the December 5 settlement (decision sheet section 3): the registration date and IR1.
+OPEN_FIELDS = {"campaign_id", "input_readings.edgar_acceptance_time_basis"}
 # Test-only stand-ins for the open items, so the approved values can be checked against the runner; none is a choice.
-STAND_INS = {"campaign_id": "earnings_announcement_trial_test", "development_start": "2004-08-02",
-             "price_history_start": "2004-08-02", "prices.return_basis": "total_return_adjusted_close",
-             "event_source.plausible_acceptance_window_new_york": {"start": "06:00", "end": "22:00"},
-             "support_thresholds.acceptance_hours": {"expected_window": ["16:00", "18:00"], "minimum_share_in_expected_window": 0.1,
-                                                     "implausible_window": ["11:00", "14:00"],
-                                                     "maximum_share_in_implausible_window": 0.5},
-             "input_readings.edgar_acceptance_time_basis": "utc_instant",
-             "input_readings.edgar_rows_after_development_end": "refuse",
-             "input_readings.sharadar_sep_columns": dict(close_unadjusted="closeunadj", split_adjusted_close="close",
-                                                         split_adjusted_volume="volume", close_adjusted="closeadj"),
-             "input_readings.as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio"}
+STAND_INS = {"campaign_id": "earnings_announcement_trial_test", "input_readings.edgar_acceptance_time_basis": "utc_instant"}
 REAL_ROOT_CHECK = trial.require_repository_root
 
 
@@ -241,8 +229,18 @@ def test_the_draft_contract_holds_the_approved_values_and_only_the_open_items_ar
                     non_announcer_window=5, cluster_of="exit_session", annualization=252, size=500,
                     min_scoring_sessions=4800, min_supported_years=19, min_eligible_events=30000,
                     min_executed_events=25000, min_positive_years=14, decay_period=("2016-01-01", "2025-12-31"),
-                    replicates=10000, basket_size=30, second_universe_size=300)
+                    replicates=10000, basket_size=30, second_universe_size=300,
+                    # section 3, settled by recommendation on December 5, 2026
+                    price_history_start="2004-01-02", return_basis="total_return_adjusted_close",
+                    acceptance_window=(time(6), time(22)), expected_hours=(time(16), time(18)),
+                    min_expected_hours_share=0.15, implausible_hours=(time(11), time(14)),
+                    max_implausible_hours_share=0.30, late_row_rule="drop_after_loading_whole_file",
+                    volume_rebuild="split_adjusted_rescaled_by_close_ratio",
+                    sep_columns=(("close_adjusted", "closeadj"), ("close_unadjusted", "closeunadj"),
+                                 ("split_adjusted_close", "close"), ("split_adjusted_volume", "volume")),
+                    exchanges=("NYSE", "NASDAQ", "NYSEMKT"), categories=("Domestic Common Stock",))
     assert {key: getattr(spec, key) for key in approved} == approved
+    assert payload["development_start"] == "2004-01-02"
     assert spec.tier("decision")[1] == 2 and payload["primary_per_side_cost_bps"] == 2
     assert payload["entry"]["execution"] == payload["exit_rule"]["execution"] == "market_on_close"
     assert payload["holdout_policy"]["consistency_check_adopted"] is True
@@ -475,13 +473,13 @@ def test_edgar_counts_every_co_registrant_accession_before_refusing(tmp_path):
 # --- task 4: the Sharadar parser -------------------------------------------------------------------
 
 TICKERS = pd.DataFrame([
-    ("SEP", "101", "AAA", "Domestic Common Stock", "NYSE", "Technology", "N", "2015-01-02", "2026-11-20",
+    ("stocks", "101", "AAA", "Domestic Common Stock", "NYSE", "Technology", "N", "2015-01-02", "2026-11-20",
      "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000001001"),
-    ("SF1", "101", "AAA", "Domestic Common Stock", "NYSE", "Technology", "N", "2015-01-02", "2026-11-20", ""),
-    ("SEP", "102", "BBB", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", "2015-01-06", ""),
-    ("SEP", "103", "CCC", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", HOLDOUT[0],
+    ("fundamentals", "101", "AAA", "Domestic Common Stock", "NYSE", "Technology", "N", "2015-01-02", "2026-11-20", ""),
+    ("stocks", "102", "BBB", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", "2015-01-06", ""),
+    ("stocks", "103", "CCC", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", HOLDOUT[0],
      "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1003"),
-    ("SEP", "104", "DDD", "Domestic Common Stock", "NYSE", "Energy", "N", "2026-02-02", "2026-11-20", ""),
+    ("stocks", "104", "DDD", "Domestic Common Stock", "NYSE", "Energy", "N", "2026-02-02", "2026-11-20", ""),
 ], columns=sharadar.TICKERS_COLUMNS)
 
 
@@ -574,9 +572,28 @@ def test_sharadar_refuses_holdout_and_late_rows_before_reading_any_price(tmp_pat
                               tmp_path / "out", _sharadar_settings())
 
 
+def test_sharadar_reads_stocks_rows_only_and_a_ticker_spelled_like_a_missing_value(tmp_path):
+    # Stock-price rows of a TICKERS export are labelled "stocks"; any other label (the older "SEP" included) is
+    # another table and is counted, not read.
+    assert sharadar.PRICE_TABLE == "stocks"
+    tickers = pd.concat([TICKERS, TICKERS.iloc[[0]].assign(table="SEP", permaticker="106", ticker="FFF"),
+                         TICKERS.iloc[[0]].assign(permaticker="107", ticker="NA",
+                                                  secfilings="https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000001007"),
+                         TICKERS.iloc[[0]].assign(permaticker="108", ticker="NULL", secfilings="")], ignore_index=True)
+    rows = SEP_ROWS + [("NA", "2015-01-05", 1, 40, 300, 39, 40), ("NULL", "2015-01-06", 1, 12, 100, 12, 12)]
+    provenance = sharadar.write_inputs(_sharadar_dir(tmp_path / "s", rows, tickers), tmp_path / "out", _sharadar_settings())
+    assert provenance["details"]["tickers_rows_dropped"]["other_tables"] == 2
+    securities = pd.read_csv(tmp_path / "out/securities.csv", dtype=str, keep_default_na=False)
+    assert securities.set_index("ticker").loc[["NA", "NULL"], "security_id"].tolist() == ["107", "108"]
+    assert "FFF" not in set(securities.ticker) and securities.set_index("ticker").loc["NA", "cik"] == "1007"
+    prices = pd.read_csv(tmp_path / "out/prices.csv", dtype={"security_id": str})
+    assert prices[prices.security_id.isin(["107", "108"])][["security_id", "close_unadjusted"]].values.tolist() == [
+        ["107", 40.0], ["108", 12.0]]
+
+
 def test_sharadar_refuses_ambiguous_joins_and_its_snapshot_master_is_refused_by_the_runner(tmp_path):
     reused = pd.concat([TICKERS, TICKERS.iloc[[2]].assign(permaticker="105")], ignore_index=True)
-    with pytest.raises(ValueError, match="names two SEP securities"):
+    with pytest.raises(ValueError, match="names two stocks securities"):
         sharadar.write_inputs(_sharadar_dir(tmp_path / "a", tickers=reused), tmp_path / "out", _sharadar_settings())
     with pytest.raises(ValueError, match="missing from the TICKERS"):
         sharadar.write_inputs(_sharadar_dir(tmp_path / "b", SEP_ROWS + [("ZZZ", "2015-01-05", 1, 1, 1, 1, 1)]),

@@ -59,22 +59,19 @@ def canonical(payload):
 
 
 DRAFT = REPO / "docs/drafts/EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json"
-# The owner-approved contract (decision sheet sections 1 and 2, as the JSON draft holds them) differs from the draft
-# only here: each open item gets a test stand-in, none a choice, and the dates move to the synthetic panel's window.
-# Every approved rule and reading is used exactly as written (test_the_approved_terms_differ_from_the_draft_only...).
+# The owner-approved contract (decision sheet sections 1 and 2, and section 3 as settled on December 5, as the JSON
+# draft holds them) differs from the draft only here: each open item gets a test stand-in, none a choice; the dates
+# move to the synthetic panel's window; the synthetic panel's filing-hour mix and its NYSE American label (the vendor
+# writes NYSEMKT) get stand-ins; and the synthetic EDGAR files are bounded by date. Every other approved rule and
+# reading is used exactly as written (test_the_approved_terms_differ_from_the_draft_only...).
 APPROVED_STAND_INS = {
     "status": "registered", "campaign_id": CAMPAIGN, "development_start": "2015-01-02", "price_history_start": "2015-01-02",
     "release_history_start": "2015-01-02", "scoring_start": "2015-10-01", "development_end": "2018-12-31",
-    "prices.return_basis": "total_return_adjusted_close",
-    "event_source.plausible_acceptance_window_new_york": {"start": "06:00", "end": "22:00"},
-    "support_thresholds.acceptance_hours": {"expected_window": ["16:00", "18:00"], "minimum_share_in_expected_window": 0.1,
-                                            "implausible_window": ["11:00", "14:00"],
-                                            "maximum_share_in_implausible_window": 0.5},
+    "universe.exchanges": ["NYSE", "NASDAQ", "NYSE American"],
+    "support_thresholds.acceptance_hours.minimum_share_in_expected_window": 0.1,
+    "support_thresholds.acceptance_hours.maximum_share_in_implausible_window": 0.5,
     "input_readings.edgar_acceptance_time_basis": "utc_instant",
     "input_readings.edgar_rows_after_development_end": "refuse",
-    "input_readings.sharadar_sep_columns": dict(close_unadjusted="closeunadj", split_adjusted_close="close",
-                                                split_adjusted_volume="volume", close_adjusted="closeadj"),
-    "input_readings.as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio",
 }
 
 

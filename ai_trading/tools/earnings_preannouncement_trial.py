@@ -250,7 +250,7 @@ FIELDS: dict[str, tuple[str, str]] = {
                "parses every field of every row; rows dated after development_end are then dropped before any other "
                "field of theirs is used)"),
     "input_readings.sharadar_sep_columns": (
-        "IR3", "the SEP columns the Sharadar parser reads, per vendor documentation and unverified on real files: "
+        "IR3", "the SEP columns the Sharadar parser reads, per vendor documentation and the export's header: "
                "{close_unadjusted: closeunadj, split_adjusted_close: close, split_adjusted_volume: volume, "
                "close_adjusted: closeadj under total_return_adjusted_close or close under price_return_dividends_omitted}"),
     "input_readings.as_traded_volume_rebuild": (
@@ -391,8 +391,8 @@ CHOICES: dict[str, tuple[str, ...]] = {
                                                "universe_members_without_release_within_window"),
     "reported_only.cluster_quarter_of": ("entry_session", "exit_session"),
 }
-# The only SEP column reading implemented, per vendor documentation (MUST BE VERIFIED AGAINST REAL FILES); the
-# adjusted close follows OD13.
+# The only SEP column reading implemented, per vendor documentation; the names match the export's header (checked
+# December 5, 2026). The adjusted close follows OD13.
 SHARADAR_SEP_COLUMNS = {"close_unadjusted": "closeunadj", "split_adjusted_close": "close", "split_adjusted_volume": "volume"}
 SHARADAR_RETURN_COLUMN = {"total_return_adjusted_close": "closeadj", "price_return_dividends_omitted": "close"}
 RECORDED_ONLY_FIELDS = {"holdout_policy.consistency_check_adopted":

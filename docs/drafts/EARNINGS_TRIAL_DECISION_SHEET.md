@@ -19,6 +19,13 @@ does not register the contract or claim the trial: registration and the claim
 each still need the owner's word, after the data is in and the support audit
 passes.
 
+**Section 3 settled by recommendation, December 5, 2026.** The owner bought the
+Sharadar Prices plan (full history) and delegated the section 3 rows. Each row
+now carries a recommended value, its reason and where the evidence comes from.
+Two rows (the point-in-time master and the EDGAR acceptance-time basis, IR1)
+are not settled: each needs an owner ruling or new code first. See "Still
+blocks registration" at the end of section 3.
+
 **How the ids work.** The draft numbers its owner decisions 1–15 under "Open
 owner decisions before registration". The runner calls them OD1–OD15, and
 calls the campaign id's date suffix OD0. The A-items (A1–A38) are the runner's
@@ -221,30 +228,81 @@ nothing else (see section 4).
 
 ---
 
-## 3. Cannot be decided yet
+## 3. Settled by recommendation, December 5, 2026 (owner delegated)
 
-These depend on vendor or SEC facts that nobody has checked yet. The repository
-holds no data for them, and this sheet does not guess. Each must be settled
-**before registration**, from documentation or a dates-only probe, because the
-contract is frozen once registered.
+The owner bought the Sharadar Prices plan (full history) and asked for these
+rows to be settled by recommendation. "Documented" names the public page the
+fact comes from. "Checked on the export" means a structural check of the files
+on disk (column names, labels, dates, and how the price columns move on a
+known split or ex-dividend date); no return or outcome was computed, and the
+results stay with the owner, not in this repository. "Unverified" means
+neither. The vendor's files are licensed for personal use and are never
+copied into the repository.
 
-| Id or fact | What must be known | How it will be checked |
-| --- | --- | --- |
-| OD13 (dividends) | Does the Sharadar tier give a total-return adjusted close? Rule fixed in advance: if yes, `total_return_adjusted_close`; if not, `price_return_dividends_omitted`. The runner refuses a data manifest whose declared adjusted-close basis differs from the contract. | Vendor documentation for the chosen tier, before registration. |
-| A8 (plausible filing hours) | The earliest and latest New York time at which EDGAR accepts filings. The runner refuses any filing outside the window, or stamped at midnight. A recollection (not verified) is 06:00–22:00 ET. | SEC.gov EDGAR filer documentation, then the dates-only probe's hour histogram. |
-| A23 (filing-hour check) | Where the after-close peak of results filings normally sits, and what share falls there. This lets the audit catch Eastern clock times wrongly labelled as UTC (that error moves the peak to midday). | Set the window from documentation, then fix the shares before the audit. Using the probe's own histogram to set them would be tuning. |
-| Timestamp basis (contract `input_readings.edgar_acceptance_time_basis`, IR1; parser provenance `accepted_at_basis: utc_instant`) | Is the EDGAR acceptance time a true instant, and in which time zone is it published? The EDGAR parser converts by IR1 (`utc_instant` or `new_york_wall_time`, no default); the runner accepts only true UTC instants with an explicit offset. It cannot prove the basis; A23 catches only the commonest error. | SEC.gov documentation; then compare a few known filings' acceptance times with their press-release times during the probe. |
-| 8-Ks accepted after 17:30 ET | Does EDGAR date them to the next business day, and when are they made public? The draft says the rule is unaffected, but the filing date in a vendor or EDGAR index may not equal the acceptance date. | SEC.gov documentation; the probe checks acceptance time against filing date. |
-| Volume basis (contract `input_readings.as_traded_volume_rebuild`, IR4) | Per vendor documentation (unverified on real files) SEP `volume` is split-adjusted and SEP has no as-traded volume, while `closeunadj` is as traded. The Sharadar parser therefore never reads volume as traded: it rebuilds it by the method IR4 names (no default; implemented: `split_adjusted_rescaled_by_close_ratio`) and declares it rebuilt. How to rebuild it is the open question. | Vendor documentation; then check a known split: as-traded volume and price jump on the split date, adjusted series do not. |
-| Point-in-time master (parser provenance `securities_master_basis`) | Per vendor documentation (unverified on real files) TICKERS is a snapshot, one row per security with current values, delisted names included, and no dated history. The Sharadar parser always declares `static_snapshot` and the runner refuses it; the runner also checks the master's structure (dated rows, changes, delisted names, coverage). Which source gives a point-in-time master is open. | Vendor documentation, then the dates-only probe on delisted names. |
-| CIK in TICKERS | Per vendor documentation (unverified on real files) TICKERS has no CIK column; its `secfilings` link's content is undocumented. Without a CIK, filings cannot be joined to prices, and the 95% resolved-CIK threshold fails. | Vendor documentation, then the probe. |
-| Sharadar EVENTS time of day | Per vendor documentation EVENTS carries a date only, so the runner now refuses `sharadar_events` as OD3. | Vendor documentation. |
-| EDGAR rows after development end (contract `input_readings.edgar_rows_after_development_end`, IR2) | A submissions file runs to the day it was fetched. `refuse` stops on any row dated after development end (also the setting for files bounded by date at acquisition); `drop_after_loading_whole_file` parses every field of every row with `json.loads`, then drops the late rows by date before any other field of theirs is used, and counts them. | Owner decision. |
-| SEP column names (contract `input_readings.sharadar_sep_columns`, IR3) | `closeunadj`, `close`, `volume`, and `closeadj` or `close` for the adjusted close by OD13. | Vendor documentation, then real files. |
-| Benchmark source | Which file gives the SPY adjusted closes. Its provenance must declare the same adjustment basis as the stock returns (OD13); no benchmark parser exists yet. | Owner decision. |
-| Tier's first price date | Sets `price_history_start` and confirms the scoring start (OD2). | Vendor documentation for the chosen tier. |
-| Market-cap input | The reported overlap with a market-cap top 500 needs an optional `market_caps` file. The draft says "shares outstanding"; the runner wants a daily market cap. | Vendor documentation; if none exists, the report says it is unavailable, and nothing is decided by it. |
-| SEC User-Agent string | The SEC asks automated clients to declare who they are. | You supply it; it is not taken from project files. |
+| Id or fact | Recommended value | Reason | Evidence |
+| --- | --- | --- | --- |
+| OD13 (dividends) | `prices.return_basis: total_return_adjusted_close` (SEP `closeadj`) | The rule fixed in advance says: total-return close if the tier has one. `closeadj` is adjusted for splits, stock dividends, cash dividends and spinoffs. | Documented: [sharadar.com/docs/stocks](https://sharadar.com/docs/stocks). Checked on the export (one ex-dividend date). |
+| IR3 (SEP column names) | `{close_unadjusted: closeunadj, split_adjusted_close: close, split_adjusted_volume: volume, close_adjusted: closeadj}` | These are the export's column names, and the only reading the runner implements. | Documented (same page). Checked on the export's header: `ticker, date, open, high, low, close, volume, closeadj, closeunadj, lastupdated`. |
+| IR4 (as-traded volume) | `split_adjusted_rescaled_by_close_ratio` (volume × `close` ÷ `closeunadj`) | `volume` and `close` are adjusted for splits and stock dividends only, and `closeunadj` for nothing, so `close ÷ closeunadj` is exactly the later split factor. Rounding of the two closes carries a small error into the rebuilt volume, which only ranks dollar volume. | Documented (same page; [Sharadar blog](https://sharadar.com/blog/posts/sharadar-stock-prices-fund-prices-and-adjustments): cash dividends and spinoffs do not change volume). Checked on the export (two well-known split dates). |
+| Tier's first price date | `1997-12-31`. Set `price_history_start` and `development_start` to `2004-01-02`. Keep `release_history_start: 2004-08-23` and `scoring_start: 2005-04-01`. | The tier starts long before anything the trial needs. Starting prices on the first session of 2004 gives every trailing window (the 252-session prior return, the 63-session ranking and volatility windows) full data at the first scoring session, and reads no older prices. Item 2.02 took effect on August 23, 2004, so the release history cannot start earlier. | First date documented ("December 1997", sharadar.com/docs/stocks) and checked on the export. Item 2.02 date documented: SEC Release 33-8400; [Perkins Coie summary](https://perkinscoie.com/en/news-insights/sec-amends-form-8-k-to-expand-required-disclosure-and-accelerate.html). |
+| Point-in-time master | **Not settled.** Recommended: an owner ruling that amends the universe rule (below), then a runner change. | TICKERS is a snapshot: one row per security, with the last recorded ticker, category, exchange and sector. With SEP it can date when each security existed (first and last price dates, delisted flag). It cannot date a change of ticker, name, exchange, category or sector. The ACTIONS table (in the plan, not downloaded) dates ticker changes and listing and delisting events, but its documentation lists no exchange or category changes, so it does not close the gap. | Documented: [sharadar.com/docs/tickers](https://sharadar.com/docs/tickers), [sharadar.com/docs/actions](https://sharadar.com/docs/actions). Checked on the export: one row per security. |
+| CIK in TICKERS | From the `secfilings` link (`...&CIK=<10 digits>`), as `cik_from_secfilings` reads it. Keep `minimum_resolved_cik_share: 0.95`. | The vendor documents that the link carries the CIK. A security with no link has no CIK and is not traded (counted). | Documented (sharadar.com/docs/tickers). Link shape checked on the export. |
+| Shared CIK (A11) | Keep `securities_in_universe_categories_and_exchanges` (approved). | A CIK can name several securities (share classes, or an old and a new security after a reorganization). Only those in the universe's categories and exchanges, valid on the day, count. | Checked on the export (structure only). See the category note below. |
+| A8 (plausible filing hours) | `{start: "06:00", end: "22:00"}` New York time | EDGAR accepts filings from 6:00 a.m. to 10:00 p.m. ET on business days. | Documented: SEC page "Determine the Status of My Filing"; Regulation S-T Rule 13 ([17 CFR 232.13](https://www.law.cornell.edu/cfr/text/17/232.13)). Not yet probed. |
+| A23 (filing-hour check) | expected window 16:00–18:00 with at least 0.15 of qualifying filings; implausible window 11:00–14:00 with at most 0.30 | Results 8-Ks cluster just after the close and before the open. Eastern times read as UTC move the after-close peak to 11:00–14:00 and empty 16:00–18:00; true UTC read as Eastern moves the before-open peak to 11:00–13:00. The shares are wide on purpose, so only a whole-file error fails. They are set here, before any filing is read. | Reasoned; unverified. |
+| IR1 (acceptance-time basis) | **Not settled.** Recommended: take the acceptance time from each qualifying filing's own header (`ACCEPTANCE-DATETIME`, New York wall time), not from the submissions JSON. | Public reports from other EDGAR users say the JSON `acceptanceDateTime` is true UTC in some company files and Eastern time in others, and that this changed in October 2026, so no single IR1 value fits every file. They report that the filing header matches the time EDGAR shows on the filing's index page. This needs a header reader that does not exist yet. | Third-party reports, not SEC documentation: [edgartools issue 1501](https://github.com/dgunning/edgartools/issues/1501). Unverified. Probe once the User-Agent is supplied: for about 50 company files, compare the JSON time with the header time of the same filings. |
+| 8-Ks accepted after 17:30 ET | No rule change. | A live filing that starts after 5:30 p.m. ET gets the next business day's filing date and is disseminated the next business day; Form 8-K is not among the forms allowed until 10 p.m. The runner uses the acceptance time and its New York date, never the EDGAR filing date, and such a filing is public before 15:45 the next session. | Documented: 17 CFR 232.13(a)(2) and (a)(4); SEC "Determine the Status of My Filing". |
+| IR2 (EDGAR rows after development end) | `drop_after_loading_whole_file` | A submissions file cannot be bounded by date when fetched, so any file fetched now holds 2026 rows, holdout dates included. Under `refuse` someone would have to trim it by hand, which reads the same rows. These rows are filing records (form, items, dates), not prices or returns. The parser drops them by date before using any other field, and counts them. Nothing in the holdout is scored. | Owner decision, delegated. |
+| Benchmark source | Sharadar Fund Prices (the `funds` table), SPY `closeadj`, rows from `2004-01-02` to `2025-12-31` | SPY is an ETF, so it is not in the stocks table. Fund Prices is in the Prices plan, and its `closeadj` has the same definition as the stocks table (OD13). Alpaca bars are understood to start in 2016, too late for window B. Needs a download (owner's word) and a benchmark parser. | Documented: [sharadar.com/docs/funds](https://sharadar.com/docs/funds). SPY absent from the stocks export (checked). Alpaca start date not re-checked. |
+| Market-cap input | Declared unavailable. | The vendor's market-cap table (DAILY) is in the Fundamentals and Bundle plans, not Prices. The overlap with a market-cap top 500 and the market-cap tercile split are reported as unavailable. They decide nothing. | Documented: [sharadar.com/docs/daily](https://sharadar.com/docs/daily). |
+| Sharadar EVENTS time of day | Unchanged: `sharadar_events` stays refused. | Per vendor documentation EVENTS carries a date only. | Vendor documentation. |
+| SEC User-Agent string | Outstanding: the owner supplies it. | The SEC asks automated clients to declare who they are. | Owner. |
+
+**Exchange label (transcription, not a new decision).** The vendor labels
+NYSE American `NYSEMKT`. The contract draft's `universe.exchanges` now lists
+`["NYSE", "NASDAQ", "NYSEMKT"]`; the runner refuses a listed label that matches
+no security.
+
+**Category labels (for the owner).** Besides `Domestic Common Stock`, the
+vendor uses `Domestic Common Stock Primary Class` and `Domestic Common Stock
+Secondary Class` for companies with more than one listed share class. The
+approved universe lists only `Domestic Common Stock`, so such companies are
+left out entirely. Adding `Domestic Common Stock Primary Class` (and not the
+secondary class) would keep one security per company under A11. This changes
+an approved value, so it is the owner's call; it is not written into the JSON
+draft.
+
+**Point-in-time master: what would have to be decided and built.** The
+runner refuses `static_snapshot` and requires a dated history in which some
+attribute changes. The most defensible option the plan supports:
+
+1. The owner rules that the universe uses each security's **last recorded**
+   category and exchange over its whole priced life, with the security's
+   existence dated by its first and last price dates, and that this is listed
+   as a limitation. The draft's "as of the ranking date" wording changes to
+   match.
+2. The runner gains a declared basis for that master (for example
+   `dated_existence_last_recorded_attributes`), accepts it only from the
+   Sharadar parser, and keeps every structural check except "some attribute
+   changes" (delisted names present, coverage of the scoring window, no price
+   bar outside a security's dates).
+3. The Sharadar parser writes that declaration instead of `static_snapshot`.
+
+ACTIONS is not needed for this: the runner never decides on a ticker, and
+ACTIONS does not date exchange or category changes. A true point-in-time
+history would need another vendor.
+
+### Still blocks registration
+
+1. Point-in-time master: the owner's ruling (step 1 above), then the runner
+   and parser change (code).
+2. IR1: a header-based acceptance-time reader (code), the probe (needs the
+   User-Agent), then IR1 written into the contract.
+3. Benchmark: the Fund Prices download for SPY (owner's word) and a benchmark
+   parser (code). The support audit also needs this file, for its dates.
+4. The SEC User-Agent string (owner).
+5. Optional, before registration: the owner's answer on the category labels.
+6. OD0: the campaign id, set on the registration date.
 
 ---
 

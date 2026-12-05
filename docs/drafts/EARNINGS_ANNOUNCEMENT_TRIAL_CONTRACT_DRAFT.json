@@ -1,7 +1,7 @@
 {
   "campaign_id": null,
   "status": "draft_not_registered",
-  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2). Every null field is still open: campaign_id waits for the registration date (OD0); price_history_start and development_start wait for the tier's first price date; prices.return_basis is OD13; event_source.plausible_acceptance_window_new_york is A8; support_thresholds.acceptance_hours is A23; input_readings.* (IR1-IR4) are open (see that section). Registration, the claim and the single fit each need the owner's word.",
+  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2) and the section 3 values settled by recommendation on 2026-12-05 (owner delegated). Still null: campaign_id waits for the registration date (OD0); input_readings.edgar_acceptance_time_basis (IR1) waits for a reliable acceptance-time source (decision sheet section 3). universe.exchanges uses the vendor's label NYSEMKT for NYSE American. Registration, the claim and the single fit each need the owner's word.",
   "run_kind": "development_trial",
   "runner": "ai_trading/tools/earnings_preannouncement_trial.py",
   "max_trials": 1,
@@ -14,13 +14,13 @@
   "promotion_authority": false,
   "runtime_authority": false,
   "owner_decisions": {
-    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); OD13 stays open.",
+    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); section 3 settled by recommendation on 2026-12-05 (owner delegated), IR1 still open.",
     "approved_on": "2026-11-26",
     "hypothesis_approved": true,
     "window": "B"
   },
-  "development_start": null,
-  "price_history_start": null,
+  "development_start": "2004-01-02",
+  "price_history_start": "2004-01-02",
   "release_history_start": "2004-08-23",
   "scoring_start": "2005-04-01",
   "development_end": "2025-12-31",
@@ -42,7 +42,7 @@
     "exchanges": [
       "NYSE",
       "NASDAQ",
-      "NYSE American"
+      "NYSEMKT"
     ],
     "minimum_unadjusted_close": 10,
     "minimum_history_sessions": 63,
@@ -62,7 +62,10 @@
     "dedupe_days": 60,
     "dedupe_anchor": "last_kept_release",
     "dedupe_boundary": "ignore_if_fewer_days_than_dedupe_days",
-    "plausible_acceptance_window_new_york": null
+    "plausible_acceptance_window_new_york": {
+      "start": "06:00",
+      "end": "22:00"
+    }
   },
   "release_session_rule": {
     "close_time_basis": "actual_session_close",
@@ -108,14 +111,19 @@
     "zero_weight_entries_block_reentry": false
   },
   "prices": {
-    "return_basis": null
+    "return_basis": "total_return_adjusted_close"
   },
   "input_readings": {
-    "note": "Readings that change how the input files are built; each parser records the ones it used and the runner refuses inputs whose readings differ. All open: IR1 and IR2 (EDGAR acceptance-time basis; refuse, drop after loading the whole file, or date-bounded acquisition for rows after development_end) and IR4 (how as-traded volume is rebuilt from SEP's split-adjusted volume) are owner decisions; IR3 (the SEP column names) follows vendor documentation, unverified on real files, and its adjusted close follows OD13.",
+    "note": "Readings that change how the input files are built; each parser records the ones it used and the runner refuses inputs whose readings differ. Settled 2026-12-05 by recommendation: IR2 drop_after_loading_whole_file, IR3 the SEP column names (vendor documentation and the export's header; closeadj by OD13), IR4 split_adjusted_rescaled_by_close_ratio. IR1 stays null: no single basis is safe for the submissions JSON acceptance time; the recommended source is each filing's own header (decision sheet section 3).",
     "edgar_acceptance_time_basis": null,
-    "edgar_rows_after_development_end": null,
-    "sharadar_sep_columns": null,
-    "as_traded_volume_rebuild": null
+    "edgar_rows_after_development_end": "drop_after_loading_whole_file",
+    "sharadar_sep_columns": {
+      "close_unadjusted": "closeunadj",
+      "split_adjusted_close": "close",
+      "split_adjusted_volume": "volume",
+      "close_adjusted": "closeadj"
+    },
+    "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio"
   },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [
@@ -176,7 +184,18 @@
     "minimum_resolved_cik_share": 0.95,
     "minimum_executed_events": 25000,
     "eligible_event_definition": "entered_with_positive_weight",
-    "acceptance_hours": null
+    "acceptance_hours": {
+      "expected_window": {
+        "start": "16:00",
+        "end": "18:00"
+      },
+      "minimum_share_in_expected_window": 0.15,
+      "implausible_window": {
+        "start": "11:00",
+        "end": "14:00"
+      },
+      "maximum_share_in_implausible_window": 0.3
+    }
   },
   "support_audit": {
     "required_before_claim": true,

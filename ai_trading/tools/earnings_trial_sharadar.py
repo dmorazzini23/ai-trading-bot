@@ -5,21 +5,23 @@ directory, which inside the repository must sit under the git-ignored ``data/`` 
 and writes ``securities.csv`` (``SECURITY_COLUMNS``), ``prices.csv`` (``PRICE_COLUMNS``) and
 ``sharadar_provenance.json``, the provenance record (``trial.input_provenance``) the runner verifies.
 
-Each guess about the real exports sits behind one named object, tested only on synthetic fixtures,
-and must be verified against real files before registration: ``TICKERS_COLUMNS`` and
-``securities_from_tickers`` (one row per SEP security, keyed by ``permaticker``, ticker unique),
-``cik_from_secfilings`` (the CIK inside the ``secfilings`` link; per vendor documentation TICKERS
-has no CIK column), the contract's ``input_readings.sharadar_sep_columns`` (which SEP column holds
-which close and volume) and ``as_traded_volume``.
+Each reading of the exports sits behind one named object, tested on synthetic fixtures only:
+``TICKERS_COLUMNS`` and ``securities_from_tickers`` (one row per stock-price security, keyed by
+``permaticker``, ticker unique), ``cik_from_secfilings`` (TICKERS has no CIK column; per vendor
+documentation the ``secfilings`` link carries the CIK), the contract's
+``input_readings.sharadar_sep_columns`` (which SEP column holds which close and volume) and
+``as_traded_volume``. The column names, the ``table`` label, the link's shape and the split
+behaviour of ``close``, ``closeunadj`` and ``volume`` were checked structurally against a real export on
+December 5, 2026.
 
-Per vendor documentation (unverified on real files) a TICKERS export is a snapshot with one row per
+Per vendor documentation a TICKERS export is a snapshot with one row per
 security and no dated history of exchange or category, so the securities it yields are always
 declared ``static_snapshot``, which the runner refuses whatever a manifest says: a point-in-time
 master is an open owner decision. Per the same documentation SEP volume is split-adjusted and SEP
 has no as-traded volume column, so volume is never read as traded: it is always rebuilt, by the
 method the contract's ``input_readings.as_traded_volume_rebuild`` names (an open owner decision with
 no default; only ``split_adjusted_rescaled_by_close_ratio`` is implemented), and declared as
-rebuilt. The adjusted close follows ``prices.return_basis`` (OD13, open).
+rebuilt. The adjusted close follows ``prices.return_basis`` (OD13).
 
 The SEP export's dates are scanned alone first: a row dated inside the research holdout, or after
 development end, stops the parse before any price of it is read. Sharadar exports can be bounded
@@ -47,10 +49,11 @@ LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 MASTER_BASIS = "static_snapshot"
 VOLUME_REBUILDS = ("split_adjusted_rescaled_by_close_ratio",)
-# MUST BE VERIFIED AGAINST REAL FILES: the export's columns and the table code of daily equity prices.
+# The export's columns read here, and the ``table`` label of stock-price rows (vendor documentation lists
+# fundamentals, stocks, funds, insiders and holdings_investor; the SEP rows are labelled ``stocks``).
 TICKERS_COLUMNS = ("table", "permaticker", "ticker", "category", "exchange", "sector", "isdelisted", "firstpricedate",
                    "lastpricedate", "secfilings")
-PRICE_TABLE = "SEP"
+PRICE_TABLE = "stocks"
 SEP_KEYS = ("ticker", "date")
 CIK_IN_LINK = re.compile(r"[?&]CIK=(\d{1,10})(?:&|$)", re.IGNORECASE)
 
@@ -97,7 +100,7 @@ def settings_from_contract(contract: dict[str, Any], root: Path, *, tickers_file
 
 
 def cik_from_secfilings(link: Any) -> str:
-    """MUST BE VERIFIED AGAINST REAL FILES: the SEC company id as the ``CIK=`` query value of the link; blank when absent."""
+    """The SEC company id as the ``CIK=`` query value of the ``secfilings`` link; blank when absent."""
     if link is None or (isinstance(link, float) and np.isnan(link)):
         return ""
     match = CIK_IN_LINK.search(str(link))
@@ -155,8 +158,8 @@ def _balance(counts: Counter[str], prefix: str) -> dict[str, int]:
 def as_traded_volume(chunk: pd.DataFrame, settings: SharadarSettings) -> pd.Series:
     """As-traded volume rebuilt from SEP's split-adjusted volume; the column is never taken as traded.
 
-    MUST BE VERIFIED AGAINST REAL FILES (a known split). ``split_adjusted_rescaled_by_close_ratio`` undoes later
-    splits with the split-adjusted close over the as-traded close; rounding of the closes carries into the result."""
+    ``split_adjusted_rescaled_by_close_ratio`` undoes later splits with the split-adjusted close over the as-traded
+    close; rounding of the closes carries into the result."""
     columns = dict(settings.sep_columns)
     if settings.volume_rebuild != "split_adjusted_rescaled_by_close_ratio":
         raise ValueError(f"as_traded_volume_rebuild {settings.volume_rebuild!r} is not implemented")
@@ -187,7 +190,8 @@ def scan_price_dates(path: Path, settings: SharadarSettings) -> None:
 
 
 def iter_prices(path: Path, settings: SharadarSettings, ids: dict[str, str], counts: Counter[str]) -> Iterator[pd.DataFrame]:
-    """Runner price rows, chunk by chunk, after the date scan; a ticker missing from TICKERS is an error."""
+    """Runner price rows, chunk by chunk, after the date scan; a ticker missing from TICKERS is an error. Only a blank
+    field is missing: a ticker such as ``NA`` or ``NULL`` is a ticker, not a missing value."""
     header = list(pd.read_csv(path, nrows=0).columns)
     columns = dict(settings.sep_columns)
     needed = list(dict.fromkeys([*SEP_KEYS, *(columns[key] for key in sorted(columns))]))
@@ -195,7 +199,8 @@ def iter_prices(path: Path, settings: SharadarSettings, ids: dict[str, str], cou
     if absent:
         raise ValueError(f"SEP export lacks columns:{','.join(absent)}")
     scan_price_dates(path, settings)
-    for chunk in pd.read_csv(path, usecols=needed, dtype={"ticker": str, "date": str}, chunksize=trial.CHUNK_ROWS):
+    for chunk in pd.read_csv(path, usecols=needed, dtype={"ticker": str, "date": str}, keep_default_na=False,
+                             na_values=[""], chunksize=trial.CHUNK_ROWS):
         counts["sep_rows_read"] += len(chunk)
         early = chunk["date"] < settings.price_history_start
         counts["sep_dropped_before_price_history_start"] += int(early.sum())
