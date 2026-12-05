@@ -1050,6 +1050,7 @@ def _run_sampling_buy_with_two_quotes(
     pricing_ask: float,
     price: float = 100.0,
     sampling: bool = True,
+    engine: _DummyExecEngine | None = None,
 ) -> tuple[_DummyExecEngine, object, list[dict[str, object]]]:
     """Submit an opening buy whose caller quote and submit-time quote differ.
 
@@ -1058,7 +1059,7 @@ def _run_sampling_buy_with_two_quotes(
     the submit-time quote the passive limit is priced from.
     """
 
-    engine = _DummyExecEngine()
+    engine = engine if engine is not None else _DummyExecEngine()
     reservations: list[dict[str, object]] = []
     ctx = SimpleNamespace(market_data=None, api=SimpleNamespace(list_positions=lambda: []))
     sampling_cfg: dict[str, object] = {}
@@ -1171,6 +1172,70 @@ def test_passive_sample_priced_from_the_recorded_quote_when_both_agree(
     assert order is not None
     assert len(reservations) == 1
     _assert_sent_and_recorded_at(engine, bid=347.28, ask=347.36)
+
+
+class _AgeRecordingExecEngine(_DummyExecEngine):
+    """Ends a sent order as the live engine does, naming its quote's age."""
+
+    def __init__(self, recorded_quote_age_ms: float | None) -> None:
+        super().__init__()
+        self._recorded_quote_age_ms = recorded_quote_age_ms
+
+    def execute_order(self, *args: object, **kwargs: object) -> object:
+        order = super().execute_order(*args, **kwargs)  # type: ignore[arg-type]
+        self._last_submit_outcome = {
+            "status": "submitted",
+            "reason": None,
+            "recorded_quote_age_ms": self._recorded_quote_age_ms,
+        }
+        return order
+
+
+@pytest.mark.parametrize(
+    ("recorded_quote_age_ms", "expected"),
+    [(15234.5, 15234.5), (-120.0, -120.0), (None, None), (float("nan"), None)],
+    ids=["stale", "clock_skew", "no_age", "nan"],
+)
+def test_passive_sample_records_the_engine_quote_age_without_changing_the_order(
+    monkeypatch,
+    tmp_path,
+    recorded_quote_age_ms: float | None,
+    expected: float | None,
+) -> None:
+    engine, order, _ = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(347.28, 347.36),
+        pricing_bid=347.28,
+        pricing_ask=347.36,
+        price=347.30,
+        engine=_AgeRecordingExecEngine(recorded_quote_age_ms),
+    )
+
+    assert order is not None
+    kwargs = engine.calls[0]["kwargs"]
+    assert kwargs["order_type"] == "limit"
+    assert kwargs["limit_price"] == 347.28
+    assert kwargs["time_in_force"] == "day"
+    assert engine.calls[0]["qty"] == 1
+    quote = kwargs["annotations"]["quote"]
+    # The engine's gates skip this string ts; only the recorded age reads it.
+    assert isinstance(quote["ts"], str)
+    assert "recorded_quote_age_ms" not in quote
+    quote_at_submit = engine._last_submit_outcome["paper_sampling_quote_at_submit"]
+    if expected is None:
+        assert quote_at_submit == {
+            "client_order_id": "cid-two-quotes",
+            "bid": 347.28,
+            "ask": 347.36,
+        }
+    else:
+        assert quote_at_submit == {
+            "client_order_id": "cid-two-quotes",
+            "bid": 347.28,
+            "ask": 347.36,
+            "quote_age_ms": expected,
+        }
 
 
 def test_passive_sample_within_tolerance_records_the_quote_it_was_priced_from(

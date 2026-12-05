@@ -522,3 +522,52 @@ def test_tca_lineage_names_the_quote_a_passive_sample_was_priced_from(
     else:
         assert lineage["paper_sampling_bid_at_submit"] == expected[0]
         assert lineage["paper_sampling_ask_at_submit"] == expected[1]
+
+
+@pytest.mark.parametrize(
+    ("outcome_quote", "expected_age_ms"),
+    [
+        ({"client_order_id": "cid-1", "bid": 99.45, "ask": 99.55, "quote_age_ms": 15234.5}, 15234.5),
+        ({"client_order_id": "cid-1", "bid": 99.45, "ask": 99.55, "quote_age_ms": -120.0}, -120.0),
+        ({"client_order_id": "cid-1", "bid": 99.45, "ask": 99.55, "quote_age_ms": None}, None),
+        ({"client_order_id": "cid-1", "bid": 99.45, "ask": 99.55}, None),
+        (
+            {
+                "client_order_id": "cid-earlier-order",
+                "bid": 99.45,
+                "ask": 99.55,
+                "quote_age_ms": 15234.5,
+            },
+            None,
+        ),
+    ],
+    ids=["stale", "clock_skew", "no_age", "age_absent", "another_order"],
+)
+def test_tca_lineage_names_the_age_of_the_quote_a_passive_sample_was_priced_from(
+    outcome_quote: dict[str, Any],
+    expected_age_ms: float | None,
+) -> None:
+    kwargs = _base_kwargs()
+    tca_kwargs: dict[str, Any] = {}
+    engine = SimpleNamespace(_last_submit_outcome={})
+
+    def _submit_order(*args: Any, **call_kwargs: Any) -> SimpleNamespace:
+        engine._last_submit_outcome = {
+            "status": "submitted",
+            "paper_sampling_quote_at_submit": dict(outcome_quote),
+        }
+        return SimpleNamespace(status="new")
+
+    kwargs["runtime"] = SimpleNamespace(execution_engine=engine)
+    kwargs["submit_order_func"] = _submit_order
+    kwargs["build_order_metrics_and_tca_func"] = lambda **call_kwargs: (
+        tca_kwargs.update(call_kwargs) or ({}, None)
+    )
+
+    execute_netting_submission(**cast(Any, kwargs))
+
+    lineage = tca_kwargs["order_lineage_metadata"]
+    if expected_age_ms is None:
+        assert "paper_sampling_quote_age_ms_at_submit" not in lineage
+    else:
+        assert lineage["paper_sampling_quote_age_ms_at_submit"] == expected_age_ms

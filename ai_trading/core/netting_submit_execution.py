@@ -475,6 +475,7 @@ def execute_netting_submission(
         for source_key, destination_key in (
             ("bid", "paper_sampling_bid_at_submit"),
             ("ask", "paper_sampling_ask_at_submit"),
+            ("quote_age_ms", "paper_sampling_quote_age_ms_at_submit"),
         ):
             quote_value = safe_float(quote_at_submit.get(source_key))
             if quote_value is not None:

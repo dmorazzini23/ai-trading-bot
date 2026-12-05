@@ -221,11 +221,17 @@ def _attach_passive_quote_at_submit(be: Any, quote: Mapping[str, Any]) -> None:
     """Name the quote an admitted passive sample was priced from.
 
     The netting submit path copies it to the order's TCA row beside the
-    arrival quote when its ``client_order_id`` is that order's.
+    arrival quote when its ``client_order_id`` is that order's. When the
+    engine measured that quote's age as it built the order, the age is
+    named too, as ``quote_age_ms``.
     """
     outcome = getattr(be._exec_engine, "_last_submit_outcome", None)
     if isinstance(outcome, dict):
-        outcome["paper_sampling_quote_at_submit"] = dict(quote)
+        quote_at_submit = dict(quote)
+        quote_age_ms = _safe_float(outcome.get("recorded_quote_age_ms"))
+        if quote_age_ms is not None:
+            quote_at_submit["quote_age_ms"] = quote_age_ms
+        outcome["paper_sampling_quote_at_submit"] = quote_at_submit
 
 
 def _resolved_submit_runtime(be: Any, ctx: Any) -> Any:

@@ -619,6 +619,32 @@ def test_pending_tca_row_names_the_quote_a_passive_sample_was_priced_from(
     assert "paper_sampling_ask_at_submit" not in without
 
 
+@pytest.mark.parametrize(
+    ("lineage_age_ms", "expected"),
+    [(15234.5, 15234.5), (-120.0, -120.0), (None, None), ("not-a-number", None)],
+    ids=["stale", "clock_skew", "no_age", "unparsable"],
+)
+def test_pending_tca_row_records_the_sample_quote_age_at_submit(
+    monkeypatch: pytest.MonkeyPatch,
+    lineage_age_ms: object,
+    expected: float | None,
+) -> None:
+    pending = _sampling_pending_row(
+        monkeypatch,
+        {
+            "paper_sampling_bid_at_submit": 348.34,
+            "paper_sampling_ask_at_submit": 348.40,
+            "paper_sampling_quote_age_ms_at_submit": lineage_age_ms,
+        },
+    )
+
+    if expected is None:
+        assert "paper_sampling_quote_age_ms_at_submit" not in pending
+    else:
+        assert pending["paper_sampling_quote_age_ms_at_submit"] == expected
+    assert pending["paper_sampling_bid_at_submit"] == 348.34
+
+
 def test_sampling_pending_row_finalizes_and_resolves_at_the_sent_size(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:

@@ -941,6 +941,34 @@ def _quote_gate_max_age_ms() -> float:
         return 2000.0
 
 
+def _recorded_quote_age_ms(ts_value: Any, *, now: datetime) -> float | None:
+    """Return a quote's age in ms at ``now``, for logs and records only.
+
+    ``ts_value`` is an aware ``datetime`` or an ISO-8601 string with a UTC
+    offset; a naive, unparsable or missing timestamp gives ``None``. The age
+    is not clamped: a quote stamped after ``now`` gives a negative age. No
+    execution gate reads this value; they read ``quote_age_ms``, which
+    ``execute_order`` derives only from a ``datetime`` timestamp.
+    """
+
+    if isinstance(ts_value, str):
+        try:
+            parsed = datetime.fromisoformat(ts_value.strip())
+        except ValueError:
+            return None
+    elif isinstance(ts_value, datetime):
+        parsed = ts_value
+    else:
+        return None
+    try:
+        if parsed.utcoffset() is None:
+            return None
+        age_ms = (now - parsed).total_seconds() * 1000.0
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return age_ms if math.isfinite(age_ms) else None
+
+
 def _safe_decimal(value: Any) -> Decimal:
     """Return Decimal conversion tolerant to broker SDK types."""
 
@@ -21295,6 +21323,9 @@ class ExecutionEngine:
         ask = None
         quote_ts = None
         quote_age_ms: float | None = None
+        # The order's quote age for LIMIT_BASIS and the submit outcome only;
+        # no gate reads it (they read quote_age_ms).
+        recorded_quote_age_ms: float | None = None
         synthetic_quote = False
         price_gate_required = False
         price_gate_ok = True
@@ -22069,6 +22100,10 @@ class ExecutionEngine:
                     )
                 except LIVE_TRADING_FALLBACK_EXC:
                     quote_age_ms = quote_age_ms
+            # Also parses the ISO-string ts the gate path above skips.
+            recorded_quote_age_ms = _recorded_quote_age_ms(
+                ts_candidate, now=datetime.now(UTC)
+            )
             if not synthetic_quote:
                 synthetic_quote = bool(quote_payload_for_provider.get("synthetic"))
                 quote_details = quote_payload_for_provider.get("details")
@@ -22552,6 +22587,12 @@ class ExecutionEngine:
                     age_ms_log = None
                     degrade_due_age = False
 
+        # LIMIT_BASIS keeps the gate-path age when it has one; otherwise it
+        # shows the record-only age (an ISO-string ts the gate path skips).
+        limit_basis_age_ms: int | None = age_ms_log
+        if limit_basis_age_ms is None and recorded_quote_age_ms is not None:
+            limit_basis_age_ms = int(round(recorded_quote_age_ms))
+
         def _sync_runtime_market_state(*, allowed: bool) -> None:
             try:
                 active_provider = "alpaca"
@@ -22637,7 +22678,7 @@ class ExecutionEngine:
                     "side": mapped_side,
                     "provider": provider_for_log,
                     "type": quote_type,
-                    "age_ms": age_ms_log,
+                    "age_ms": limit_basis_age_ms,
                     # The limit at this record (no order is sent on this path).
                     "basis": _limit_quote_position(
                         order_type_normalized,
@@ -22711,7 +22752,7 @@ class ExecutionEngine:
                 "side": mapped_side,
                 "provider": provider_for_log,
                 "type": quote_type,
-                "age_ms": age_ms_log,
+                "age_ms": limit_basis_age_ms,
                 # Where this record's limit sits against the quote. Routing,
                 # policy and far-touch steps after this record can still change
                 # the limit or order type, so it is not necessarily the price
@@ -25467,6 +25508,8 @@ class ExecutionEngine:
             "symbol": symbol,
             "side": lifecycle_side,
             "order_id": str(order_id_display) if order_id_display is not None else None,
+            # Read back by submit_runtime for a passive sample's TCA row.
+            "recorded_quote_age_ms": recorded_quote_age_ms,
         }
 
         logger.info(
