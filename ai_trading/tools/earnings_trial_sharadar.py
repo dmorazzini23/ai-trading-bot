@@ -14,14 +14,24 @@ documentation the ``secfilings`` link carries the CIK), the contract's
 behaviour of ``close``, ``closeunadj`` and ``volume`` were checked structurally against a real export on
 December 5, 2026.
 
-Per vendor documentation a TICKERS export is a snapshot with one row per
-security and no dated history of exchange or category, so the securities it yields are always
-declared ``static_snapshot``, which the runner refuses whatever a manifest says: a point-in-time
-master is an open owner decision. Per the same documentation SEP volume is split-adjusted and SEP
-has no as-traded volume column, so volume is never read as traded: it is always rebuilt, by the
-method the contract's ``input_readings.as_traded_volume_rebuild`` names (an open owner decision with
-no default; only ``split_adjusted_rescaled_by_close_ratio`` is implemented), and declared as
-rebuilt. The adjusted close follows ``prices.return_basis`` (OD13).
+Per vendor documentation a TICKERS export is a snapshot with one row per security, its last recorded
+ticker, category, exchange and sector, and no dated history of them. Under the owner's ruling of
+December 5, 2026 the securities it yields are declared ``dated_existence_last_recorded_attributes``:
+one row per security, valid from its first price date, closed on its last price date when it was
+delisted by development end, carrying its last recorded attributes over its whole life. The runner
+carries that limitation into every result. The snapshot is taken on its export day, so it can hold
+dates after development end, holdout dates included; only the first and last price dates are read,
+and only to compare them with development end, so no such date reaches the output:
+
+* a security first priced after development end is left out (counted);
+* a security delisted after development end was still trading on it, so its row stays open (counted);
+* a security not marked delisted whose last price falls before development end also stays open (counted):
+  the runner sees its missing bars, not a delisting.
+
+Per the same documentation SEP volume is split-adjusted and SEP has no as-traded volume column, so
+volume is never read as traded: it is always rebuilt, by the method the contract's
+``input_readings.as_traded_volume_rebuild`` names (only ``split_adjusted_rescaled_by_close_ratio`` is
+implemented), and declared as rebuilt. The adjusted close follows ``prices.return_basis`` (OD13).
 
 The SEP export's dates are scanned alone first: a row dated inside the research holdout, or after
 development end, stops the parse before any price of it is read. Sharadar exports can be bounded
@@ -47,7 +57,7 @@ from ai_trading.tools.registered_strategy_trial import digest, write_json
 
 LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-MASTER_BASIS = "static_snapshot"
+MASTER_BASIS = trial.DATED_EXISTENCE
 VOLUME_REBUILDS = ("split_adjusted_rescaled_by_close_ratio",)
 # The export's columns read here, and the ``table`` label of stock-price rows (vendor documentation lists
 # fundamentals, stocks, funds, insiders and holdings_investor; the SEP rows are labelled ``stocks``).
@@ -129,7 +139,11 @@ def securities_from_tickers(frame: pd.DataFrame, settings: SharadarSettings, cou
     counts["tickers_dropped_without_price_dates"] += int(unpriced.sum())
     counts["tickers_dropped_first_priced_after_development_end"] += int(later.sum())
     rows, first, last = rows[~(unpriced | later)], first[~(unpriced | later)], last[~(unpriced | later)]
-    delisted = (rows.isdelisted.astype(str) == "Y") & (last != "") & (last <= settings.development_end)
+    marked = rows.isdelisted.astype(str) == "Y"
+    delisted = marked & (last != "") & (last <= settings.development_end)
+    counts["securities_delisted_after_development_end_kept_open"] += int((marked & ~delisted).sum())
+    counts["securities_not_delisted_last_priced_before_development_end_kept_open"] += int(
+        (~marked & (last != "") & (last < settings.development_end)).sum())
     out = pd.DataFrame(dict(security_id=rows.permaticker.astype(str), ticker=rows.ticker.astype(str),
                             cik=rows.secfilings.map(cik_from_secfilings), category=rows.category.astype(str),
                             exchange=rows.exchange.astype(str), sector=rows.sector.fillna("").astype(str),
@@ -248,7 +262,12 @@ def write_inputs(data_dir: Path, output_dir: Path, settings: SharadarSettings, *
                      price_history_start=settings.price_history_start, development_end=settings.development_end,
                      holdout=list(settings.holdout), tickers_rows_read=counts["tickers_rows_read"],
                      securities_written=counts["tickers_rows_written"], tickers_rows_dropped=_balance(counts, "tickers"),
-                     securities_without_cik=counts["securities_without_cik"], sep_rows_read=counts["sep_rows_read"],
+                     securities_without_cik=counts["securities_without_cik"],
+                     securities_delisted_after_development_end_kept_open=counts[
+                         "securities_delisted_after_development_end_kept_open"],
+                     securities_not_delisted_last_priced_before_development_end_kept_open=counts[
+                         "securities_not_delisted_last_priced_before_development_end_kept_open"],
+                     sep_rows_read=counts["sep_rows_read"],
                      price_rows_written=counts["sep_rows_written"], sep_rows_dropped=_balance(counts, "sep"),
                      securities_by_label=label_counts(securities)))
     write_json(out / "sharadar_provenance.json", provenance)

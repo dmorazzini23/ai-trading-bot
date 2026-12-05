@@ -1,21 +1,28 @@
 """Offline parser: SEC EDGAR submissions files already on local disk to the earnings runner's ``filings`` input.
 
 It never downloads anything and holds no download code. The files are acquired separately, on the
-owner's word, declaring the User-Agent the owner supplies; this parser only records a hash of that
-declaration. It reads the per-company submissions JSON files from a local data directory, which
-inside the repository must sit under the git-ignored ``data/`` or ``artifacts/``, and writes
-``filings.csv`` with the runner's ``FILING_COLUMNS`` plus ``filings_provenance.json``.
+owner's word, by ``earnings_trial_edgar_fetch.py``, declaring the User-Agent the owner supplies; this
+parser only records a hash of that declaration. It reads the per-company submissions JSON files from
+a local data directory, and, when the contract says so, each qualifying filing's own header from a
+second directory; inside the repository both must sit under the git-ignored ``data/`` or
+``artifacts/``. It writes ``filings.csv`` with the runner's ``FILING_COLUMNS`` plus
+``filings_provenance.json``. Only filings of the contract's forms that list one of its items are written.
 
 Each guess about the real file layout sits behind one named object, tested only on synthetic
-fixtures, and must be verified against real files before registration: ``SUBMISSION_FILE`` (file
-names), ``submission_columns`` (where the per-filing arrays sit), ``acceptance_instants`` (the
-acceptance-time text) and ``runner_items`` (how items are separated).
+fixtures, and must be verified against real files before registration: ``MAIN_FILE`` and
+``OVERFLOW_PAGE`` (file names), ``submission_columns`` (where the per-filing arrays sit),
+``acceptance_instants`` (the JSON acceptance-time text), ``runner_items`` (how items are separated),
+``header_file_name`` and ``header_acceptance`` (the header's file name and layout).
 
-Two readings are open owner decisions; they are read from the contract's ``input_readings`` (no
-default) and recorded in ``filings_provenance.json``, which the runner checks against the contract:
+Two readings are owner decisions; they are read from the contract's ``input_readings`` (no default)
+and recorded in ``filings_provenance.json``, which the runner checks against the contract:
 
-* ``edgar_acceptance_time_basis``: whether the acceptance time's trailing ``Z`` is a true UTC
-  instant (``utc_instant``) or New York wall time labelled ``Z`` (``new_york_wall_time``);
+* ``edgar_acceptance_time_basis`` (IR1) chooses where the acceptance time comes from and how it is
+  read: ``utc_instant`` reads the submissions JSON ``acceptanceDateTime`` as a true UTC instant;
+  ``new_york_wall_time`` reads each qualifying filing's own header ``ACCEPTANCE-DATETIME`` as New
+  York wall time (public reports say the JSON time is UTC in some company files and New York time in
+  others; ``earnings_trial_edgar_probe.py`` measures that). A New York time that the clock skips or
+  repeats at a daylight-saving change is refused, because its instant cannot be known;
 * ``edgar_rows_after_development_end``: a submissions file runs to the day it was fetched, so it
   holds filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must
   be bounded by date at acquisition or trimmed before it reaches this parser);
@@ -23,18 +30,20 @@ default) and recorded in ``filings_provenance.json``, which the runner checks ag
   every row, the late ones included, is parsed into memory; the late rows are then dropped by date
   before any other field of theirs is used, and counted.
 
-``--sec-user-agent`` is the User-Agent the files were fetched with; only its hash is recorded.
+``--sec-user-agent-file`` names the private file holding the User-Agent the files were fetched with;
+only its hash is recorded, never the text.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,15 +56,21 @@ from ai_trading.tools.registered_strategy_trial import digest, write_json
 LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 ACCEPTANCE_BASES = ("utc_instant", "new_york_wall_time")
+ACCEPTANCE_SOURCES = {"utc_instant": "submissions_json_acceptanceDateTime",
+                      "new_york_wall_time": "filing_header_ACCEPTANCE-DATETIME"}
 LATE_ROW_RULES = ("refuse", "drop_after_loading_whole_file")
 # MUST BE VERIFIED AGAINST REAL FILES: a company's main file, and the overflow pages its ``filings.files`` lists.
 MAIN_FILE = re.compile(r"CIK(\d{10})\.json")
 OVERFLOW_PAGE = re.compile(r"CIK(\d{10})-submissions-\d{3}\.json")
 COMPRESSED_SUFFIXES = (".gz", ".zip", ".bz2", ".xz", ".zst")
-DROP_REASONS = ("after_development_end", "other_forms", "before_release_history_start")
+DROP_REASONS = ("after_development_end", "other_forms", "other_items", "before_release_history_start")
 SUBMISSION_ARRAYS = ("accessionNumber", "form", "items", "acceptanceDateTime", "reportDate")
 # MUST BE VERIFIED AGAINST REAL FILES: e.g. 2024-01-25T16:05:12.000Z; a nonzero fraction is refused.
 ACCEPTANCE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0{1,6})?Z")
+# MUST BE VERIFIED AGAINST REAL FILES: the header's acceptance stamp and accession line (``header_acceptance``).
+HEADER_ACCEPTANCE = re.compile(r"<ACCEPTANCE-DATETIME>[ \t]*(\d{14})")
+HEADER_ACCESSION = re.compile(r"ACCESSION NUMBER:[ \t]*(\d{10}-\d{2}-\d{6})")
+ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
 
 
 @dataclass(frozen=True)
@@ -63,6 +78,7 @@ class EdgarSettings:
     """What the parser needs; the open readings have no default."""
 
     forms: tuple[str, ...]
+    items: tuple[str, ...]
     release_history_start: str
     development_end: str
     holdout: tuple[str, str]
@@ -70,6 +86,7 @@ class EdgarSettings:
     rows_after_development_end: str
     sec_user_agent: str
     contract_sha256: str
+    header_dir: Path | None = None
 
     def __post_init__(self) -> None:
         if self.acceptance_time_basis not in ACCEPTANCE_BASES:
@@ -81,22 +98,40 @@ class EdgarSettings:
                              "there is no default")
         if not self.forms or not all(isinstance(f, str) and f for f in self.forms):
             raise ValueError("forms must be a nonempty list of form types")
+        if not self.items or not all(isinstance(i, str) and i for i in self.items):
+            raise ValueError("items must be a nonempty list of item numbers")
+        if (self.header_dir is not None) != (self.acceptance_time_basis == "new_york_wall_time"):
+            raise ValueError("a header directory is required when edgar_acceptance_time_basis is new_york_wall_time "
+                             "(the filing headers' times) and refused under utc_instant (the submissions JSON times)")
         if not re.fullmatch(r"[0-9a-f]{64}", self.contract_sha256):
             raise ValueError("contract_sha256 must be the sha256 of the contract the filings are parsed for")
         if not self.release_history_start <= self.development_end < self.holdout[0]:
             raise ValueError("release_history_start must not follow development_end, which must fall before the holdout")
 
 
-def settings_from_contract(contract: dict[str, Any], root: Path, *, sec_user_agent: str) -> EdgarSettings:
-    """Forms, dates and the input readings from the validated contract, the holdout from
+def settings_from_contract(contract: dict[str, Any], root: Path, *, sec_user_agent: str,
+                           header_dir: Path | None = None) -> EdgarSettings:
+    """Forms, items, dates and the input readings from the validated contract, the holdout from
     ``<root>/config/research_reset.json``."""
     holdout = trial.policy_holdout(root)
     trial.check_contract_holdout(contract, holdout)
     spec = trial.contract_spec(contract)
-    return EdgarSettings(forms=spec.forms, release_history_start=spec.release_history_start,
+    return EdgarSettings(forms=spec.forms, items=spec.items, release_history_start=spec.release_history_start,
                          development_end=spec.development_end, holdout=holdout,
                          acceptance_time_basis=spec.acceptance_time_basis, rows_after_development_end=spec.late_row_rule,
-                         sec_user_agent=sec_user_agent, contract_sha256=trial.contract_hash(contract))
+                         sec_user_agent=sec_user_agent, contract_sha256=trial.contract_hash(contract),
+                         header_dir=header_dir)
+
+
+def read_user_agent(path: Path) -> str:
+    """The owner's SEC User-Agent from its private file: one nonblank line. A missing or empty file is refused; the
+    text is never logged or written anywhere by these tools."""
+    if not path.is_file():
+        raise ValueError(f"SEC User-Agent file not found: {path}; the owner supplies it")
+    lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"SEC User-Agent file must hold exactly one nonblank line: {path}")
+    return lines[0]
 
 
 def submission_files(data_dir: Path) -> tuple[dict[str, Path], dict[str, Path]]:
@@ -173,16 +208,84 @@ def acceptance_instants(texts: pd.Series, basis: str) -> pd.Series:
     walls = [datetime.fromisoformat(s[:19]) for s in text]
     if basis == "utc_instant":
         return pd.Series([w.replace(tzinfo=UTC) for w in walls], index=texts.index, dtype="datetime64[ns, UTC]")
+    return pd.Series([new_york_instant(wall) for wall in walls], index=texts.index, dtype="datetime64[ns, UTC]")
+
+
+def new_york_instant(wall: datetime) -> datetime:
+    """The UTC instant of a New York wall time; a time the clock skips or repeats is refused."""
+    first, second = wall.replace(tzinfo=trial.NEW_YORK, fold=0), wall.replace(tzinfo=trial.NEW_YORK, fold=1)
+    utc = first.astimezone(UTC)
+    if utc.astimezone(trial.NEW_YORK).replace(tzinfo=None) != wall:
+        raise ValueError(f"New York wall time {wall.isoformat()} does not exist (daylight-saving change)")
+    if first.utcoffset() != second.utcoffset():
+        raise ValueError(f"New York wall time {wall.isoformat()} occurs twice (daylight-saving change); its instant is unknown")
+    return utc
+
+
+def header_file_name(accession: str) -> str:
+    """MUST BE VERIFIED ON THE FIRST REAL REQUEST: the name a filing's header is saved under, the last part of the
+    URL ``earnings_trial_edgar_fetch.header_url`` fetches."""
+    if not ACCESSION.fullmatch(accession):
+        raise ValueError(f"not an EDGAR accession number:{accession}")
+    return f"{accession}.hdr.sgml"
+
+
+def header_acceptance(text: str, accession: str) -> datetime:
+    """The New York wall time in a filing header's ``<ACCEPTANCE-DATETIME>YYYYMMDDHHMMSS`` stamp.
+
+    MUST BE VERIFIED ON THE FIRST REAL REQUEST: the layout, taken from public descriptions of EDGAR's SGML header
+    (the ``.hdr.sgml`` file; an HTML-escaped copy is read the same way). The header must hold exactly one stamp and name this
+    accession on its ``ACCESSION NUMBER:`` line, or it is refused."""
+    plain = html.unescape(text)
+    stamps = HEADER_ACCEPTANCE.findall(plain)
+    if len(stamps) != 1:
+        raise ValueError(f"header of {accession} must hold exactly one ACCEPTANCE-DATETIME stamp; it holds {len(stamps)}")
+    named = set(HEADER_ACCESSION.findall(plain))
+    if named != {accession}:
+        raise ValueError(f"header saved for {accession} names accession(s) {sorted(named) or 'none'}")
+    try:
+        return datetime.strptime(stamps[0], "%Y%m%d%H%M%S")
+    except ValueError:
+        raise ValueError(f"header of {accession} has an impossible ACCEPTANCE-DATETIME:{stamps[0]}") from None
+
+
+def qualifying_rows(columns: dict[str, list[Any]], forms: tuple[str, ...], items: tuple[str, ...], first_day: str,
+                    last_day: str) -> list[int]:
+    """Rows whose JSON acceptance date lies in [first_day, last_day], read first, then whose form is one of ``forms``
+    and whose items include one of ``items``. The fetch tool asks for exactly these rows' headers and the parser
+    needs exactly these, so a header is never fetched for a row the parser drops by date before reading it."""
+    days = [str(v or "")[:10] for v in columns["acceptanceDateTime"]]
+    inside = [i for i, day in enumerate(days) if first_day <= day <= last_day]
+    return [i for i in inside if str(columns["form"][i]) in forms and has_item(columns["items"][i], items)]
+
+
+def has_item(text: Any, items: tuple[str, ...]) -> bool:
+    return bool(set(runner_items(text).split(";")) & set(items))
+
+
+def header_first_day(release_history_start: str) -> str:
+    """One day before the release history: a JSON time read on the wrong clock is off by hours, not days."""
+    return (date.fromisoformat(release_history_start) - timedelta(days=1)).isoformat()
+
+
+def header_instants(cik: str, accessions: list[str], written: pd.Series, settings: EdgarSettings,
+                    context: dict[str, Any]) -> pd.Series:
+    """UTC instants from each filing's own header, read as New York wall time; a missing header stops the parse. The
+    JSON time's offset from the header time is counted (``json_minus_header_hours``) but never used."""
+    if settings.header_dir is None:
+        raise ValueError("header times need a header directory")
     instants = []
-    for wall in walls:
-        first, second = wall.replace(tzinfo=trial.NEW_YORK, fold=0), wall.replace(tzinfo=trial.NEW_YORK, fold=1)
-        utc = first.astimezone(UTC)
-        if utc.astimezone(trial.NEW_YORK).replace(tzinfo=None) != wall:
-            raise ValueError(f"New York wall time {wall.isoformat()} does not exist (daylight-saving change)")
-        if first.utcoffset() != second.utcoffset():
-            raise ValueError(f"New York wall time {wall.isoformat()} occurs twice (daylight-saving change); its instant is unknown")
-        instants.append(utc)
-    return pd.Series(instants, index=texts.index, dtype="datetime64[ns, UTC]")
+    for accession, text in zip(accessions, written.astype(str)):
+        path = settings.header_dir / header_file_name(accession)
+        if not path.is_file():
+            raise ValueError(f"header missing for accession {accession} (CIK {cik}): {path.name}; fetch it with "
+                             "earnings_trial_edgar_fetch.py")
+        context["hashes"].append((path.name, digest(path)))
+        wall = header_acceptance(path.read_text(), accession)
+        instants.append(new_york_instant(wall))
+        offset = (datetime.fromisoformat(text[:19]) - wall).total_seconds() / 3600
+        context["offsets"][f"{offset:g}"] += 1
+    return pd.Series(instants, index=written.index, dtype="datetime64[ns, UTC]")
 
 
 def runner_items(text: Any) -> str:
@@ -218,8 +321,11 @@ def scan_dates(cik: str, columns: dict[str, list[Any]]) -> None:
     trial.strict_dates(_date_texts(columns["reportDate"]), f"CIK{cik}.reportDate", kind="date", required=False)
 
 
-def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSettings, counts: Counter[str]) -> pd.DataFrame:
-    """One file's qualifying-form rows in the runner's schema; rows are dated before anything else of theirs is read."""
+def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSettings, counts: Counter[str],
+                     context: dict[str, Any] | None = None) -> pd.DataFrame:
+    """One file's qualifying rows (a contract form listing a contract item) in the runner's schema; rows are dated
+    before anything else of theirs is read. The acceptance time comes from the source IR1 names."""
+    context = context if context is not None else dict(hashes=[], offsets=Counter())
     scan_dates(cik, columns)
     counts["rows_read"] += len(columns["acceptanceDateTime"])
     written = pd.Series(columns["acceptanceDateTime"], dtype=object).fillna("").astype(str)
@@ -230,10 +336,21 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
     forms = pd.Series(columns["form"], dtype=object).astype(str)
     chosen = keep & forms.isin(settings.forms)
     counts["dropped_other_forms"] += int((keep & ~chosen).sum())
-    index = chosen[chosen].index
+    listed = pd.Series(False, index=chosen.index)
+    listed[chosen] = [has_item(columns["items"][i], settings.items) for i in chosen[chosen].index]
+    counts["dropped_other_items"] += int((chosen & ~listed).sum())
+    if settings.acceptance_time_basis == "new_york_wall_time":  # no header is needed for a row far before the history
+        old = listed & (written.str[:10] < header_first_day(settings.release_history_start))
+        counts["dropped_before_release_history_start"] += int(old.sum())
+        listed &= ~old
+    index = listed[listed].index
     if not len(index):
         return pd.DataFrame(columns=trial.FILING_COLUMNS)
-    instants = acceptance_instants(written[index], settings.acceptance_time_basis)
+    if settings.acceptance_time_basis == "utc_instant":
+        instants = acceptance_instants(written[index], settings.acceptance_time_basis)
+    else:
+        instants = header_instants(cik, [str(columns["accessionNumber"][i]) for i in index], written[index], settings,
+                                   context)
     utc_day = instants.dt.strftime("%Y-%m-%d")
     ny_day = instants.dt.tz_convert(trial.NEW_YORK).dt.strftime("%Y-%m-%d")
     report = pd.Series([columns["reportDate"][i] for i in index], index=index, dtype=object).fillna("").astype(str)
@@ -256,7 +373,8 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
     return frame[trial.FILING_COLUMNS]
 
 
-def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], hashes: list[tuple[str, str]]) -> Iterator[pd.DataFrame]:
+def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], hashes: list[tuple[str, str]],
+                 offsets: Counter[str] | None = None) -> Iterator[pd.DataFrame]:
     """Runner-schema filings per company: its main file, then each overflow page it lists, in listed order.
 
     A listed page that is absent stops the parse before any of that company's rows is read, naming the page; a page
@@ -282,7 +400,11 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
             if content is None:
                 hashes.append((path.name, digest(path)))
                 content = json.loads(path.read_text())
-            frame = parse_submission(cik, submission_columns(content, cik), settings, counts)
+            context: dict[str, Any] = dict(hashes=[], offsets=Counter())
+            frame = parse_submission(cik, submission_columns(content, cik), settings, counts, context)
+            hashes.extend(context["hashes"])
+            if offsets is not None:
+                offsets.update(context["offsets"])
             for accession in frame.accession:
                 if accession in seen and seen[accession] != cik:
                     co_registrant.setdefault(accession, {seen[accession]}).add(cik)
@@ -310,16 +432,21 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
     out = trial.local_data_directory(output_dir, root)
     if not source.is_dir():
         raise ValueError(f"EDGAR data directory does not exist: {source}")
+    if settings.header_dir is not None:
+        headers = trial.local_data_directory(settings.header_dir, root)
+        if not headers.is_dir() or headers == source:
+            raise ValueError(f"EDGAR header directory must exist and differ from the submissions directory: {headers}")
     out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     hashes: list[tuple[str, str]] = []
+    offsets: Counter[str] = Counter()
     target, partial = out / "filings.csv", out / "filings.csv.partial"
     target.unlink(missing_ok=True)
     finished = False
     try:
         with partial.open("w") as stream:
             stream.write(",".join(trial.FILING_COLUMNS) + "\n")
-            for frame in iter_filings(source, settings, counts, hashes):
+            for frame in iter_filings(source, settings, counts, hashes, offsets):
                 counts["rows_written"] += len(frame)
                 frame.to_csv(stream, header=False, index=False)
         dropped = {reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}
@@ -336,28 +463,36 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         declarations={"filings": dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")},
         readings=dict(edgar_acceptance_time_basis=settings.acceptance_time_basis,
                       edgar_rows_after_development_end=settings.rows_after_development_end),
-        details=dict(source_format="sec_edgar_submissions_json", files=len(hashes),
+        details=dict(source_format="sec_edgar_submissions_json",
+                     acceptance_time_source=ACCEPTANCE_SOURCES[settings.acceptance_time_basis], files=len(hashes),
                      files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(), forms=list(settings.forms),
                      release_history_start=settings.release_history_start, development_end=settings.development_end,
                      holdout=list(settings.holdout),
                      sec_user_agent_sha256=hashlib.sha256(settings.sec_user_agent.encode()).hexdigest(),
                      files_read=counts["files_read"], rows_read=counts["rows_read"], rows_written=counts["rows_written"],
-                     rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}))
+                     rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS},
+                     json_minus_header_hours=dict(sorted(offsets.items()))))
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
     parser.add_argument("--repository-root", type=Path, required=True, help="the git top-level of the running code; holds config/research_reset.json (the holdout)")
     parser.add_argument("--contract", type=Path, required=True, help="the contract: forms and the release history window")
     parser.add_argument("--data-dir", type=Path, required=True, help="local submissions JSON files (git-ignored)")
     parser.add_argument("--output-dir", type=Path, required=True, help="where filings.csv is written (git-ignored)")
-    parser.add_argument("--sec-user-agent", required=True, help="the User-Agent the files were fetched with (owner supplied)")
+    parser.add_argument("--sec-user-agent-file", type=Path, required=True,
+                        help="private file holding the User-Agent the files were fetched with (owner supplied; only its "
+                             "hash is recorded)")
+    parser.add_argument("--header-dir", type=Path,
+                        help="local filing headers (git-ignored); required when IR1 is new_york_wall_time")
     args = parser.parse_args(argv)
     root = trial.require_repository_root(args.repository_root)
     contract = json.loads((root / args.contract).resolve().read_text())
-    settings = settings_from_contract(contract, root, sec_user_agent=args.sec_user_agent)
+    settings = settings_from_contract(contract, root, sec_user_agent=read_user_agent(args.sec_user_agent_file),
+                                      header_dir=args.header_dir)
     provenance = write_filings(args.data_dir, args.output_dir, settings, root=root)
     LOGGER.info("EARNINGS_TRIAL_EDGAR_PARSED", extra={k: v for k, v in provenance["details"].items() if isinstance(v, int | str)})
     return 0

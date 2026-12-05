@@ -842,6 +842,20 @@ def _run(root, mode, manifest, out=None, contract_path="config/trial.json"):
                              data_manifest=manifest, synthetic_inputs=True)
 
 
+def test_every_audit_and_preflight_carries_the_securities_master_limitation(tmp_path, monkeypatch):
+    # The dated-existence master's limitation (MASTER_LIMITATIONS) is written into every result built on it; here the
+    # synthetic point-in-time master is given a stand-in limitation to follow it through the stages.
+    monkeypatch.setitem(trial.MASTER_LIMITATIONS, trial.POINT_IN_TIME, "stated limitation (test stand-in)")
+    state_path, manifest = _register(tmp_path)
+    audit = _run(tmp_path, "support-audit", manifest)
+    written = json.loads((tmp_path / "artifacts/out/support_audit.json").read_text())
+    assert audit["limitations"] == written["limitations"] == ["stated limitation (test stand-in)"]
+    preflight = _run(tmp_path, "preflight", manifest)
+    assert preflight["limitations"] == json.loads((tmp_path / "artifacts/out/preflight.json").read_text())["limitations"]
+    assert preflight["limitations"] == ["stated limitation (test stand-in)"]
+    assert json.loads(state_path.read_text())["trials"] == []
+
+
 def test_the_stages_claim_exactly_once_and_never_silently(tmp_path, monkeypatch):
     state_path, manifest = _register(tmp_path)
     original = trial.ManifestReader.price_matrices
@@ -870,7 +884,9 @@ def test_the_stages_claim_exactly_once_and_never_silently(tmp_path, monkeypatch)
     assert report["holdout_evaluated"] is False and report["orders_sent"] == 0 and report["promotion_authority"] is False
     assert report["support_audit"]["scoring_sessions"] == report["scoring_sessions"]  # one quantity before and after the claim
     assert report["input_declarations"] == DECLARATIONS
-    assert {"tools/earnings_trial_edgar.py", "tools/earnings_trial_sharadar.py", "config/research_policy.py",
+    assert report["limitations"] == preflight["limitations"] == audit["limitations"] == []  # a point-in-time master
+    assert {"tools/earnings_trial_edgar.py", "tools/earnings_trial_sharadar.py", "tools/earnings_trial_sharadar_funds.py",
+            "config/research_policy.py",
             "library:pandas_market_calendars"} <= set(preflight["code"])
     trials = json.loads(state_path.read_text())["trials"]
     assert len(trials) == 1 and trials[0]["status"] == report["decision"]
@@ -991,10 +1007,11 @@ def test_a_real_run_accepts_no_synthetic_or_unparsed_input(tmp_path):
     with pytest.raises(ValueError, match="adapter 'synthetic_fixture_not_market_data' is not accepted"):
         trial.ManifestReader(manifest, payload, canonical(payload), SPEC, holdout=POLICY_HOLDOUT)
     readings = {key: SPEC.input_readings[key] for key in trial.ADAPTER_READINGS[trial.SHARADAR_ADAPTER]}
-    for name, declared, match in (("benchmark", {}, "benchmark source is an open owner decision"),
+    for name, declared, match in (("benchmark", {}, "only ai_trading/tools/earnings_trial_sharadar_funds.py writes"),
                                   ("securities", dict(securities_master_basis="point_in_time_history"),
                                    "contradicts what ai_trading/tools/earnings_trial_sharadar.py writes")):
-        # a hand-made record naming the real parser: the benchmark has no parser; the Sharadar securities are a snapshot
+        # a hand-made record naming the Sharadar stocks parser: it writes no benchmark, and its securities are never a
+        # point-in-time history
         record = trial.input_provenance(adapter=trial.SHARADAR_ADAPTER, contract_sha256=canonical(payload),
                                         outputs={name: tmp_path / f"{name}.csv"}, declarations={name: declared},
                                         readings=readings, details={})

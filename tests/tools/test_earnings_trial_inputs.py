@@ -4,8 +4,10 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import shutil
 import subprocess
+import urllib.error
 from datetime import time, timedelta
 from pathlib import Path
 
@@ -15,7 +17,10 @@ import pytest
 from ai_trading.config.research_policy import holdout_window
 from ai_trading.tools import earnings_preannouncement_trial as trial
 from ai_trading.tools import earnings_trial_edgar as edgar
+from ai_trading.tools import earnings_trial_edgar_fetch as fetch
+from ai_trading.tools import earnings_trial_edgar_probe as probe
 from ai_trading.tools import earnings_trial_sharadar as sharadar
+from ai_trading.tools import earnings_trial_sharadar_funds as funds
 
 REPO = Path(__file__).resolve().parents[2]
 POLICY = REPO / "config/research_reset.json"
@@ -184,10 +189,10 @@ def test_the_parsers_refuse_a_non_iso_or_blank_date_before_any_other_value(tmp_p
     tickers.loc[2, "lastpricedate"] = "01/06/2015"
     with pytest.raises(trial.DateFormatRefused, match="TICKERS.lastpricedate"):
         sharadar.write_inputs(_sharadar_dir(tmp_path / "c", tickers=tickers), tmp_path / "out", _sharadar_settings())
-    for k, (bad, match) in enumerate(((("0001-16-000009", {"not": "a form"}, "2.02", "09/15/2026 16:30", "2016-05-03"), "acceptanceDateTime"),
-                       (("0001-16-000009", {"not": "a form"}, "2.02", None, "2016-05-03"), "acceptanceDateTime is blank"),
-                       (("0001-16-000009", {"not": "a form"}, "2.02", "2016-02-30T20:30:00.000Z", ""), "real calendar"),
-                       (("0001-16-000009", {"not": "a form"}, "2.02", "2016-05-03T20:30:00.000Z", "05/03/2016"),
+    for k, (bad, match) in enumerate(((("0000000001-16-000009", {"not": "a form"}, "2.02", "09/15/2026 16:30", "2016-05-03"), "acceptanceDateTime"),
+                       (("0000000001-16-000009", {"not": "a form"}, "2.02", None, "2016-05-03"), "acceptanceDateTime is blank"),
+                       (("0000000001-16-000009", {"not": "a form"}, "2.02", "2016-02-30T20:30:00.000Z", ""), "real calendar"),
+                       (("0000000001-16-000009", {"not": "a form"}, "2.02", "2016-05-03T20:30:00.000Z", "05/03/2016"),
                         "reportDate must be a strict ISO date"))):
         with pytest.raises(trial.DateFormatRefused, match=match):
             edgar.write_filings(_edgar_dir(tmp_path / f"e{k}", MAIN_ROWS[:1] + [bad]), tmp_path / "out", _edgar_settings())
@@ -318,22 +323,22 @@ def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001", liste
 
 
 def _edgar_settings(**changes):
-    values = dict(forms=("8-K",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
+    values = dict(forms=("8-K",), items=("2.02",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
                   acceptance_time_basis="utc_instant", rows_after_development_end="drop_after_loading_whole_file",
                   sec_user_agent="synthetic-test-agent", contract_sha256=trial.contract_hash(example()))
     return edgar.EdgarSettings(**(values | changes))
 
 
 MAIN_ROWS = [
-    ("0001-16-000001", "8-K", "2.02,9.01", "2016-05-03T20:30:00.000Z", "2016-05-03"),
-    ("0001-16-000002", "10-Q", "", "2016-05-04T20:30:00.000Z", "2016-03-31"),
-    ("0001-16-000003", "8-K/A", "2.02", "2016-05-06T14:00:00.000Z", "2016-05-03"),
-    ("0001-26-000004", "8-K", "2.02", f"{HOLDOUT[0]}T20:30:00.000Z", HOLDOUT[0]),
-    ("0001-26-000005", "8-K", "2.02", "2026-01-05T20:30:00.000Z", "2026-01-05"),
+    ("0000000001-16-000001", "8-K", "2.02,9.01", "2016-05-03T20:30:00.000Z", "2016-05-03"),
+    ("0000000001-16-000002", "10-Q", "", "2016-05-04T20:30:00.000Z", "2016-03-31"),
+    ("0000000001-16-000003", "8-K/A", "2.02", "2016-05-06T14:00:00.000Z", "2016-05-03"),
+    ("0000000001-26-000004", "8-K", "2.02", f"{HOLDOUT[0]}T20:30:00.000Z", HOLDOUT[0]),
+    ("0000000001-26-000005", "8-K", "2.02", "2026-01-05T20:30:00.000Z", "2026-01-05"),
 ]
 PAGE_ROWS = [
-    ("0001-14-000006", "8-K", "2.02", "2014-11-03T12:00:00.000Z", "2014-11-03"),
-    ("0001-15-000007", "8-K", "5.02, 2.02", "2015-08-04T11:30:00.000Z", "2015-07-31"),
+    ("0000000001-14-000006", "8-K", "2.02", "2014-11-03T12:00:00.000Z", "2014-11-03"),
+    ("0000000001-15-000007", "8-K", "5.02, 2.02", "2015-08-04T11:30:00.000Z", "2015-07-31"),
 ]
 
 
@@ -343,12 +348,14 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
     written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
     assert list(written.columns) == trial.FILING_COLUMNS
     assert written.to_dict("records") == [  # the main file, then the overflow page it lists
-        dict(accession="0001-16-000001", cik="1001", form="8-K", items="2.02;9.01", accepted_at="2016-05-03T20:30:00+00:00",
+        dict(accession="0000000001-16-000001", cik="1001", form="8-K", items="2.02;9.01", accepted_at="2016-05-03T20:30:00+00:00",
              period_of_report="2016-05-03"),
-        dict(accession="0001-15-000007", cik="1001", form="8-K", items="5.02;2.02", accepted_at="2015-08-04T11:30:00+00:00",
+        dict(accession="0000000001-15-000007", cik="1001", form="8-K", items="5.02;2.02", accepted_at="2015-08-04T11:30:00+00:00",
              period_of_report="2015-07-31")]
     details = provenance["details"]
-    assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, before_release_history_start=1)
+    assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, other_items=0,
+                                           before_release_history_start=1)
+    assert details["acceptance_time_source"] == "submissions_json_acceptanceDateTime"
     assert details["rows_read"] == 7 and details["rows_written"] == 2 and details["files_read"] == 2
     assert provenance["network_used"] is False
     assert "synthetic-test-agent" not in (tmp_path / "out/filings_provenance.json").read_text()
@@ -359,7 +366,7 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
                            provenance={"filings": tmp_path / "out/filings_provenance.json"})
     assert reader.declarations()["filings"] == dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")
     parsed = reader.filings(spec)
-    assert sorted(parsed.accession) == ["0001-15-000007", "0001-16-000001"]
+    assert sorted(parsed.accession) == ["0000000001-15-000007", "0000000001-16-000001"]
     assert str(parsed.accepted_at.iloc[0].tz) == "America/New_York"
 
 
@@ -422,21 +429,33 @@ def test_edgar_open_settings_are_required(changes, match):
         _edgar_settings(**changes)
 
 
-def test_edgar_cli_requires_the_user_agent_and_reads_the_holdout_from_the_policy(tmp_path):
+def test_edgar_cli_requires_the_user_agent_file_and_reads_the_holdout_from_the_policy(tmp_path):
     source, out = tmp_path / "data/edgar", tmp_path / "artifacts/out"
+    agent = tmp_path / "private/user_agent"
     base = ["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source)]
     with pytest.raises(SystemExit):
         edgar.main([*base, "--output-dir", str(out)])
+    with pytest.raises(SystemExit):  # the text itself is never taken from the command line
+        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent", "synthetic-test-agent"])
     with pytest.raises(SystemExit):  # the readings come from the contract, never from the command line
-        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent", "synthetic-test-agent",
+        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent),
                     "--acceptance-time-basis", "utc_instant"])
     _policy(tmp_path)
     _edgar_dir(source, MAIN_ROWS[:3])
+    with pytest.raises(ValueError, match="User-Agent file not found"):
+        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent)])
+    agent.parent.mkdir()
+    for text, match in (("", "exactly one nonblank line"), ("one\ntwo\n", "exactly one nonblank line")):
+        agent.write_text(text)
+        with pytest.raises(ValueError, match=match):
+            edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent)])
+    agent.write_text("synthetic-test-agent\n")
     with pytest.raises(ValueError, match="data/ or artifacts/"):
-        edgar.main([*base, "--output-dir", str(tmp_path / "out"), "--sec-user-agent", "synthetic-test-agent"])
-    assert edgar.main([*base, "--output-dir", str(out), "--sec-user-agent", "synthetic-test-agent"]) == 0
+        edgar.main([*base, "--output-dir", str(tmp_path / "out"), "--sec-user-agent-file", str(agent)])
+    assert edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent)]) == 0
     written = json.loads((out / "filings_provenance.json").read_text())
     assert written["details"]["holdout"] == list(HOLDOUT)
+    assert "synthetic-test-agent" not in (out / "filings_provenance.json").read_text()
     assert written["readings"]["edgar_rows_after_development_end"] == example()["input_readings"]["edgar_rows_after_development_end"]
     with pytest.raises(ValueError, match="not the git top-level"):
         REAL_ROOT_CHECK(tmp_path)
@@ -483,7 +502,7 @@ def test_edgar_counts_every_co_registrant_accession_before_refusing(tmp_path):
     source = _edgar_dir(tmp_path / "a", MAIN_ROWS[:1])
     _edgar_dir(source, MAIN_ROWS[:1], cik="0000002002")
     _edgar_dir(source, MAIN_ROWS[:1], cik="0000003003")
-    with pytest.raises(ValueError, match="1 accession.*co-registrant.*0001-16-000001 under CIKs 1001, 2002, 3003.*open owner"):
+    with pytest.raises(ValueError, match="1 accession.*co-registrant.*0000000001-16-000001 under CIKs 1001, 2002, 3003.*open owner"):
         edgar.write_filings(source, tmp_path / "out", _edgar_settings())
 
 
@@ -543,7 +562,12 @@ def test_sharadar_exports_become_runner_securities_and_prices_the_runner_reads(t
     assert provenance["declarations"] == dict(
         prices=dict(close_unadjusted="as_traded", volume_unadjusted="as_traded_rebuilt_by:split_adjusted_rescaled_by_close_ratio",
                     close_adjusted="total_return_adjusted_close"),
-        securities=dict(securities_master_basis="static_snapshot"))
+        securities=dict(securities_master_basis=trial.DATED_EXISTENCE))
+    # Snapshot facts: DDD (first priced after development end) is left out; CCC, delisted only after development end
+    # (in the holdout), stays open, and no date after development end reaches the output.
+    assert details["securities_delisted_after_development_end_kept_open"] == 1
+    assert details["securities_not_delisted_last_priced_before_development_end_kept_open"] == 0
+    assert "104" not in set(securities.security_id) and securities.valid_to.max() <= "2018-12-31"
     records = {"prices": tmp_path / "out/sharadar_provenance.json"}
     reader, _ = _reader(tmp_path / "inputs", {"prices": tmp_path / "out/prices.csv"}, provenance=records)
     present, arrays = reader.price_matrices(["close_unadjusted"], ["2015-01-02", "2015-01-05", "2015-01-06"],
@@ -617,16 +641,394 @@ def test_sharadar_refuses_ambiguous_joins_and_its_snapshot_master_is_refused_by_
                               tmp_path / "out", _sharadar_settings())
     assert sharadar.cik_from_secfilings("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193") == "320193"
     assert sharadar.cik_from_secfilings(None) == sharadar.cik_from_secfilings("https://example.invalid/") == ""
-    # The TICKERS snapshot is refused by the runner whatever the manifest says: the manifest cannot declare it.
+    # The TICKERS rows carry the dated-existence basis of the owner's ruling (December 5, 2026). The runner accepts
+    # it from this parser only, still checks the master's structure, and carries the limitation into every result.
     sharadar.write_inputs(_sharadar_dir(tmp_path / "c"), tmp_path / "out", _sharadar_settings())
     records = {name: tmp_path / "out/sharadar_provenance.json" for name in ("prices", "securities")}
     files = {"prices": tmp_path / "out/prices.csv", "securities": tmp_path / "out/securities.csv"}
-    with pytest.raises(ValueError, match="static securities snapshot"):
-        _reader(tmp_path / "inputs", files, provenance=records)
-    record = json.loads(records["securities"].read_text())
-    record["declarations"]["securities"] = dict(securities_master_basis="point_in_time_history")
+    reader, _ = _reader(tmp_path / "inputs", files, provenance=records)
+    assert reader.master_basis() == trial.DATED_EXISTENCE and len(reader.securities()) == 3
+    assert trial.input_limitations(reader.declarations()) == [trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]]
+    assert "last recorded values" in trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]
+    for k, basis in enumerate(("static_snapshot", "point_in_time_history", "dated_existence")):  # hand edits
+        record = json.loads(records["securities"].read_text())
+        record["declarations"]["securities"] = dict(securities_master_basis=basis)
+        (tmp_path / f"forged{k}.json").write_text(json.dumps(record))
+        with pytest.raises(ValueError, match="contradicts what ai_trading/tools/earnings_trial_sharadar.py writes"):
+            _reader(tmp_path / f"inputs{k + 2}", files, provenance=dict(records, securities=tmp_path / f"forged{k}.json"))
+    with pytest.raises(ValueError, match="no dated history"):  # the same rows declared a point-in-time history
+        _reader(tmp_path / "inputs9", {"securities": tmp_path / "out/securities.csv"})[0].securities()
+
+
+def test_the_dated_existence_basis_keeps_every_structural_check_but_attribute_changes():
+    spec = trial.contract_spec(example())
+    one_row = pd.DataFrame([("S1", "AAA", "1001", "Domestic Common Stock", "NYSE", "", "2010-01-04", ""),
+                            ("S2", "BBB", "1002", "Domestic Common Stock", "NYSE", "", "2010-01-04", "2016-06-30")],
+                           columns=trial.SECURITY_COLUMNS)
+    checks = trial.check_master_history(one_row, spec, trial.DATED_EXISTENCE)
+    assert checks["basis"] == trial.DATED_EXISTENCE and checks["securities_with_attribute_changes"] == 0
+    with pytest.raises(ValueError, match="no dated history"):
+        trial.check_master_history(one_row, spec, trial.POINT_IN_TIME)
+    two_rows = pd.concat([one_row, one_row.iloc[[1]].assign(ticker="BBB2", valid_from="2016-07-01", valid_to="")])
+    with pytest.raises(ValueError, match="one row per security"):
+        trial.check_master_history(two_rows, spec, trial.DATED_EXISTENCE)
+    with pytest.raises(ValueError, match="delisted names are missing"):
+        trial.check_master_history(one_row.assign(valid_to=""), spec, trial.DATED_EXISTENCE)
+    with pytest.raises(ValueError, match="ends before it starts"):
+        trial.check_master_history(one_row.assign(valid_to=["", "2009-01-02"]), spec, trial.DATED_EXISTENCE)
+    with pytest.raises(ValueError, match="not accepted"):
+        trial.check_master_history(one_row, spec, "static_snapshot")
+    with pytest.raises(ValueError, match="not accepted"):
+        trial.master_basis({"securities": {"securities_master_basis": "static_snapshot"}})
+    assert trial.input_limitations({"securities": {"securities_master_basis": trial.POINT_IN_TIME}}) == []
+
+
+# --- the benchmark: Sharadar fund prices -----------------------------------------------------------------
+
+FUND_COLUMNS = ["ticker", "date", "open", "high", "low", "close", "volume", "closeadj", "closeunadj", "lastupdated"]
+FUND_SESSIONS = ("2015-01-02", "2015-01-05", "2015-01-06")
+
+
+def _fund_rows(rows):
+    return pd.DataFrame([(t, d, 1, 1, 1, close, 100, adj, close, "2026-12-04") for t, d, close, adj in rows],
+                        columns=FUND_COLUMNS)
+
+
+FUND_ROWS = [("SPY", "2014-12-31", 200.0, 180.0), ("SPY", "2015-01-02", 201.0, 181.0), ("QQQ", "2015-01-02", 100.0, 99.0),
+             ("SPY", "2015-01-05", 202.0, 182.0), ("SPY", "2015-01-06", 203.0, 183.0)]
+
+
+def _funds_dir(directory: Path, rows=FUND_ROWS) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    _fund_rows(rows).to_csv(directory / "funds.csv", index=False)
+    return directory
+
+
+def _funds_settings(**changes):
+    values = dict(symbol="SPY", price_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
+                  return_basis="total_return_adjusted_close", sessions=FUND_SESSIONS, funds_file="funds.csv",
+                  contract_sha256=trial.contract_hash(example()))
+    return funds.FundsSettings(**(values | changes))
+
+
+def test_the_funds_parser_writes_the_benchmark_the_runner_accepts(tmp_path):
+    provenance = funds.write_benchmark(_funds_dir(tmp_path / "s"), tmp_path / "out", _funds_settings())
+    written = pd.read_csv(tmp_path / "out/benchmark.csv")
+    assert list(written.columns) == trial.BENCHMARK_COLUMNS
+    assert written.values.tolist() == [["SPY", "2015-01-02", 181.0], ["SPY", "2015-01-05", 182.0], ["SPY", "2015-01-06", 183.0]]
+    assert provenance["adapter"] == trial.FUNDS_ADAPTER and provenance["readings"] == {}
+    assert provenance["declarations"] == dict(benchmark=dict(symbol="SPY", close_adjusted="total_return_adjusted_close"))
+    details = provenance["details"]
+    assert details["rows_dropped"] == dict(before_price_history_start=1, other_symbols=1) and details["rows_written"] == 3
+    assert details["source_column"] == "closeadj" and (details["first_session"], details["last_session"]) == FUND_SESSIONS[::2]
+    reader, _ = _reader(tmp_path / "inputs", {"benchmark": tmp_path / "out/benchmark.csv"},
+                        provenance={"benchmark": tmp_path / "out/benchmark_provenance.json"})
+    assert reader.benchmark().close_adjusted.tolist() == [181.0, 182.0, 183.0]
+    funds.write_benchmark(_funds_dir(tmp_path / "p"), tmp_path / "out2", _funds_settings(
+        return_basis="price_return_dividends_omitted"))  # the OD13 basis picks the column
+    assert pd.read_csv(tmp_path / "out2/benchmark.csv").close_adjusted.tolist() == [201.0, 202.0, 203.0]
+    record = json.loads((tmp_path / "out/benchmark_provenance.json").read_text())
+    record["declarations"]["benchmark"]["close_adjusted"] = "price_return_dividends_omitted"  # hand edit
     (tmp_path / "forged.json").write_text(json.dumps(record))
-    with pytest.raises(ValueError, match="contradicts what ai_trading/tools/earnings_trial_sharadar.py writes"):
-        _reader(tmp_path / "inputs2", files, provenance=dict(records, securities=tmp_path / "forged.json"))
-    with pytest.raises(ValueError, match="no dated history"):  # the same rows under a synthetic history declaration
-        _reader(tmp_path / "inputs3", {"securities": tmp_path / "out/securities.csv"})[0].securities()
+    with pytest.raises(ValueError, match="the contract needs"):
+        _reader(tmp_path / "inputs2", {"benchmark": tmp_path / "out/benchmark.csv"}, provenance={"benchmark": tmp_path / "forged.json"})
+
+
+@pytest.mark.parametrize(("rows", "error", "match"), [
+    (FUND_ROWS + [("SPY", HOLDOUT[0], 0.0, 0.0)], trial.HoldoutRowRefused, "funds.date"),
+    (FUND_ROWS + [("QQQ", "2026-01-05", 1.0, 1.0)], ValueError, "after development_end"),
+    (FUND_ROWS + [("SPY", "01/07/2015", 1.0, 1.0)], trial.DateFormatRefused, "funds.date must be a strict ISO date"),
+    (FUND_ROWS + [("SPY", "2015-01-06", 203.0, 183.0)], ValueError, "more than one row for session 2015-01-06"),
+    (FUND_ROWS[:-1], ValueError, "lacks 1 exchange session.*2015-01-06"),
+    (FUND_ROWS + [("SPY", "2015-01-03", 1.0, 1.0)], ValueError, "not an exchange session:2015-01-03"),
+    ([r if r[1] != "2015-01-05" else ("SPY", "2015-01-05", 202.0, 0.0) for r in FUND_ROWS], ValueError, "not a positive"),
+])
+def test_the_funds_parser_refuses_holdout_late_and_malformed_rows(tmp_path, rows, error, match):
+    with pytest.raises(error, match=match):
+        funds.write_benchmark(_funds_dir(tmp_path / "s", rows), tmp_path / "out", _funds_settings())
+    assert not (tmp_path / "out/benchmark.csv").exists()
+
+
+def test_the_funds_cli_takes_every_session_from_the_exchange_calendar(tmp_path):
+    payload = example()
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(payload))
+    _policy(tmp_path)
+    sessions = [d for d in trial.session_calendar(payload).sessions if d >= payload["price_history_start"]]
+    source = _funds_dir(tmp_path / "data/funds", [("SPY", d, 100.0 + i, 90.0 + i) for i, d in enumerate(sessions)])
+    args = ["--repository-root", str(tmp_path), "--contract", "config/trial.json", "--data-dir", str(source),
+            "--output-dir", str(tmp_path / "artifacts/out"), "--funds-file", "funds.csv"]
+    assert funds.main(args) == 0
+    assert len(pd.read_csv(tmp_path / "artifacts/out/benchmark.csv")) == len(sessions)
+    _funds_dir(source, [("SPY", d, 1.0, 1.0) for d in sessions[1:]])
+    with pytest.raises(ValueError, match=f"lacks 1 exchange session.*{sessions[0]}"):
+        funds.main(args)
+    for bad in (dict(sessions=("2015-01-05", "2015-01-02")), dict(sessions=()), dict(symbol=""), dict(return_basis="x"),
+                dict(development_end=HOLDOUT[0])):
+        with pytest.raises(ValueError):
+            _funds_settings(**bad)
+
+
+# --- EDGAR: acceptance times from each filing's own header ---------------------------------------------
+
+def _header(accession: str, stamp: str, *, named=None, stamps=1) -> str:
+    lines = [f"<SEC-HEADER>{accession}.hdr.sgml : {stamp[:8]}"] + [f"<ACCEPTANCE-DATETIME>{stamp}"] * stamps
+    return "\n".join(lines + [f"ACCESSION NUMBER:\t\t{named or accession}", "CONFORMED SUBMISSION TYPE:\t8-K",
+                              f"FILED AS OF DATE:\t\t{stamp[:8]}", "</SEC-HEADER>"]) + "\n"
+
+
+def _headers(directory: Path, stamps: dict[str, str]) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    for accession, stamp in stamps.items():
+        (directory / edgar.header_file_name(accession)).write_text(_header(accession, stamp))
+    return directory
+
+
+HEADER_STAMPS = {"0000000001-16-000001": "20160503160500", "0000000001-15-000007": "20150804073000"}
+
+
+def _header_contract():
+    payload = example()
+    payload["input_readings"]["edgar_acceptance_time_basis"] = "new_york_wall_time"
+    return payload
+
+
+def test_ir1_new_york_wall_time_takes_each_acceptance_time_from_the_filing_header(tmp_path):
+    source = _edgar_dir(tmp_path / "data/edgar", MAIN_ROWS + [("0000000001-16-000008", "8-K", "5.02", "2016-06-01T20:30:00.000Z",
+                                                               "2016-06-01")], PAGE_ROWS)
+    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=_headers(tmp_path / "data/headers",
+                               HEADER_STAMPS), contract_sha256=trial.contract_hash(_header_contract()))
+    provenance = edgar.write_filings(source, tmp_path / "out", settings)
+    written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
+    # 16:05 New York (EDT) is 20:05 UTC: the header, not the JSON's 20:30, gives the time.
+    assert written[["accession", "accepted_at"]].values.tolist() == [["0000000001-16-000001", "2016-05-03T20:05:00+00:00"],
+                                                                     ["0000000001-15-000007", "2015-08-04T11:30:00+00:00"]]
+    details = provenance["details"]
+    assert details["acceptance_time_source"] == "filing_header_ACCEPTANCE-DATETIME"
+    assert details["json_minus_header_hours"] == {"4": 1, "4.41667": 1}
+    assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, other_items=1,
+                                           before_release_history_start=1)
+    assert provenance["readings"]["edgar_acceptance_time_basis"] == "new_york_wall_time"
+    reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"}, _header_contract(),
+                           provenance={"filings": tmp_path / "out/filings_provenance.json"})
+    assert reader.declarations()["filings"]["accepted_at_basis"] == "utc_instant"
+    assert sorted(reader.filings(spec).accession) == ["0000000001-15-000007", "0000000001-16-000001"]
+    with pytest.raises(ValueError, match="parsed for another contract"):
+        _reader(tmp_path / "inputs2", {"filings": tmp_path / "out/filings.csv"},
+                provenance={"filings": tmp_path / "out/filings_provenance.json"})  # a contract reading the JSON times
+
+
+def test_header_times_refuse_missing_mismatched_and_unknowable_headers(tmp_path):
+    source = _edgar_dir(tmp_path / "data/edgar", MAIN_ROWS, PAGE_ROWS)
+    headers = _headers(tmp_path / "data/h1", {"0000000001-16-000001": HEADER_STAMPS["0000000001-16-000001"]})
+    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=headers)
+    with pytest.raises(ValueError, match="header missing for accession 0000000001-15-000007"):
+        edgar.write_filings(source, tmp_path / "out", settings)
+    assert not (tmp_path / "out/filings.csv").exists()
+    for k, (text, match) in enumerate(((_header("0000000001-15-000007", "20150804073000", named="0000000001-15-000099"), "names accession"),
+                                       (_header("0000000001-15-000007", "20150804073000", stamps=2), "exactly one"),
+                                       (_header("0000000001-15-000007", "20150231073000"), "impossible"),
+                                       (_header("0000000001-15-000007", "20151101013000"), "occurs twice"))):
+        bad = _headers(tmp_path / f"data/h{k + 2}", HEADER_STAMPS)
+        (bad / edgar.header_file_name("0000000001-15-000007")).write_text(text)
+        with pytest.raises(ValueError, match=match):
+            edgar.write_filings(source, tmp_path / "out", _edgar_settings(acceptance_time_basis="new_york_wall_time",
+                                                                          header_dir=bad))
+    escaped = _header("0000000001-15-000007", "20150804073000").replace("<", "&lt;").replace(">", "&gt;")
+    assert edgar.header_acceptance(escaped, "0000000001-15-000007").isoformat() == "2015-08-04T07:30:00"
+    with pytest.raises(ValueError, match="header directory is required"):
+        _edgar_settings(acceptance_time_basis="new_york_wall_time")
+    with pytest.raises(ValueError, match="refused under utc_instant"):
+        _edgar_settings(header_dir=headers)
+    with pytest.raises(ValueError, match="not an EDGAR accession"):
+        edgar.header_file_name("../etc/passwd")
+
+
+# --- EDGAR acquisition (a local fake transport only; nothing reaches the network) ------------------------
+
+AGENT = "Synthetic Tester synthetic@example.invalid"
+BOUNDS = fetch.Bounds(forms=("8-K",), items=("2.02",), first_day="2015-01-01", last_day="2018-12-31")
+
+
+class FakeSec:
+    """Answers from a dict of URL to replies (the last reply repeats); records every request and its clock time."""
+
+    def __init__(self, replies, clock):
+        self.replies, self.clock, self.requests = replies, clock, []
+
+    def __call__(self, url, headers):
+        self.requests.append((url, dict(headers), self.clock.now))
+        queue = self.replies.get(url, [fetch.Reply(404, b"")])
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+
+class FakeClock:
+    def __init__(self):
+        self.now, self.sleeps = 0.0, []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _sec_replies(cik="0000001001"):
+    main = dict(cik=cik, name="Synthetic Co", filings=dict(recent=_arrays(MAIN_ROWS),
+                                                           files=[dict(name=f"CIK{cik}-submissions-001.json")]))
+    replies = {fetch.submissions_url(cik): [fetch.Reply(200, json.dumps(main).encode())],
+               fetch.overflow_url(f"CIK{cik}-submissions-001.json"): [fetch.Reply(200, json.dumps(_arrays(PAGE_ROWS)).encode())]}
+    for accession, stamp in HEADER_STAMPS.items():
+        replies[fetch.header_url(cik, accession)] = [fetch.Reply(200, _header(accession, stamp).encode())]
+    return replies
+
+
+def _fetcher(replies, **options):
+    clock = FakeClock()
+    transport = FakeSec(replies, clock)
+    return fetch.Fetcher(transport, AGENT, clock=clock, sleep=clock.sleep, **options), transport, clock
+
+
+def test_the_fetch_takes_submissions_pages_and_only_qualifying_headers_at_a_paced_rate(tmp_path, caplog):
+    fetcher, sec, _ = _fetcher(_sec_replies())
+    with caplog.at_level(logging.DEBUG):
+        summary = fetch.fetch(["1001", "2002"], tmp_path / "edgar", fetcher, BOUNDS)
+    urls = [url for url, _, _ in sec.requests]
+    assert urls == [fetch.submissions_url("1001"), fetch.overflow_url("CIK0000001001-submissions-001.json"),
+                    fetch.header_url("1001", "0000000001-16-000001"), fetch.header_url("1001", "0000000001-15-000007"),
+                    fetch.submissions_url("2002")]  # no header for the 10-Q, the 8-K/A, 2014, 2026 or the holdout
+    assert urls[2] == "https://www.sec.gov/Archives/edgar/data/1001/000000000116000001/0000000001-16-000001.hdr.sgml"
+    assert all(headers == {"User-Agent": AGENT} for _, headers, _ in sec.requests)
+    times = [t for _, _, t in sec.requests]
+    assert all(b - a >= 1 / fetch.MAX_REQUESTS_PER_SECOND - 1e-9 for a, b in zip(times, times[1:]))
+    assert summary["headers_fetched"] == 2 and summary["submissions_not_found"] == 1 and summary["requests"] == 5
+    out = tmp_path / "edgar"
+    assert sorted(p.name for p in (out / "submissions").iterdir()) == ["CIK0000001001-submissions-001.json", "CIK0000001001.json"]
+    assert json.loads((out / "not_found.json").read_text()) == [fetch.submissions_url("2002")]
+    for path in out.rglob("*"):
+        assert path.is_dir() or "synthetic@example.invalid" not in path.read_text(errors="ignore")
+    assert "synthetic@example.invalid" not in caplog.text
+    # Resumed: nothing on disk is asked again, nor a known 404.
+    again, sec2, _ = _fetcher(_sec_replies())
+    summary = fetch.fetch(["1001", "2002"], out, again, BOUNDS)
+    assert sec2.requests == [] and summary["submissions_known_not_found"] == 1 and summary["headers_already_on_disk"] == 2
+    # The fetched files are what the parser reads under IR1 new_york_wall_time.
+    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=out / "headers")
+    assert edgar.write_filings(out / "submissions", tmp_path / "parsed", settings)["details"]["rows_written"] == 2
+
+
+def test_the_fetch_backs_off_on_429_and_503_and_stops_on_anything_else(tmp_path):
+    url = fetch.submissions_url("1001")
+    fetcher, sec, clock = _fetcher({url: [fetch.Reply(429, b"", retry_after=30.0), fetch.Reply(503, b""),
+                                          fetch.Reply(200, b"{}")]}, backoff=2.0)
+    assert fetcher.get(url) == b"{}" and len(sec.requests) == 3
+    assert 30.0 in clock.sleeps and 4.0 in clock.sleeps  # Retry-After, then 2 x 2**1
+    fetcher, _, _ = _fetcher({url: [fetch.Reply(503, b"")]}, max_attempts=3, backoff=1.0)
+    with pytest.raises(fetch.FetchRefused, match="after 3 attempts"):
+        fetcher.get(url)
+    fetcher, sec, _ = _fetcher({url: [fetch.Reply(403, b"")]})
+    with pytest.raises(fetch.FetchRefused, match="replied 403"):
+        fetcher.get(url)
+    assert len(sec.requests) == 1
+
+    def flaky(calls=[]):  # noqa: B006 - counts calls across the test
+        def transport(target, headers):
+            calls.append(target)
+            if len(calls) == 1:
+                raise urllib.error.URLError("connection reset")
+            return fetch.Reply(200, b"ok")
+        return transport
+    clock = FakeClock()
+    assert fetch.Fetcher(flaky(), AGENT, clock=clock, sleep=clock.sleep).get(url) == b"ok"
+    with pytest.raises(ValueError, match="only https requests"):
+        _fetcher({})[0].get("https://example.invalid/x")
+    with pytest.raises(ValueError, match="at most 5"):
+        fetch.Fetcher(flaky(), AGENT, rate=6)
+    with pytest.raises(ValueError, match="User-Agent is required"):
+        fetch.Fetcher(flaky(), " ")
+
+
+def test_the_fetch_cli_refuses_without_the_user_agent_file_and_writes_only_outside_checkouts(tmp_path):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    _policy(tmp_path)
+    (tmp_path / "ciks.txt").write_text("0000001001\n\n1001\n")
+    agent = tmp_path / "private/user_agent"
+    calls = []
+
+    def never(url, headers):
+        calls.append(url)
+        return fetch.Reply(500, b"")
+    args = ["fetch", "--repository-root", str(tmp_path), "--contract", "config/trial.json", "--cik-file",
+            str(tmp_path / "ciks.txt"), "--output-dir", str(tmp_path / "edgar"), "--user-agent-file", str(agent)]
+    with pytest.raises(ValueError, match="User-Agent file not found"):
+        fetch.main(args, transport=never)
+    agent.parent.mkdir()
+    agent.write_text("\n")
+    with pytest.raises(ValueError, match="exactly one nonblank line"):
+        fetch.main(args, transport=never)
+    assert calls == []
+    with pytest.raises(SystemExit):  # the text itself is never taken from the command line
+        fetch.main([*args[:-2], "--user-agent", AGENT], transport=never)
+    agent.write_text(AGENT + "\n")
+    with pytest.raises(ValueError, match="outside every git checkout"):
+        fetch.main([*args[:7], "--output-dir", str(REPO / "data/edgar_test_never_written"), *args[9:]], transport=never)
+    assert not (REPO / "data/edgar_test_never_written").exists() and calls == []
+    with pytest.raises(ValueError, match="at most 5"):
+        fetch.main([*args, "--requests-per-second", "10"], transport=never)
+    sec = FakeSec(_sec_replies(), FakeClock())
+    assert fetch.main(args, transport=sec) == 0 and len(sec.requests) == 4  # one CIK, read once from two spellings
+    assert fetch.read_ciks(tmp_path / "ciks.txt") == ["1001"]
+    (tmp_path / "bad.txt").write_text("1001\nCIK1002\n")
+    with pytest.raises(ValueError, match="line 2 is not a CIK"):
+        fetch.read_ciks(tmp_path / "bad.txt")
+    late = example() | {"development_end": "2026-01-05"}
+    with pytest.raises(ValueError):
+        fetch.contract_bounds(late, tmp_path)
+
+
+def test_list_ciks_takes_universe_labels_whose_dated_existence_meets_the_release_history(tmp_path):
+    securities = pd.DataFrame([
+        ("1", "AAA", "1001", "Domestic Common Stock", "NYSE", "", "2010-01-04", ""),
+        ("2", "BBB", "1002", "Domestic Common Stock", "NASDAQ", "", "2010-01-04", "2014-12-31"),  # gone before
+        ("3", "CCC", "1003", "ADR Common Stock", "NYSE", "", "2010-01-04", ""),  # not a universe label
+        ("4", "DDD", "", "Domestic Common Stock", "NYSE", "", "2016-01-04", ""),  # no CIK
+        ("5", "EEE", "0000001005", "Domestic Common Stock", "NYSE American", "", "2016-01-04", "2017-01-04"),
+    ], columns=trial.SECURITY_COLUMNS)
+    assert fetch.universe_ciks(securities, example()) == ["1001", "1005"]
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    _policy(tmp_path)
+    securities.to_csv(tmp_path / "securities.csv", index=False)
+    assert fetch.main(["list-ciks", "--repository-root", str(tmp_path), "--contract", "config/trial.json", "--securities",
+                       str(tmp_path / "securities.csv"), "--output", str(tmp_path / "ciks.txt")]) == 0
+    assert (tmp_path / "ciks.txt").read_text() == "1001\n1005\n"
+
+
+# --- the IR1 probe ---------------------------------------------------------------------------------------
+
+def test_the_probe_classes_each_company_file_by_how_its_json_clock_reads(tmp_path):
+    submissions = tmp_path / "submissions"
+    _edgar_dir(submissions, MAIN_ROWS, PAGE_ROWS)  # JSON 20:30Z and 11:30Z
+    _edgar_dir(submissions, [("0000000002-16-000001", "8-K", "2.02", "2016-05-03T16:30:00.000Z", "2016-05-03")], cik="0000002002")
+    _edgar_dir(submissions, [("0000000003-16-000001", "8-K", "2.02", "2016-05-03T16:30:00.000Z", "2016-05-03"),
+                             ("0000000003-16-000002", "8-K", "2.02", "2016-12-01T21:30:00.000Z", "2016-12-01")], cik="0000003003")
+    _edgar_dir(submissions, [("0000000004-16-000001", "8-K", "2.02", "2016-05-03T16:30:00.000Z", "2016-05-03")], cik="0000004004")
+    headers = _headers(tmp_path / "headers", {"0000000001-16-000001": "20160503163000", "0000000001-15-000007": "20150804073000",
+                                              "0000000002-16-000001": "20160503163000",  # JSON clock = New York time
+                                              "0000000003-16-000001": "20160503163000",  # New York ...
+                                              "0000000003-16-000002": "20161201163000"})  # ... then UTC (EST, +5)
+    report = probe.probe(submissions, headers, BOUNDS, sample=10, seed=1)
+    verdicts = {c["cik"]: c["verdict"] for c in report["companies"]}
+    assert verdicts == {"1001": "utc", "2002": "new_york", "3003": "mixed", "4004": "no_headers"}
+    assert report["verdicts"] == {"mixed": 1, "new_york": 1, "no_headers": 1, "utc": 1} and report["prices_read"] is False
+    assert report["filings"]["json_reads_utc"] == 3 and report["filings"]["without_header"] == 1
+    assert probe.probe(submissions, headers, BOUNDS, sample=2, seed=1)["sample"] == 2
+    assert probe.classify("2016-05-03T16:31:00.000Z", pd.Timestamp("2016-05-03 16:30").to_pydatetime()) == "other"
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    _policy(tmp_path)
+    assert probe.main(["--repository-root", str(tmp_path), "--contract", "config/trial.json", "--submissions-dir",
+                       str(submissions), "--header-dir", str(headers), "--output", str(tmp_path / "probe.json")]) == 0
+    assert json.loads((tmp_path / "probe.json").read_text())["verdicts"] == report["verdicts"]

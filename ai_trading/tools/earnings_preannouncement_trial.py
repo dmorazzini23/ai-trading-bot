@@ -18,9 +18,12 @@ no vendor is hard-wired:
   ``volume_unadjusted`` are as traded on that day: a later split must not change an earlier row.
   A column named plain ``volume`` is refused because its adjustment basis is unknown;
 * ``securities``: ``security_id, ticker, cik, category, exchange, sector, valid_from, valid_to``;
-  point-in-time rows, ``valid_to`` empty while still valid on the last development day. The schema
-  a compliant source must provide, and what is checked structurally whatever is declared, is in
-  ``check_master_history``; no parser for such a source exists (its source is an owner decision);
+  dated rows, ``valid_to`` empty while still valid on the last development day. Two declared bases
+  are accepted (``check_master_history``): ``point_in_time_history`` (no parser exists for one) and,
+  from the Sharadar TICKERS parser only, ``dated_existence_last_recorded_attributes``: one row per
+  security dated by its first and last price dates, carrying its last recorded attributes over its
+  whole life, which the owner ruled acceptable as a stated limitation (``MASTER_LIMITATIONS``, carried
+  into every audit, preflight and report);
 * ``filings``: ``accession, cik, form, items, accepted_at, period_of_report``; ``items`` lists item
   numbers separated by ``;`` only (``2.02;9.01``); ``accepted_at`` is exactly
   ``YYYY-MM-DDTHH:MM:SS`` followed by ``Z`` or ``+HH:MM``/``-HH:MM`` and must denote the true instant
@@ -36,11 +39,10 @@ for this contract with the contract's ``input_readings``, it names this very fil
 its declaration is what that parser always writes and what the contract needs:
 ``accepted_at_basis`` ``utc_instant`` and the contract's provider for filings; ``as_traded``
 close, volume rebuilt by the contract's ``as_traded_volume_rebuild`` and the contract's
-``prices.return_basis`` for prices; ``point_in_time_history`` for securities (the Sharadar
-TICKERS parser always writes ``static_snapshot``, which is refused); the benchmark symbol and the
-stock return basis for the benchmark. No parser exists yet for the benchmark, market caps or a
-point-in-time master, so a real run is refused until those owner decisions are made and parsers
-written. A provenance record is a file and can be forged by hand; it ties declarations to what the
+``prices.return_basis`` for prices; ``point_in_time_history`` for securities, or
+``dated_existence_last_recorded_attributes`` when the Sharadar TICKERS parser wrote them (``static_snapshot``
+and any other basis are refused); the benchmark symbol and the stock return basis for the benchmark
+(the Sharadar fund-prices parser). No parser exists for market caps, which are optional. A provenance record is a file and can be forged by hand; it ties declarations to what the
 parser did, and the structural checks (strict dates, ``check_master_history``, bars inside master
 rows) do not rely on it. The support audit adds a check that catches the commonest timestamp error
 (Eastern wall time labelled as UTC moves the after-close peak to midday), but it cannot prove the
@@ -110,6 +112,7 @@ LOGGER = get_logger(__name__)
 RESET_CONFIG = Path("config/research_reset.json")
 RUNNER = "ai_trading/tools/earnings_preannouncement_trial.py"
 CODE_FILES = ("tools/earnings_preannouncement_trial.py", "tools/earnings_trial_edgar.py", "tools/earnings_trial_sharadar.py",
+              "tools/earnings_trial_sharadar_funds.py",
               "tools/intraday_momentum_trial.py", "tools/swing_reversal_trial.py", "tools/volatility_target_trial.py",
               "tools/registered_strategy_trial.py", "tools/research_feasibility.py", "tools/experiment_ledger.py",
               "config/research_policy.py", "utils/market_calendar.py")
@@ -142,14 +145,28 @@ CODE_ROOT = Path(__file__).resolve().parents[2]  # the checkout holding this mod
 EDGAR_ADAPTER = "ai_trading/tools/earnings_trial_edgar.py"
 SHARADAR_ADAPTER = "ai_trading/tools/earnings_trial_sharadar.py"
 SYNTHETIC_ADAPTER = "synthetic_fixture_not_market_data"  # tests and --dry-run-scale only; a real run refuses it
-# The parsers whose output each input may be. None exists yet for the benchmark or market caps (the benchmark
-# source is an open owner decision). The Sharadar parser's securities are a static TICKERS snapshot, which
-# ``FIXED_DECLARATIONS`` pins and the runner refuses; a point-in-time master needs its own parser (source open).
+FUNDS_ADAPTER = "ai_trading/tools/earnings_trial_sharadar_funds.py"
+# The parsers whose output each input may be; none exists for market caps (optional). The Sharadar TICKERS parser's
+# securities carry the dated-existence basis the owner ruled on (December 5, 2026), which ``FIXED_DECLARATIONS`` pins.
 INPUT_ADAPTERS: dict[str, tuple[str, ...]] = {"filings": (EDGAR_ADAPTER,), "prices": (SHARADAR_ADAPTER,),
-                                              "securities": (SHARADAR_ADAPTER,), "benchmark": (), "market_caps": ()}
-FIXED_DECLARATIONS = {(SHARADAR_ADAPTER, "securities"): dict(securities_master_basis="static_snapshot")}
+                                              "securities": (SHARADAR_ADAPTER,), "benchmark": (FUNDS_ADAPTER,),
+                                              "market_caps": ()}
+POINT_IN_TIME = "point_in_time_history"
+DATED_EXISTENCE = "dated_existence_last_recorded_attributes"
+FIXED_DECLARATIONS = {(SHARADAR_ADAPTER, "securities"): dict(securities_master_basis=DATED_EXISTENCE)}
+# What a result built on each securities basis cannot claim; every audit, preflight and report carries it.
+MASTER_LIMITATIONS = {
+    POINT_IN_TIME: None,
+    DATED_EXISTENCE: ("securities master basis dated_existence_last_recorded_attributes (owner ruling, December 5, "
+                      "2026): each security's universe category and exchange, ticker, CIK and sector are its last "
+                      "recorded values, applied over its whole priced life; its existence is dated by its first and "
+                      "last price dates. Changes of exchange, category, ticker or CIK during its life are not "
+                      "modelled, so a security counts as listed on its last recorded exchange on every day it has "
+                      "a price."),
+}
 ADAPTER_READINGS = {EDGAR_ADAPTER: ("edgar_acceptance_time_basis", "edgar_rows_after_development_end"),
-                    SHARADAR_ADAPTER: ("as_traded_volume_rebuild", "sharadar_sep_columns"), SYNTHETIC_ADAPTER: ()}
+                    SHARADAR_ADAPTER: ("as_traded_volume_rebuild", "sharadar_sep_columns"), FUNDS_ADAPTER: (),
+                    SYNTHETIC_ADAPTER: ()}
 LIBRARIES = ("pandas_market_calendars", "exchange_calendars", "pandas", "numpy")
 # The columns that date each input row; the holdout scan reads these alone before any value is read.
 DATE_COLUMNS = {"prices": ("session",), "benchmark": ("session",), "market_caps": ("session",),
@@ -242,8 +259,9 @@ FIELDS: dict[str, tuple[str, str]] = {
         "A16", "whether an entry scaled to zero weight by the cap still counts as holding the CIK"),
     "prices.return_basis": ("OD13", "total_return_adjusted_close or price_return_dividends_omitted"),
     "input_readings.edgar_acceptance_time_basis": (
-        "IR1", "OPEN OWNER DECISION: whether EDGAR acceptanceDateTime's trailing Z is a true UTC instant (utc_instant) or "
-               "New York wall time labelled Z (new_york_wall_time); the EDGAR parser converts by it"),
+        "IR1", "OPEN OWNER DECISION: where the EDGAR acceptance time comes from: utc_instant reads the submissions JSON "
+               "acceptanceDateTime as a true UTC instant; new_york_wall_time reads each qualifying filing's own header "
+               "ACCEPTANCE-DATETIME as New York wall time (earnings_trial_edgar_probe.py compares the two)"),
     "input_readings.edgar_rows_after_development_end": (
         "IR2", "OPEN OWNER DECISION: refuse a submissions file holding any row dated after development_end (refuse; also "
                "the setting for files bounded by date at acquisition), or drop_after_loading_whole_file (json.loads "
@@ -873,8 +891,8 @@ class Master:
 HISTORY_ATTRIBUTES = ("ticker", "exchange", "category", "cik")
 
 
-def check_master_history(frame: pd.DataFrame, spec: EarningsSpec) -> dict[str, int]:
-    """Refuse a securities input that is not structurally a dated point-in-time history, whatever is declared.
+def check_master_history(frame: pd.DataFrame, spec: EarningsSpec, basis: str = POINT_IN_TIME) -> dict[str, Any]:
+    """Refuse a securities input that is not structurally a dated history of its declared ``basis``.
 
     The schema a compliant source must provide: one row per security and validity interval (``valid_from`` to
     ``valid_to``, both inclusive ISO dates; ``valid_to`` blank only on a security's last row, while it is still valid
@@ -886,7 +904,13 @@ def check_master_history(frame: pd.DataFrame, spec: EarningsSpec) -> dict[str, i
     development end (delisted names are present); and some security is valid on the first scoring session and on
     development end. ``load_dates_panel`` also refuses a price bar outside every row of its security. These checks
     cannot prove that the history is complete.
+
+    Under ``dated_existence_last_recorded_attributes`` (the owner's ruling for the Sharadar TICKERS snapshot) every
+    check above holds except the one that needs dated attribute changes: instead each security has exactly one row,
+    from its first to its last price date, so no attribute can change within it.
     """
+    if basis not in MASTER_LIMITATIONS:
+        raise ValueError(f"securities master basis {basis!r} is not accepted; accepted: {', '.join(MASTER_LIMITATIONS)}")
     for column in ("security_id", "ticker", "exchange", "category", "valid_from"):
         blank = frame[column].isna() | (frame[column].astype(str).str.strip() == "")
         if blank.any():
@@ -905,7 +929,10 @@ def check_master_history(frame: pd.DataFrame, spec: EarningsSpec) -> dict[str, i
         raise ValueError(f"securities master rows overlap (or an open row is not the last):{rows.security_id[overlap].iloc[0]}")
     attributes = rows[list(HISTORY_ATTRIBUTES)].fillna("").astype(str)
     changed = same & (attributes != attributes.shift()).any(axis=1)
-    if not changed.any():
+    if basis == DATED_EXISTENCE and same.any():
+        raise ValueError(f"securities master declared {DATED_EXISTENCE} has more than one row for security "
+                         f"{rows.security_id[same].iloc[0]}; that basis is one row per security")
+    if basis == POINT_IN_TIME and not changed.any():
         raise ValueError("securities master carries no dated history: no security's ticker, exchange, category or CIK "
                          "changes between rows, so it is a static snapshot, not a point-in-time history")
     last = rows.drop_duplicates("security_id", keep="last")
@@ -918,7 +945,7 @@ def check_master_history(frame: pd.DataFrame, spec: EarningsSpec) -> dict[str, i
         stamp = pd.Timestamp(day)
         if not ((rows.start <= stamp) & (rows.end.isna() | (rows.end >= stamp))).any():
             raise ValueError(f"no security in the master is valid on {label} ({day}): it does not cover the scoring window")
-    return dict(rows=len(rows), securities=int(rows.security_id.nunique()),
+    return dict(basis=basis, rows=len(rows), securities=int(rows.security_id.nunique()),
                 securities_with_attribute_changes=int(rows.security_id[changed].nunique()),
                 securities_ended_by_development_end=int(ended.sum()))
 
@@ -1930,6 +1957,7 @@ class TrialDataReader(Protocol):
     """The files the runner reads; each method checks every row against the development window while streaming."""
 
     def declarations(self) -> dict[str, Any]: ...
+    def master_basis(self) -> str: ...
     def securities(self) -> pd.DataFrame: ...
     def filings(self, spec: EarningsSpec) -> pd.DataFrame: ...
     def price_securities(self) -> list[str]: ...
@@ -2049,6 +2077,21 @@ def input_provenance(*, adapter: str, contract_sha256: str, outputs: dict[str, P
                 declarations=declarations, readings=readings, details=details)
 
 
+def master_basis(declarations: dict[str, Any]) -> str:
+    """The securities master's declared basis, from its parser's provenance."""
+    declared = declarations.get("securities")
+    basis = declared.get("securities_master_basis") if isinstance(declared, dict) else None
+    if basis not in MASTER_LIMITATIONS:
+        raise ValueError(f"securities master basis {basis!r} is not accepted; accepted: {', '.join(MASTER_LIMITATIONS)}")
+    return str(basis)
+
+
+def input_limitations(declarations: dict[str, Any]) -> list[str]:
+    """The stated limitations of a result built on these inputs; a result is never written without them."""
+    limitation = MASTER_LIMITATIONS[master_basis(declarations)]
+    return [limitation] if limitation else []
+
+
 def expected_declaration(name: str, adapter: str, spec: EarningsSpec) -> dict[str, Any]:
     """What an input must be, by the contract; anything else in its provenance is refused."""
     if name == "filings":
@@ -2057,7 +2100,7 @@ def expected_declaration(name: str, adapter: str, spec: EarningsSpec) -> dict[st
         volume = "as_traded" if adapter == SYNTHETIC_ADAPTER else f"as_traded_rebuilt_by:{spec.volume_rebuild}"
         return dict(close_unadjusted="as_traded", volume_unadjusted=volume, close_adjusted=spec.return_basis)
     if name == "securities":
-        return dict(securities_master_basis="point_in_time_history")
+        return dict(securities_master_basis=DATED_EXISTENCE if adapter == SHARADAR_ADAPTER else POINT_IN_TIME)
     if name == "benchmark":
         return dict(symbol=spec.benchmark_symbol, close_adjusted=spec.return_basis)
     return dict(market_cap="daily_market_cap")
@@ -2074,9 +2117,9 @@ def verify_provenance(name: str, source: dict[str, Any], record: Any, spec: Earn
     adapter = record.get("adapter")
     accepted = INPUT_ADAPTERS[name] + ((SYNTHETIC_ADAPTER,) if synthetic_inputs else ())
     if adapter not in accepted:
-        hint = {"benchmark": "no benchmark parser exists yet: the benchmark source is an open owner decision",
+        hint = {"benchmark": f"only {FUNDS_ADAPTER} writes the benchmark",
                 "market_caps": "no market-cap parser exists yet",
-                "securities": "only a point-in-time master parser is accepted; its source is an open owner decision"}
+                "securities": f"only {SHARADAR_ADAPTER} writes the securities master"}
         raise ValueError(f"{name} provenance adapter {adapter!r} is not accepted for {name}; accepted: "
                          f"{', '.join(accepted) or 'none'}" + (f" ({hint[name]})" if name in hint else ""))
     if adapter != SYNTHETIC_ADAPTER and record.get("adapter_sha256") != digest(CODE_ROOT / str(adapter)):
@@ -2102,9 +2145,8 @@ def verify_provenance(name: str, source: dict[str, Any], record: Any, spec: Earn
     if fixed is not None and declared != fixed:
         raise ValueError(f"{name} provenance declares {declared}, which contradicts what {adapter} writes ({fixed})")
     if isinstance(declared, dict) and declared.get("securities_master_basis") == "static_snapshot":
-        raise ValueError("a static securities snapshot is refused: the universe needs a point-in-time history (one row "
-                         "per security, as the Sharadar TICKERS parser writes, is not one); its source is an open owner "
-                         "decision")
+        raise ValueError("a static securities snapshot is refused: the universe needs a dated master (a point-in-time "
+                         f"history, or {DATED_EXISTENCE} from the Sharadar TICKERS parser)")
     expected = expected_declaration(name, str(adapter), spec)
     if declared != expected:
         raise ValueError(f"{name} provenance declares {declared}; the contract needs {expected}")
@@ -2150,6 +2192,9 @@ class ManifestReader:
 
     def declarations(self) -> dict[str, Any]:
         return {name: record["declarations"][name] for name, record in sorted(self.records.items())}
+
+    def master_basis(self) -> str:
+        return master_basis(self.declarations())
 
     def _path(self, name: str) -> tuple[Path, str]:
         source = self.manifest["files"][name]
@@ -2207,7 +2252,7 @@ class ManifestReader:
             check_rows(chunk.valid_from, lower="0000-00-00", contract=self.contract, label="securities.valid_from")
             check_rows(chunk.valid_to.dropna(), lower="0000-00-00", contract=self.contract, label="securities.valid_to")
         frame = pd.concat(list(self._stream("securities", SECURITY_COLUMNS, check=check)), ignore_index=True)
-        check_master_history(frame, self.spec)
+        check_master_history(frame, self.spec, self.master_basis())
         return frame
 
     def filings(self, spec: EarningsSpec) -> pd.DataFrame:
@@ -2319,7 +2364,7 @@ def load_dates_panel(reader: TrialDataReader, calendar: SessionCalendar, spec: E
     if outside:
         raise ValueError(f"{outside} price bar(s) fall on sessions where their security has no securities-master row "
                          f"(e.g. {', '.join(examples)}); a point-in-time master must cover every priced session")
-    checks = dict(check_master_history(master_frame, spec), labels=master_label_counts(master_frame, spec))
+    checks = dict(check_master_history(master_frame, spec, reader.master_basis()), labels=master_label_counts(master_frame, spec))
     filings, counts = build_filings(reader.filings(spec), calendar, spec)
     reader.benchmark_sessions()  # dates only: a holdout or 2026 row stops the audit too
     return DatesPanel(calendar=calendar, securities=tuple(securities), master=master,
@@ -2482,14 +2527,16 @@ def _run_stages(root: Path, *, mode: str, contract_path: Path, output_dir: Path,
     blocked = dict(trial_claimed=False, holdout_evaluated=False, promotion_authority=False)
     audit = dict(support_summary(panel, universe, events, spec), audit="event_and_session_date_only",
                  market_cap_top_overlap=cap_overlap, input_declarations=reader.declarations(),
-                 securities_master=panel.master_checks, contract_hash=canonical, adjusted_prices_read=False, returns_computed=False,
+                 limitations=input_limitations(reader.declarations()), securities_master=panel.master_checks, contract_hash=canonical, adjusted_prices_read=False, returns_computed=False,
                  strategy_outcomes_computed=False, **blocked)
     write_json(out / "support_audit.json", audit)
     if mode == "support-audit":
         return audit
     if audit["status"] != SUPPORT_OK:
-        write_json(out / "preflight.json", dict(blocked, status="blocked_sampling_support", reasons=audit["blocking_reasons"]))
-        return dict(blocked, status="blocked_sampling_support", reasons=audit["blocking_reasons"])
+        blocked_result = dict(blocked, status="blocked_sampling_support", reasons=audit["blocking_reasons"],
+                              limitations=audit["limitations"])
+        write_json(out / "preflight.json", blocked_result)
+        return blocked_result
     code_root = Path(__file__).resolve().parents[1]
     code_hashes = {p: digest(code_root / p) for p in CODE_FILES} | {f"library:{k}": v for k, v in library_versions().items()}
     provenance = reader.provenance()
@@ -2497,7 +2544,7 @@ def _run_stages(root: Path, *, mode: str, contract_path: Path, output_dir: Path,
     adjusted, benchmark, reasons = load_returns(reader, panel, spec)
     preflight = dict(blocked, status="blocked_price_validated_support" if reasons else "preflight_passed", reasons=reasons,
                      signature=signature, contract_hash=canonical, eligible_events=audit["eligible_events"], code=code_hashes,
-                     input_declarations=reader.declarations(),
+                     input_declarations=reader.declarations(), limitations=audit["limitations"],
                      provenance_sha256=hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest())
     write_json(out / "preflight.json", preflight)
     if mode != "fit" or reasons:
@@ -2514,7 +2561,8 @@ def _run_stages(root: Path, *, mode: str, contract_path: Path, output_dir: Path,
         atomic_write_text(out / name, table.to_csv(index=False))
         hashes[name] = digest(out / name)
     report.update(signature=signature, contract_hash=canonical, output_sha256=hashes, support_audit=audit,
-                  input_declarations=reader.declarations(), recorded_only_fields=RECORDED_ONLY_FIELDS,
+                  input_declarations=reader.declarations(), limitations=audit["limitations"],
+                  recorded_only_fields=RECORDED_ONLY_FIELDS,
                   holdout_evaluated=False, promotion_authority=False, runtime_authority=False, orders_sent=0, models_fitted=0,
                   evidence_type="historical_daily_close_to_close_markouts_on_edgar_acceptance_times_not_executable_fills")
     report_path = out / "report.json"
