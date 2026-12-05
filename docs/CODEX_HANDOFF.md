@@ -1,6 +1,36 @@
 # Current handoff
 
-## December 5: re-post recording and sampling-bid pricing fixes deployed (`3b7fb5649`) (start here)
+## December 5 (afternoon): quote age recorded, not gated (`53758590f`) (start here)
+
+- **Running bot:** `53758590f` since 15:58 UTC December 5 (Saturday, market
+  closed, flat at deploy), owner-approved. `main` = `origin/main` = the same
+  commit plus this handoff note. Config hash unchanged (`043df350…`). Full
+  suite: 7,326 passed, 2 skipped; release check passes both phases.
+  Independent review: merge as is. First four minutes: no restarts, health
+  `healthy`, no errors, mode `paper_rule_sampling`. Rollback: stop,
+  `git checkout --detach 3b7fb5649`, restore
+  `runtime/release_spec.3b7fb5649.bak.json`, start.
+- **Decision (owner delegated):** record the order quote's age; do not gate
+  on it. Gating at the current limits would block nearly every entry.
+- **What changed:** `execute_order` computes a record-only age from the
+  quote's ISO-string `ts` (`_recorded_quote_age_ms` in
+  `ai_trading/execution/live_trading.py`). It goes only to `LIMIT_BASIS`
+  `age_ms` (when no age was already computed), to the engine's success
+  outcome as `recorded_quote_age_ms`, and, for a passive sample, to the TCA
+  pending row as `paper_sampling_quote_age_ms_at_submit`. The age runs from
+  the pricing quote's own timestamp to the moment `execute_order` reads the
+  quote, in milliseconds, unclamped (a negative value means clock skew).
+- **No gate sees it:** the variables the gates read (`quote_age_ms`,
+  `quote_ts`, `age_ms_log`) are untouched.
+  `test_fifteen_second_old_iso_quote_is_sent_as_before_with_gate_inputs_unchanged`
+  in `tests/execution/test_live_trading_degraded_feed.py` pins this.
+- **Left as is:** in the backup-quote branch `LIMIT_BASIS` can show the
+  primary quote's age beside the backup provider's name (log only).
+- **Check on December 7, in addition to the list below:** read the
+  distribution of `paper_sampling_quote_age_ms_at_submit`; a freshness limit
+  for sampling entries is a later owner decision made from those numbers.
+
+## December 5: re-post recording and sampling-bid pricing fixes deployed (`3b7fb5649`)
 
 - **Running bot:** `3b7fb5649` since 04:12 UTC December 5 (Saturday, market
   closed, flat at deploy), owner-approved. `main` = `origin/main` = the same
@@ -51,7 +81,9 @@
   count `PAPER_SAMPLING_PASSIVE_QUOTE_BLOCK` with
   `quote_disagrees_with_arrival`; sent bids equal the logged bid; a re-post
   fill carries the `filled_by_*` fields; then the bar-revision measurement.
-- **Still open, not approved:** `age_ms` is always null in `LIMIT_BASIS`
+- **Still open, not approved (the age is recorded since `53758590f`,
+  see above; the gate decision stays open):** `age_ms` was always null in
+  `LIMIT_BASIS`
   (quote `ts` is an ISO string, rejected by the age check in
   `live_trading.py`); making it work would block nearly every entry at the
   current 2,500 ms freshness, so it needs its own decision. The December 4
