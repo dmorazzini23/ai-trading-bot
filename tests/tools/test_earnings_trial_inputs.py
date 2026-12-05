@@ -955,6 +955,13 @@ def test_the_fetch_backs_off_on_429_and_503_and_stops_on_anything_else(tmp_path)
         fetcher.get(url, label="test")
     assert len(sec.requests) == 1
 
+
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_the_fetch_retries_a_transient_gateway_error(status):
+    url = fetch.submissions_url("1001")
+    fetcher, sec, _ = _fetcher({url: [fetch.Reply(status, b""), fetch.Reply(200, b"{}")]}, backoff=1.0)
+    assert fetcher.get(url, label="test") == b"{}" and len(sec.requests) == 2
+
     def flaky(calls=[]):  # noqa: B006 - counts calls across the test
         def transport(target, headers):
             calls.append(target)

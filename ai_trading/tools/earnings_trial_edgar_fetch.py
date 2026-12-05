@@ -23,7 +23,7 @@ Two modes:
   the day before ``release_history_start`` to ``development_end``).
 
 Requests are paced to at most ``MAX_REQUESTS_PER_SECOND`` (5; the SEC publishes a limit of 10 per user). Redirects
-are refused, and a reply must come from an allowed host over https. A 429 or 503 reply, a dropped or broken
+are refused, and a reply must come from an allowed host over https. A 429 or 5xx gateway reply (500, 502, 503, 504), a dropped or broken
 connection, or a body that fails its check is retried after a ``Retry-After`` or an exponential backoff, a few
 times, then the run stops, naming the kind of file and its CIK or accession. Every body is checked before it is
 written (a main file: JSON, its listed pages and filing arrays; an overflow page: its filing arrays; a header: its
@@ -74,7 +74,7 @@ from ai_trading.tools.research_feasibility import HOLDOUT_YEAR_START
 
 LOGGER = get_logger(__name__)
 MAX_REQUESTS_PER_SECOND = 5.0
-RETRY_STATUSES = (429, 503)
+RETRY_STATUSES = (429, 500, 502, 503, 504)  # throttling and transient server or gateway errors
 MAX_ATTEMPTS = 6
 BACKOFF_SECONDS = 10.0
 # A body that fails its content check is fetched at most this many times in all, with a short fixed wait between:
@@ -191,7 +191,7 @@ class Fetcher:
         self._last = self._clock()
 
     def get(self, url: str, *, label: str, check: Check | None = None) -> bytes | None:
-        """The body of a 200 reply that passes ``check``; ``None`` for a 404. A 429 or 503, or a dropped or broken
+        """The body of a 200 reply that passes ``check``; ``None`` for a 404. A ``RETRY_STATUSES`` reply, or a dropped or broken
         connection, is retried with backoff within ``max_attempts``; a body that fails its check is fetched at most
         ``INVALID_BODY_ATTEMPTS`` times in all, ``INVALID_BODY_WAIT_SECONDS`` apart, a budget of its own. No wait
         follows a final attempt. A redirect, any other status, a reply from elsewhere, or a spent budget stops the
