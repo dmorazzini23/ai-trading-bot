@@ -477,3 +477,48 @@ def test_pending_tca_row_and_ledger_agree_on_the_quantity_sent(
     assert tca_rows[0]["pending_event"] is True
     assert tca_rows[0]["qty"] == 1.0
     assert tca_rows[0]["pre_clamp_requested_qty"] == 2.0
+
+
+@pytest.mark.parametrize(
+    ("outcome_client_order_id", "expected"),
+    [("cid-1", (99.45, 99.55)), ("cid-earlier-order", None)],
+    ids=["this_order", "another_order"],
+)
+def test_tca_lineage_names_the_quote_a_passive_sample_was_priced_from(
+    outcome_client_order_id: str,
+    expected: tuple[float, float] | None,
+) -> None:
+    kwargs = _base_kwargs()
+    tca_kwargs: dict[str, Any] = {}
+    engine = SimpleNamespace(_last_submit_outcome={})
+
+    def _submit_order(*args: Any, **call_kwargs: Any) -> SimpleNamespace:
+        # The submit path names the quote it priced the passive limit from.
+        engine._last_submit_outcome = {
+            "status": "submitted",
+            "paper_sampling_quote_at_submit": {
+                "client_order_id": outcome_client_order_id,
+                "bid": 99.45,
+                "ask": 99.55,
+            },
+        }
+        return SimpleNamespace(status="new")
+
+    kwargs["runtime"] = SimpleNamespace(execution_engine=engine)
+    kwargs["submit_order_func"] = _submit_order
+    kwargs["build_order_metrics_and_tca_func"] = lambda **call_kwargs: (
+        tca_kwargs.update(call_kwargs) or ({}, None)
+    )
+
+    execute_netting_submission(**cast(Any, kwargs))
+
+    lineage = tca_kwargs["order_lineage_metadata"]
+    # The arrival quote still reaches TCA as the arrival benchmark.
+    assert tca_kwargs["submit_bid_at_arrival"] == 99.5
+    assert tca_kwargs["submit_ask_at_arrival"] == 100.5
+    if expected is None:
+        assert "paper_sampling_bid_at_submit" not in lineage
+        assert "paper_sampling_ask_at_submit" not in lineage
+    else:
+        assert lineage["paper_sampling_bid_at_submit"] == expected[0]
+        assert lineage["paper_sampling_ask_at_submit"] == expected[1]

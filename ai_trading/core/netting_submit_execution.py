@@ -465,6 +465,20 @@ def execute_netting_submission(
             execution_metadata[destination_key] = str(
                 getattr(value, "value", value)
             ).strip()
+    # A passive paper sample is priced from the submit path's own quote, which
+    # can differ from this order's arrival quote; its TCA row names both.
+    quote_at_submit = _last_submit_outcome(runtime).get("paper_sampling_quote_at_submit")
+    if (
+        isinstance(quote_at_submit, Mapping)
+        and quote_at_submit.get("client_order_id") == client_order_id
+    ):
+        for source_key, destination_key in (
+            ("bid", "paper_sampling_bid_at_submit"),
+            ("ask", "paper_sampling_ask_at_submit"),
+        ):
+            quote_value = safe_float(quote_at_submit.get(source_key))
+            if quote_value is not None:
+                execution_metadata[destination_key] = float(quote_value)
     status_token = str(getattr(order_state, "status_token", "") or "").strip().lower()
     if status_token in _NON_ACCEPTED_ORDER_STATUSES:
         reason_code = f"BROKER_ORDER_{status_token.upper()}".replace("CANCELLED", "CANCELED")

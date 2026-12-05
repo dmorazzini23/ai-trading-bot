@@ -525,7 +525,10 @@ def test_build_order_metrics_writes_terminal_nonfill_tca(
     assert terminal["config_snapshot_hash"] == "cfg-1"
 
 
-def _sampling_pending_row(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def _sampling_pending_row(
+    monkeypatch: pytest.MonkeyPatch,
+    order_lineage_metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """December 4 AAPL sample: two shares requested, one share sent."""
 
     now = datetime(2026, 12, 4, 17, 1, 1, tzinfo=UTC)
@@ -580,6 +583,7 @@ def _sampling_pending_row(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         compute_attribution_metrics_func=lambda **_kwargs: {},
         safe_float=_safe_float,
         logger=SimpleNamespace(warning=lambda *_args, **_kwargs: None),
+        order_lineage_metadata=order_lineage_metadata,
     )
     assert len(writes) == 1
     return dict(writes[0][1])
@@ -593,6 +597,26 @@ def test_pending_tca_row_records_the_quantity_sent(monkeypatch: pytest.MonkeyPat
     assert pending["qty"] == 1.0
     assert pending["pre_clamp_requested_qty"] == 2.0
     assert "requested_qty" not in pending
+
+
+def test_pending_tca_row_names_the_quote_a_passive_sample_was_priced_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = _sampling_pending_row(
+        monkeypatch,
+        {"paper_sampling_bid_at_submit": 348.34, "paper_sampling_ask_at_submit": 348.40},
+    )
+
+    # The arrival benchmark stays the decision quote; the submit-time quote
+    # the limit was priced from is named beside it.
+    assert pending["benchmark"]["bid_at_arrival"] == 348.36
+    assert pending["benchmark"]["ask_at_arrival"] == 348.39
+    assert pending["paper_sampling_bid_at_submit"] == 348.34
+    assert pending["paper_sampling_ask_at_submit"] == 348.40
+
+    without = _sampling_pending_row(monkeypatch)
+    assert "paper_sampling_bid_at_submit" not in without
+    assert "paper_sampling_ask_at_submit" not in without
 
 
 def test_sampling_pending_row_finalizes_and_resolves_at_the_sent_size(

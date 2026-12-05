@@ -1027,3 +1027,292 @@ def test_submit_runtime_ledger_limit_is_intent_or_null_never_reference_price() -
         assert entry.limit_price_source == source
         assert entry.qty == 1.0
         assert entry.requested_qty == 2.0
+
+
+def _arrival_quote(bid: float, ask: float) -> dict[str, object]:
+    """The netting prelude's arrival quote, as it reaches ``annotations``."""
+
+    return {
+        "bid": bid,
+        "ask": ask,
+        "midpoint": (bid + ask) / 2.0,
+        "source": "broker_nbbo",
+        "synthetic": False,
+    }
+
+
+def _run_sampling_buy_with_two_quotes(
+    monkeypatch,
+    tmp_path,
+    *,
+    arrival: dict[str, object] | None,
+    pricing_bid: float,
+    pricing_ask: float,
+    price: float = 100.0,
+    sampling: bool = True,
+) -> tuple[_DummyExecEngine, object, list[dict[str, object]]]:
+    """Submit an opening buy whose caller quote and submit-time quote differ.
+
+    ``arrival`` is the quote the caller (the netting prelude) recorded and
+    passes in ``annotations["quote"]``; ``_resolve_order_quote_basis`` returns
+    the submit-time quote the passive limit is priced from.
+    """
+
+    engine = _DummyExecEngine()
+    reservations: list[dict[str, object]] = []
+    ctx = SimpleNamespace(market_data=None, api=SimpleNamespace(list_positions=lambda: []))
+    sampling_cfg: dict[str, object] = {}
+    if sampling:
+        sampling_cfg = {
+            "paper_sampling_enabled": True,
+            "paper_sampling_allowed_symbols": ("AAPL", "AMZN", "MSFT"),
+            "paper_sampling_max_trades_per_day": 12,
+            "paper_sampling_max_notional_per_order": 750.0,
+            "paper_sampling_passive_only": True,
+        }
+    cfg = _base_cfg(
+        execution_mode="paper",
+        paper=True,
+        alpaca_base_url="https://paper-api.alpaca.markets",
+        launch_profile="paper_trade",
+        **sampling_cfg,
+    )
+    real_reserve = submit_runtime.reserve_paper_sampling_order
+
+    def _recording_reserve(*args: object, **kwargs: object) -> object:
+        reservations.append(dict(kwargs))
+        return real_reserve(*args, **kwargs)
+
+    monkeypatch.setenv("AI_TRADING_DATA_DIR", str(tmp_path))
+    _reset_submit_state(monkeypatch)
+    monkeypatch.setattr(bot_engine, "_exec_engine", engine)
+    monkeypatch.setattr(bot_engine, "market_is_open", lambda: True)
+    monkeypatch.setattr(bot_engine, "_kill_switch_active", lambda _cfg: (False, None))
+    monkeypatch.setattr(bot_engine, "_resolve_trading_config", lambda _ctx: cfg)
+    monkeypatch.setattr(submit_runtime, "reserve_paper_sampling_order", _recording_reserve)
+    monkeypatch.setattr(
+        bot_engine,
+        "_resolve_order_quote_basis",
+        lambda *_args, **_kwargs: (
+            "broker_nbbo",
+            pricing_bid,
+            pricing_ask,
+            (pricing_bid + pricing_ask) / 2.0,
+            pricing_ask,
+            datetime.now(UTC),
+        ),
+    )
+    annotations = {"quote": dict(arrival)} if arrival is not None else None
+    order = bot_engine.submit_order(
+        ctx,
+        "AAPL",
+        1,
+        "buy",
+        price=price,
+        client_order_id="cid-two-quotes",
+        annotations=annotations,
+    )
+    return engine, order, reservations
+
+
+def _assert_sent_and_recorded_at(
+    engine: _DummyExecEngine, *, bid: float, ask: float
+) -> None:
+    assert len(engine.calls) == 1
+    kwargs = engine.calls[0]["kwargs"]
+    assert kwargs["order_type"] == "limit"
+    assert kwargs["limit_price"] == bid
+    annotations = kwargs["annotations"]
+    assert annotations["paper_sampling_limit_price"] == bid
+    # The engine reads annotations["quote"] as the order's quote (LIMIT_BASIS
+    # and its quote state); it is the quote the limit was priced from.
+    assert annotations["quote"]["bid"] == bid
+    assert annotations["quote"]["ask"] == ask
+    assert engine._last_submit_outcome["paper_sampling_quote_at_submit"] == {
+        "client_order_id": "cid-two-quotes",
+        "bid": bid,
+        "ask": ask,
+    }
+
+
+def _assert_quote_disagreement_skip(
+    engine: _DummyExecEngine,
+    order: object,
+    reservations: list[dict[str, object]],
+    tmp_path,
+) -> dict[str, object]:
+    assert order is None
+    assert engine.calls == []
+    # The skip returns before the sampling slot is reserved.
+    assert reservations == []
+    assert not (tmp_path / "runtime" / "paper_sampling_state_latest.json").exists()
+    skip = engine.skips[-1]
+    assert skip["reason"] == "PAPER_SAMPLING_PASSIVE_QUOTE_BLOCK"
+    assert skip["detail"] == "quote_disagrees_with_arrival"
+    context = skip["context"]
+    assert isinstance(context, dict)
+    assert context["quote_check"] == "quote_disagrees_with_arrival"
+    assert context["paper_sampling"]["reserved"] is False
+    return context
+
+
+def test_passive_sample_priced_from_the_recorded_quote_when_both_agree(
+    monkeypatch, tmp_path
+) -> None:
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(347.28, 347.36),
+        pricing_bid=347.28,
+        pricing_ask=347.36,
+        price=347.30,
+    )
+
+    assert order is not None
+    assert len(reservations) == 1
+    _assert_sent_and_recorded_at(engine, bid=347.28, ask=347.36)
+
+
+def test_passive_sample_within_tolerance_records_the_quote_it_was_priced_from(
+    monkeypatch, tmp_path
+) -> None:
+    # 347.10 is 5.2 bps under the recorded 347.28 bid: sent at 347.10, and
+    # the order's recorded quote is 347.10 / 347.18, not 347.28 / 347.36.
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(347.28, 347.36),
+        pricing_bid=347.10,
+        pricing_ask=347.18,
+        price=347.30,
+    )
+
+    assert order is not None
+    assert len(reservations) == 1
+    _assert_sent_and_recorded_at(engine, bid=347.10, ask=347.18)
+
+
+def test_passive_sample_skipped_when_pricing_bid_far_below_recorded_bid(
+    monkeypatch, tmp_path
+) -> None:
+    # December 4 AAPL: priced at 344.99 against a recorded 347.28 / 347.36.
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(347.28, 347.36),
+        pricing_bid=344.99,
+        pricing_ask=345.07,
+        price=347.30,
+    )
+
+    context = _assert_quote_disagreement_skip(engine, order, reservations, tmp_path)
+    assert context["pricing_bid"] == 344.99
+    assert context["pricing_ask"] == 345.07
+    assert context["arrival_bid"] == 347.28
+    assert context["arrival_ask"] == 347.36
+    assert context["pricing_bid_vs_arrival_bps"] == pytest.approx(-65.941027)
+    assert context["tolerance_bps"] == 10.0
+
+
+def test_passive_sample_skipped_when_pricing_bid_far_above_recorded_bid(
+    monkeypatch, tmp_path
+) -> None:
+    # 100.11 is 11 bps over the recorded 100.00 bid but under its 100.50 ask.
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(100.00, 100.50),
+        pricing_bid=100.11,
+        pricing_ask=100.21,
+    )
+
+    context = _assert_quote_disagreement_skip(engine, order, reservations, tmp_path)
+    assert context["pricing_bid_vs_arrival_bps"] == pytest.approx(11.0)
+
+
+def test_passive_sample_skipped_when_pricing_bid_reaches_recorded_ask(
+    monkeypatch, tmp_path
+) -> None:
+    # 100.05 is only 5 bps over the recorded bid but is the recorded ask.
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(100.00, 100.05),
+        pricing_bid=100.05,
+        pricing_ask=100.10,
+    )
+
+    context = _assert_quote_disagreement_skip(engine, order, reservations, tmp_path)
+    assert context["pricing_bid_vs_arrival_bps"] == pytest.approx(5.0)
+    assert context["arrival_ask"] == 100.05
+
+
+@pytest.mark.parametrize(
+    ("pricing_bid", "allowed"),
+    [
+        (100.10, True),
+        (99.90, True),
+        (100.1001, False),
+        (99.8999, False),
+    ],
+    ids=["plus_10_bps", "minus_10_bps", "just_over_plus_10", "just_over_minus_10"],
+)
+def test_passive_sample_quote_tolerance_boundary_allows_exactly_10_bps(
+    monkeypatch, tmp_path, pricing_bid: float, allowed: bool
+) -> None:
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(100.00, 100.50),
+        pricing_bid=pricing_bid,
+        pricing_ask=pricing_bid + 0.10,
+    )
+
+    if allowed:
+        assert order is not None
+        assert len(reservations) == 1
+        _assert_sent_and_recorded_at(engine, bid=pricing_bid, ask=pricing_bid + 0.10)
+    else:
+        _assert_quote_disagreement_skip(engine, order, reservations, tmp_path)
+
+
+def test_passive_sample_without_a_recorded_quote_prices_from_its_own_quote(
+    monkeypatch, tmp_path
+) -> None:
+    # Only one usable quote: no comparison, priced and recorded as before.
+    engine, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=None,
+        pricing_bid=344.99,
+        pricing_ask=345.07,
+        price=345.0,
+    )
+
+    assert order is not None
+    assert len(reservations) == 1
+    _assert_sent_and_recorded_at(engine, bid=344.99, ask=345.07)
+
+
+def test_non_sampling_order_is_unaffected_by_the_passive_quote_check(
+    monkeypatch, tmp_path
+) -> None:
+    engine, order, _ = _run_sampling_buy_with_two_quotes(
+        monkeypatch,
+        tmp_path,
+        arrival=_arrival_quote(347.28, 347.36),
+        pricing_bid=344.99,
+        pricing_ask=345.07,
+        price=347.30,
+        sampling=False,
+    )
+
+    assert order is not None
+    assert engine.skips == []
+    assert len(engine.calls) == 1
+    kwargs = engine.calls[0]["kwargs"]
+    assert "limit_price" not in kwargs
+    assert "order_type" not in kwargs
+    # The caller's quote still wins the annotation merge, as before.
+    assert kwargs["annotations"]["quote"] == _arrival_quote(347.28, 347.36)
+    assert "paper_sampling_quote_at_submit" not in engine._last_submit_outcome

@@ -25,6 +25,9 @@ from ai_trading.runtime.paper_sampling import (
     reserve_paper_sampling_order,
 )
 
+# Max gap (bps of the arrival bid) between arrival and submit-time bids for a passive sample.
+_PASSIVE_SAMPLING_ARRIVAL_BID_TOLERANCE_BPS = 10.0
+
 
 def _mapping_dict(value: Any) -> dict[str, Any]:
     if isinstance(value, Mapping):
@@ -212,6 +215,17 @@ def _attach_paper_sampling_outcome(
     merged_context = dict(context) if isinstance(context, Mapping) else {}
     merged_context["paper_sampling"] = dict(telemetry)
     outcome["context"] = merged_context
+
+
+def _attach_passive_quote_at_submit(be: Any, quote: Mapping[str, Any]) -> None:
+    """Name the quote an admitted passive sample was priced from.
+
+    The netting submit path copies it to the order's TCA row beside the
+    arrival quote when its ``client_order_id`` is that order's.
+    """
+    outcome = getattr(be._exec_engine, "_last_submit_outcome", None)
+    if isinstance(outcome, dict):
+        outcome["paper_sampling_quote_at_submit"] = dict(quote)
 
 
 def _resolved_submit_runtime(be: Any, ctx: Any) -> Any:
@@ -919,6 +933,7 @@ def submit_order_runtime(
         return None
 
     passive_sampling_limit: float | None = None
+    passive_sampling_quote: dict[str, Any] | None = None
     passive_sampling_required = bool(
         sampling_decision.enabled
         and consumes_sampling_slot
@@ -967,7 +982,60 @@ def submit_order_runtime(
                 context={**details, "paper_sampling": sampling_telemetry},
             )
             return None
+        # The caller's arrival quote (the netting prelude's) is the one its
+        # annotations and TCA row carry; a submit-time quote that disagrees
+        # with it is not priced from.
+        arrival_quote = _mapping_dict(annotations.get("quote"))
+        arrival_bid = _safe_float(arrival_quote.get("bid"))
+        arrival_ask = _safe_float(arrival_quote.get("ask"))
+        if (
+            arrival_bid is not None
+            and arrival_ask is not None
+            and arrival_bid > 0.0
+            and arrival_ask > arrival_bid
+        ):
+            # Rounded so a gap of exactly the tolerance is not lost to float noise.
+            pricing_bid_vs_arrival_bps = round(
+                (passive_bid - arrival_bid) / arrival_bid * 10_000.0, 6
+            )
+            if (
+                abs(pricing_bid_vs_arrival_bps) > _PASSIVE_SAMPLING_ARRIVAL_BID_TOLERANCE_BPS
+                or passive_bid >= arrival_ask
+            ):
+                details = {
+                    "symbol": str(symbol).strip().upper(),
+                    "side": side_norm,
+                    "quote_check": "quote_disagrees_with_arrival",
+                    "quote_source": submit_snapshot.get("submit_quote_source"),
+                    "pricing_bid": passive_bid,
+                    "pricing_ask": passive_ask,
+                    "arrival_bid": arrival_bid,
+                    "arrival_ask": arrival_ask,
+                    "pricing_bid_vs_arrival_bps": pricing_bid_vs_arrival_bps,
+                    "tolerance_bps": _PASSIVE_SAMPLING_ARRIVAL_BID_TOLERANCE_BPS,
+                    "policy": "passive_only",
+                }
+                be.logger.warning("PAPER_SAMPLING_PASSIVE_QUOTE_BLOCK", extra=details)
+                _record_skip_submit(
+                    be,
+                    symbol=symbol,
+                    side=side_norm,
+                    reason="PAPER_SAMPLING_PASSIVE_QUOTE_BLOCK",
+                    detail="quote_disagrees_with_arrival",
+                    context={**details, "paper_sampling": sampling_telemetry},
+                )
+                return None
         passive_sampling_limit = float(passive_bid)
+        # The engine reads annotations["quote"] as this order's quote; it is
+        # the quote the limit is priced from, not the caller's arrival quote.
+        pricing_quote = _mapping_dict(intent_context.order_annotations.get("quote"))
+        pricing_quote.update({"bid": float(passive_bid), "ask": float(passive_ask)})
+        annotations["quote"] = pricing_quote
+        passive_sampling_quote = {
+            "client_order_id": intent_context.client_order_id,
+            "bid": float(passive_bid),
+            "ask": float(passive_ask),
+        }
         annotations.update(
             {
                 "paper_sampling_policy": "passive_only",
@@ -1150,6 +1218,8 @@ def submit_order_runtime(
     merged_annotations["paper_sampling_state"] = dict(sampling_telemetry)
     merged_metadata["paper_sampling_state"] = dict(sampling_telemetry)
     _attach_paper_sampling_outcome(be, sampling_telemetry)
+    if passive_sampling_quote is not None:
+        _attach_passive_quote_at_submit(be, passive_sampling_quote)
     _attach_order_identity(order, client_order_id=intent_context.client_order_id)
     _attach_order_evidence(
         order,

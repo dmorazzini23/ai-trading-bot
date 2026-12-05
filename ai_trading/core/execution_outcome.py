@@ -510,6 +510,12 @@ def build_order_metrics_and_tca(
         # and fill-ratio readers derive and read it that way).
         tca_record["pre_clamp_requested_qty"] = float(abs(delta_shares))
     tca_record["arrival_benchmark"] = arrival_benchmark
+    # A passive paper sample's limit is priced from the submit path's quote;
+    # bid_at_arrival / ask_at_arrival stay the decision quote.
+    for key in ("paper_sampling_bid_at_submit", "paper_sampling_ask_at_submit"):
+        quote_value = safe_float(lineage.get(key))
+        if quote_value is not None:
+            tca_record[key] = float(quote_value)
     tca_record["pending_write_sec"] = int(get_env("AI_TRADING_TCA_PENDING_WRITE_SEC", 60, cast=int))
     if allow_proxy_quotes:
         resolved_proxy_source = normalize_quote_source_token_func(submit_quote_source)
