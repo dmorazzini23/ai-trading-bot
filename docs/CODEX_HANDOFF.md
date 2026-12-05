@@ -1,6 +1,64 @@
 # Current handoff
 
-## December 4 (evening): entry timing deployed (`917c01414`) (start here)
+## December 5: re-post recording and sampling-bid pricing fixes deployed (`3b7fb5649`) (start here)
+
+- **Running bot:** `3b7fb5649` since 04:12 UTC December 5 (Saturday, market
+  closed, flat at deploy), owner-approved. `main` = `origin/main` = the same
+  commit plus this handoff note. Config hash unchanged (`043df350…`). Full
+  suite on the same code: 7,295 passed, 2 skipped; release check passes both
+  phases. First four minutes: no restarts, health `healthy`, no errors, mode `paper_rule_sampling`. Rollback: stop,
+  `git checkout --detach 917c01414`, restore
+  `runtime/release_spec.917c01414.bak.json`, start.
+- **Recording fixes (closes the two gaps listed below):** a TCA row filled
+  through a re-post now also carries the filling order's own send:
+  `passive_reprice_count`, `filled_by_submit_ts`, `filled_by_limit_price`,
+  `filled_by_bid_at_submit`, `filled_by_ask_at_submit`,
+  `filled_by_submit_to_fill_ms`, `filled_by_spread_paid_bps`. The
+  chain-level `benchmark.submit_ts`, `is_bps`, `spread_paid_bps` and
+  `fill_latency_ms` keep their meaning. A pending TCA row's `qty` is the
+  quantity sent; the pre-clamp size is in `pre_clamp_requested_qty`. After a
+  restart a rebuilt child entry has only `passive_reprice_count`.
+- **Side effect of the `qty` change:** a full fill of a clamped order no
+  longer reads as a partial fill (`partial_fill` False, fill ratio 1.0). The
+  only reader, `netting_learning_state.py`, is behind
+  `AI_TRADING_EXEC_EXPECTED_CAPTURE_RANK_ENABLED=0` in the running env.
+- **Pricing defect fixed:** a sampling buy fetched a quote twice (netting
+  prelude, then `submit_order_runtime`), priced the bid from the second and
+  recorded the first. On December 4 at 15:25:58 UTC AAPL was bid 344.99
+  against a recorded 347.28 / 347.36. Now, in
+  `ai_trading/core/submit_runtime.py`:
+  - when both quotes are valid and the pricing bid is more than 10 bps from
+    the arrival bid (either way; exactly 10 is allowed), the entry is
+    skipped before a slot is reserved: `PAPER_SAMPLING_PASSIVE_QUOTE_BLOCK`
+    with `quote_check=quote_disagrees_with_arrival` and both quotes in the
+    fields. The tolerance is the module constant
+    `_PASSIVE_SAMPLING_ARRIVAL_BID_TOLERANCE_BPS`, not a setting;
+  - for a sent sample, `annotations["quote"]` (so `LIMIT_BASIS` and the
+    engine's `decision_bid` / `decision_ask`) is the quote priced from, and
+    the TCA row gains `paper_sampling_bid_at_submit` /
+    `paper_sampling_ask_at_submit`. TCA `benchmark.bid_at_arrival` /
+    `ask_at_arrival` and the netting metadata `decision_bid` stay the
+    arrival quote, so the same field name can hold two quotes across
+    stores; read the `paper_sampling_*_at_submit` fields for the pricing
+    quote.
+- **Known consequences, left as they are:** the engine's quote-driven steps
+  for a sample (spread hint, passive fill-probability skip) now run on the
+  pricing quote, and the far-touch clamp cannot fire for a sample. Only the
+  pricing bid is checked against arrival, not the pricing spread. When the
+  arrival quote is missing, locked or crossed no comparison is made.
+- **Check on December 7 (first session on this and on entry timing):**
+  cycles start about 3 s after bar closes; the end-of-day exit still runs;
+  count `PAPER_SAMPLING_PASSIVE_QUOTE_BLOCK` with
+  `quote_disagrees_with_arrival`; sent bids equal the logged bid; a re-post
+  fill carries the `filled_by_*` fields; then the bar-revision measurement.
+- **Still open, not approved:** `age_ms` is always null in `LIMIT_BASIS`
+  (quote `ts` is an ISO string, rejected by the age check in
+  `live_trading.py`); making it work would block nearly every entry at the
+  current 2,500 ms freshness, so it needs its own decision. The December 4
+  trade-update stream disconnects are not investigated. The nightly
+  `apt-daily-upgrade` restarts continue; no system setting has been changed.
+
+## December 4 (evening): entry timing deployed (`917c01414`)
 
 - **Running bot:** `917c01414` since 23:31 UTC December 4 (Friday, after the
   close, flat at deploy), owner-approved. `main` = `origin/main` = the same
@@ -23,8 +81,7 @@
   cause not investigated; orders and fills were recorded.
 - **Check on December 7:** cycles start about 3 s after bar closes; the
   end-of-day exit still runs; then the bar-revision measurement.
-- **Open recording gaps (branch `claude/repost-tca-recording`, in
-  progress):** a fill through a re-post is recorded with the parent bid's
+- **Recording gaps (fixed December 5 in `3b7fb5649`):** a fill through a re-post is recorded with the parent bid's
   send time; a pending TCA row records the requested quantity, not the sent
   one.
 - **Nightly restarts:** `apt-daily-upgrade` (unattended upgrades) restarted
