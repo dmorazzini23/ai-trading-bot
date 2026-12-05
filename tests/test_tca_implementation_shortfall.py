@@ -1179,3 +1179,9 @@ def test_finalize_cancelled_reprice_chain_without_its_fill_is_nonfill(
     assert summary["finalized"] == 1
     assert rows[0]["pending_terminal_nonfill"] is True
     assert rows[0]["fill_price"] is None
+
+
+def test_reprice_generation_rejects_non_ascii_digits() -> None:
+    from ai_trading.analytics.tca import _reprice_generation
+
+    assert _reprice_generation("f39b6cabe6f70842-pr²", "f39b6cabe6f70842") is None

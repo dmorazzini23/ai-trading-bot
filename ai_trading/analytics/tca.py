@@ -112,7 +112,7 @@ def _reprice_generation(client_order_id: Any, root: str | None) -> int | None:
     if not token.startswith(prefix):
         return None
     suffix = token[len(prefix):]
-    if not suffix.isdigit() or int(suffix) < 1:
+    if not (suffix.isascii() and suffix.isdigit()) or int(suffix) < 1:
         return None
     return int(suffix)
 

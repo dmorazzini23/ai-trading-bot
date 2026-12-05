@@ -4144,7 +4144,14 @@ class ExecutionEngine:
         # when this child fills. Inherited values describe an earlier order.
         for inherited_key in _PAPER_SAMPLING_CHILD_SEND_KEYS:
             pending_entry.pop(inherited_key, None)
-        pending_entry["paper_sampling_child_limit_price"] = float(quote_decision.limit_price)
+        # The submit path rewrites the payload's limit in place with the
+        # tick-normalized price it sends; record that, else the planned one.
+        sent_limit_price = _safe_float(replacement_payload.get("limit_price"))
+        pending_entry["paper_sampling_child_limit_price"] = (
+            float(sent_limit_price)
+            if sent_limit_price is not None
+            else float(quote_decision.limit_price)
+        )
         pending_entry["paper_sampling_child_bid"] = bid
         pending_entry["paper_sampling_child_ask"] = ask
         if child_submit_ts is not None:

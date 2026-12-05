@@ -970,3 +970,54 @@ def test_second_repost_never_inherits_the_first_childs_send_facts(
     second = engine._pending_orders[_CHILD2]
     assert "paper_sampling_child_submit_ts" not in second
     assert second["paper_sampling_child_limit_price"] == sent[1]["limit_price"]
+
+
+def test_recovered_repost_never_inherits_the_previous_childs_send_facts(
+    monkeypatch, sampling_cfg, order_events
+):
+    token = _reserve(sampling_cfg)
+    broker = _LookupBroker()
+    engine = _session(monkeypatch, broker)
+    _submit_parent(engine, token)
+    # -pr2 already exists at the broker: this run recovers it, never sends it.
+    engine._lookup_order_by_client_order_id = lambda *_, **__: SimpleNamespace(
+        id=_CHILD2, client_order_id=_CHILD2_CLIENT, status="new"
+    )
+    first_child = dict(engine._pending_orders[_PARENT]) | {
+        "paper_sampling_child_submit_ts": "2026-12-04T15:27:35.680000+00:00",
+        "paper_sampling_child_limit_price": 347.69,
+        "paper_sampling_child_bid": 347.69,
+        "paper_sampling_child_ask": 347.74,
+    }
+
+    outcome = engine._replace_paper_sampling_limit_passively(
+        order=first_child | {"id": _PARENT},
+        context=first_child,
+        config=_CONFIG,
+        generation=2,
+        now_dt=_NOW,
+    )
+
+    assert outcome["action"] == "passive_reprice_recovered"
+    recovered = engine._pending_orders[_CHILD2]
+    assert [key for key in _CHILD_SEND_KEYS if key in recovered] == []
+
+
+def test_child_records_the_limit_the_submit_path_actually_sent(
+    monkeypatch, sampling_cfg, order_events
+):
+    broker, engine, sent, _checks = _chain(monkeypatch, sampling_cfg)
+    accept = engine._submit_order_to_alpaca
+
+    def _normalizing_submit(payload: dict[str, Any]) -> dict[str, Any]:
+        # The real submit path rewrites the caller's limit in place with the
+        # tick-normalized price it sends.
+        payload["limit_price"] = round(float(payload["limit_price"]) - 0.01, 2)
+        return accept(payload)
+
+    engine._submit_order_to_alpaca = _normalizing_submit
+
+    assert _reprice(engine, broker)["replaced"] is True
+
+    child = engine._pending_orders[_CHILD]
+    assert child["paper_sampling_child_limit_price"] == sent[0]["limit_price"]
