@@ -5,7 +5,7 @@ outside every git checkout, must hold what the parsers wrote for this very contr
 
 * ``securities.csv`` and ``prices.csv`` with ``sharadar_provenance.json`` (``earnings_trial_sharadar.py``);
 * ``benchmark.csv`` with ``benchmark_provenance.json`` (``earnings_trial_sharadar_funds.py``);
-* ``filings.csv`` with ``filings_provenance.json`` (``earnings_trial_edgar.py``).
+* ``filings.csv`` and ``filings_ciks.txt`` with ``filings_provenance.json`` (``earnings_trial_edgar.py``).
 
 Each piece is checked exactly as the runner will check it (``verify_provenance``: the accepted parser at the code
 hash now running, this contract's hash and input readings, the declared basis, the file's name and hash) before
@@ -49,6 +49,8 @@ def write_manifest(inputs_dir: Path, contract: dict[str, Any], root: Path) -> Pa
             raise ValueError(f"{name}: {output['file']} is missing from {directory}")
         source = dict(path=path.name, sha256=digest(path), provenance=record_name)
         trial.verify_provenance(name, source, record, spec, canonical, synthetic_inputs=False)
+        if name == "filings":  # the EDGAR parser's list of parsed companies must sit beside its filings
+            trial.edgar_coverage(record, directory)
         files[name] = source
     manifest = dict(schema=trial.INPUT_SCHEMA, contract_hash=canonical, files=files)
     target = directory / "manifest.json"

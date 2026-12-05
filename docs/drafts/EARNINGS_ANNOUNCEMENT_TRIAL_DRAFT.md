@@ -19,9 +19,9 @@
 > **Vendor and SEC facts settled by recommendation, December 5, 2026** (owner
 > delegated; [decision sheet](EARNINGS_TRIAL_DECISION_SHEET.md), section 3).
 > Each is marked `SETTLED (Dec 5):` below. The code they need was built the
-> same day (synthetic tests only), including the data-manifest writer. Still
-> open: the SEC User-Agent, the sample fetch and probe that check the header
-> reading, and the campaign id.
+> same day, including the data-manifest writer; the 50-company sample fetch
+> and the probe confirmed the URL shapes, the header layout and the header
+> reading. Still open: the campaign id and registration (owner's word).
 >
 > Fields marked `OWNER DECISION:` or `PENDING DATA:` must be settled before
 > registration. Once the contract is registered, every rule below is frozen,
@@ -422,8 +422,8 @@ includes delisted stocks with first and last price dates, but no dated
 history; `closeadj` is a total-return close (OD13); EVENTS has no time of day;
 EDGAR hours and after-17:30 dating are documented; SPY comes from Sharadar
 Fund Prices; market caps are unavailable in the Prices plan; IR1 is the
-filing headers' New York time. Still open: the User-Agent and the sample
-fetch. The universe categories add `Domestic Common Stock Primary Class`.
+filing headers' New York time, confirmed on a sample. Still open: the campaign
+id and registration. The universe categories add `Domestic Common Stock Primary Class`.
 
 | `PENDING DATA:` item (as drafted) | What settles it |
 | --- | --- |
@@ -814,8 +814,8 @@ Readings that change how the inputs are built are contract fields
 `closeadj`, IR4 `split_adjusted_rescaled_by_close_ratio`, IR1
 `new_york_wall_time` (each filing header's time; the submissions JSON time is
 reported to mix bases between files; `utc_instant` would mean the JSON times),
-IR5 at most 0.01 of filings with a JSON-minus-header gap other than 0, 4 or 5
-hours. As drafted: IR1 the EDGAR acceptance-time basis
+IR5 at most 0.01 of filings whose JSON-minus-header gap is neither 0 nor New
+York's UTC offset that day (4 hours in daylight time, 5 in standard time). As drafted: IR1 the EDGAR acceptance-time basis
 (`utc_instant` or `new_york_wall_time`); IR2 EDGAR rows dated after
 development end (`refuse`, which also serves files bounded by date at
 acquisition, or `drop_after_loading_whole_file`, which parses every field of

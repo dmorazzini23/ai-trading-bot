@@ -446,7 +446,10 @@ def test_edgar_open_settings_are_required(changes, match):
 
 def test_edgar_cli_never_reads_a_user_agent_and_writes_outside_every_checkout(tmp_path):
     source, out = tmp_path / "data/edgar", tmp_path / "outputs/edgar"
-    base = ["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source)]
+    base = ["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source),
+            "--fetch-dir", str(tmp_path / "data")]
+    with pytest.raises(SystemExit):  # the fetch's records are always named
+        edgar.main([a for a in base if a not in ("--fetch-dir", str(tmp_path / "data"))] + ["--output-dir", str(out)])
     for extra in ([], ["--sec-user-agent-file", str(tmp_path / "agent")], ["--sec-user-agent", "x"],
                   ["--acceptance-time-basis", "utc_instant"]):  # the parser takes no agent, and no reading but the contract's
         with pytest.raises(SystemExit):
@@ -813,7 +816,7 @@ def test_ir1_new_york_wall_time_takes_each_acceptance_time_from_the_filing_heade
                                                                "2016-06-01")], PAGE_ROWS)
     headers = _headers(tmp_path / "data/headers", HEADER_STAMPS)
     # One of the two JSON times is 4h25m off its header (neither New York nor UTC): above the 0.01 share, it stops.
-    with pytest.raises(ValueError, match=r"0.5000 of the filings' JSON times differ.*\{'4': 1, '4.41667': 1\}"):
+    with pytest.raises(ValueError, match=r"0.5000 of the filings' JSON times differ.*'other': 1.*'4.41667': 1"):
         edgar.write_filings(source, tmp_path / "out", _edgar_settings(acceptance_time_basis="new_york_wall_time",
                                                                       header_dir=headers))
     assert not (tmp_path / "out/filings.csv").exists()
@@ -828,6 +831,7 @@ def test_ir1_new_york_wall_time_takes_each_acceptance_time_from_the_filing_heade
     details = provenance["details"]
     assert details["acceptance_time_source"] == "filing_header_ACCEPTANCE-DATETIME"
     assert details["json_minus_header_hours"] == {"4": 1, "4.41667": 1} and details["unexplained_offset_share"] == 0.5
+    assert details["json_clock_classes"] == {"json_reads_utc": 1, "other": 1}
     assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, other_items=1,
                                            before_release_history_start=1)
     assert provenance["readings"]["edgar_acceptance_time_basis"] == "new_york_wall_time"
@@ -1091,10 +1095,13 @@ def test_every_body_is_checked_before_it_is_written_and_bad_ones_are_retried_the
     header = fetch.header_url("1001", "0000000001-16-000001")
     replies[header] = [fetch.Reply(200, _header("0000000001-16-000099", "20160503160500").encode())]  # always wrong
     fetcher, sec, _ = _fetcher(replies, max_attempts=2, backoff=1.0)
-    with pytest.raises(fetch.FetchRefused, match=r"header of accession 0000000001-16-000001 \(CIK 1001\): no valid reply"):
-        fetch.fetch(["1001"], tmp_path / "edgar", fetcher, BOUNDS)
-    assert fetcher.counts["invalid_bodies"] == 3
+    summary = fetch.fetch(["1001"], tmp_path / "edgar", fetcher, BOUNDS)  # recorded; the run goes on
+    assert fetcher.counts["invalid_bodies"] == 3 and summary["headers_invalid"] == 1 and summary["invalid_recorded"] == 1
+    assert summary["headers_fetched"] == 1  # the other qualifying header was still fetched
     out = tmp_path / "edgar"
+    recorded = json.loads((out / "invalid.json").read_text())
+    assert [(e["kind"], e["cik"], e["accession"]) for e in recorded] == [("headers", "1001", "0000000001-16-000001")]
+    assert "no valid reply: the body failed its check 2 times" in recorded[0]["message"] and AGENT not in json.dumps(recorded)
     assert not (out / "headers" / edgar.header_file_name("0000000001-16-000001")).exists()
     json.loads((out / "submissions/CIK0000001001.json").read_text())  # the good body was written, the bad one never
     for kind, body in (("main", b'{"cik": "1001"}'), ("page", b'{"form": []}')):
@@ -1233,3 +1240,86 @@ def test_a_body_failing_its_check_gets_its_own_short_budget(tmp_path):
                                           fetch.Reply(200, good)]}, max_attempts=3, backoff=10.0)
     assert fetcher.get(url, label="t", check=check) == good  # one bad body spends nothing of the transport budget
     assert len(sec.requests) == 4 and [s for s in clock.sleeps if s >= 1.0] == [10.0, 2.0, 20.0]
+
+
+
+def test_a_recorded_invalid_file_is_not_asked_again_unless_retried_and_transport_failures_still_stop(tmp_path):
+    replies = _sec_replies()
+    header = fetch.header_url("1001", "0000000001-16-000001")
+    good_header = replies[header][0]
+    replies[header] = [fetch.Reply(200, b"no stamp here")]
+    out = tmp_path / "edgar"
+    fetch.fetch(["1001"], out, _fetcher(replies, backoff=1.0)[0], BOUNDS)
+    again, sec, _ = _fetcher(_sec_replies(), backoff=1.0)
+    summary = fetch.fetch(["1001"], out, again, BOUNDS)  # resumed: the recorded header is not asked for
+    assert summary["headers_known_invalid"] == 1 and sec.requests == [] and summary["invalid_recorded"] == 1
+    retried, sec, _ = _fetcher(dict(_sec_replies(), **{header: [good_header]}), backoff=1.0)
+    summary = fetch.fetch(["1001"], out, retried, BOUNDS, retry_invalid=True)
+    assert [u for u, _, _ in sec.requests] == [header] and summary["invalid_recorded"] == 0
+    assert json.loads((out / "invalid.json").read_text()) == []
+    failing = dict(_sec_replies(cik="0000002002"), **{fetch.submissions_url("2002"): [fetch.Reply(503, b"")]})
+    with pytest.raises(fetch.FetchRefused, match="submissions of CIK 2002: no valid reply after 2 attempts"):
+        fetch.fetch(["2002"], tmp_path / "other", _fetcher(failing, max_attempts=2, backoff=1.0)[0], BOUNDS)
+
+
+def test_the_fetch_cli_exits_nonzero_while_invalid_files_are_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch, "INVALID_BODY_WAIT_SECONDS", 0.0)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    _policy(tmp_path)
+    (tmp_path / "ciks.txt").write_text("1001\n")
+    (tmp_path / "agent").write_text(AGENT + "\n")
+    replies = _sec_replies()
+    replies[fetch.header_url("1001", "0000000001-15-000007")] = [fetch.Reply(200, b"not a header")]
+    args = ["fetch", "--repository-root", str(tmp_path), "--contract", "config/trial.json", "--cik-file",
+            str(tmp_path / "ciks.txt"), "--output-dir", str(tmp_path / "edgar"), "--user-agent-file", str(tmp_path / "agent")]
+    assert fetch.main(args, transport=FakeSec(replies, FakeClock())) == 1
+    assert fetch.main(args, transport=FakeSec(_sec_replies(), FakeClock())) == 1  # still recorded, not asked again
+    assert fetch.main([*args, "--retry-invalid"], transport=FakeSec(_sec_replies(), FakeClock())) == 0
+
+
+def test_ir5_explains_a_gap_only_by_new_york_s_utc_offset_on_that_date():
+    def wall(text):
+        return pd.Timestamp(text).to_pydatetime()
+    assert edgar.json_clock_class("2016-07-05T20:30:00.000Z", wall("2016-07-05 16:30")) == "json_reads_utc"  # EDT: 4 h
+    assert edgar.json_clock_class("2016-01-05T21:30:00.000Z", wall("2016-01-05 16:30")) == "json_reads_utc"  # EST: 5 h
+    assert edgar.json_clock_class("2016-01-05T20:30:00.000Z", wall("2016-01-05 16:30")) == "other"  # 4 h in January
+    assert edgar.json_clock_class("2016-07-05T21:30:00.000Z", wall("2016-07-05 16:30")) == "other"  # 5 h in July
+    assert edgar.json_clock_class("2016-07-05T16:30:00.000Z", wall("2016-07-05 16:30")) == "json_reads_new_york"
+    assert edgar.json_clock_class("2016-07-05T20:30:01.000Z", wall("2016-07-05 16:30")) == "other"  # a second off
+    assert probe.classify is edgar.json_clock_class
+    from collections import Counter
+    assert edgar.unexplained_offset_share(Counter(json_reads_utc=99, other=1)) == 0.01
+    assert edgar.unexplained_offset_share(Counter()) == 0.0
+
+
+def test_the_parser_lists_parsed_companies_and_reads_the_fetch_records(tmp_path):
+    fetch_dir = tmp_path / "data/edgar"
+    source = _edgar_dir(fetch_dir / "submissions", MAIN_ROWS, PAGE_ROWS)
+    _edgar_dir(source, [("0000000002-16-000001", "8-K", "2.02", "2016-05-03T20:30:00.000Z", "2016-05-03")], cik="0000002002")
+    (fetch_dir / "not_found.json").write_text(json.dumps([fetch.submissions_url("3003"),
+                                                         fetch.header_url("4004", "0000000004-16-000001")]))
+    (fetch_dir / "invalid.json").write_text(json.dumps([
+        dict(url=fetch.submissions_url("5005"), kind="submissions", cik="5005", message="m"),
+        dict(url=fetch.header_url("6006", "0000000006-16-000001"), kind="headers", cik="6006",
+             accession="0000000006-16-000001", message="m")]))  # company 6006 was never parsed: covered by the counts
+    provenance = edgar.write_filings(source, tmp_path / "out", _edgar_settings(), fetch_dir=fetch_dir)
+    details = provenance["details"]
+    assert (tmp_path / "out/filings_ciks.txt").read_text() == "1001\n2002\n"
+    assert details["parsed_ciks"] == 2 and details["parsed_ciks_sha256"] == trial.digest(tmp_path / "out/filings_ciks.txt")
+    assert details["ciks_not_found_at_fetch"] == ["3003"] and details["ciks_invalid_at_fetch"] == ["5005"]
+    assert trial.edgar_coverage(provenance, tmp_path / "out") == (frozenset({"1001", "2002"}), frozenset({"3003"}))
+    # An invalid header of a parsed company would leave its history incomplete: the parse is refused.
+    (fetch_dir / "invalid.json").write_text(json.dumps([dict(url=fetch.header_url("1001", "0000000001-16-000001"),
+                                                             kind="headers", cik="1001", message="m")]))
+    with pytest.raises(ValueError, match=r"1 overflow page\(s\) or header\(s\) of parsed companies.*--retry-invalid"):
+        edgar.write_filings(source, tmp_path / "out2", _edgar_settings(), fetch_dir=fetch_dir)
+    (fetch_dir / "invalid.json").write_text(json.dumps([dict(url="https://example.invalid/x", kind="headers")]))
+    with pytest.raises(ValueError, match="never builds"):
+        edgar.write_filings(source, tmp_path / "out3", _edgar_settings(), fetch_dir=fetch_dir)
+    (tmp_path / "out/filings_ciks.txt").write_text("1001\n")
+    with pytest.raises(ValueError, match="not the list the EDGAR parser wrote"):
+        trial.edgar_coverage(provenance, tmp_path / "out")
+    (tmp_path / "out/filings_ciks.txt").unlink()
+    with pytest.raises(ValueError, match="list of parsed companies"):
+        trial.edgar_coverage(provenance, tmp_path / "out")

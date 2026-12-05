@@ -23,9 +23,10 @@ Three readings come from the contract's ``input_readings`` (no default) and are 
   York wall time (public reports say the JSON time is UTC in some company files and New York time in
   others; ``earnings_trial_edgar_probe.py`` measures that). A New York time that the clock skips or
   repeats at a daylight-saving change is refused, because its instant cannot be known;
-* ``edgar_maximum_unexplained_offset_share``: under header times, every filing's JSON clock minus its
-  header time is tallied; a gap of 0 hours (the JSON reads New York time) or 4 or 5 hours (it reads
-  UTC) is explained, and the parse stops when the share of any other gap exceeds this value;
+* ``edgar_maximum_unexplained_offset_share``: under header times, every filing's JSON clock is
+  classed against its header time (``json_clock_class``): a gap of 0 (the JSON reads New York time) or
+  of New York's UTC offset in force that day (4 hours in daylight time, 5 in standard time; the JSON
+  reads UTC) is explained, and the parse stops when the share of any other gap exceeds this value;
 * ``edgar_rows_after_development_end``: a submissions file runs to the day it was fetched, so it
   holds filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must
   be bounded by date at acquisition or trimmed before it reaches this parser);
@@ -33,6 +34,19 @@ Three readings come from the contract's ``input_readings`` (no default) and are 
   every row, the late ones included, is parsed into memory; the late rows are then dropped by date
   before any other field of theirs is used, and counted.
 
+
+Company coverage. ``filings_ciks.txt`` (written next to ``filings.csv``; its count and hash are in the
+provenance) lists every CIK whose main submissions file was parsed; the runner blocks the support audit
+when a universe member's CIK is not in it. With ``fetch_dir`` (the fetch tool's output directory) the
+parser also reads the fetch's records, ``not_found.json`` and ``invalid.json``:
+
+* a company whose main file was not found (404) or failed its content check was never parsed; it is
+  listed in the provenance (``ciks_not_found_at_fetch``, ``ciks_invalid_at_fetch``) and the runner's
+  coverage counts and blocks cover it, so the parse goes on;
+* an overflow page or a filing header recorded as invalid for a company whose main file was parsed is
+  not covered by those counts (the company would be parsed with part of its history missing), so the
+  parse is refused until the fetch is rerun with ``--retry-invalid``; a page or header recorded as not
+  found is refused the same way, as an absent file.
 """
 from __future__ import annotations
 
@@ -46,7 +60,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -72,7 +86,13 @@ ACCEPTANCE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0{1,6})?Z
 # accession may be a tag (``<ACCESSION-NUMBER>``, the standalone .hdr.sgml) or a text line (``ACCESSION NUMBER:``).
 HEADER_ACCEPTANCE = re.compile(r"<ACCEPTANCE-DATETIME>[ \t]*(\d{14})")
 HEADER_ACCESSION = re.compile(r"(?:<ACCESSION-NUMBER>|ACCESSION NUMBER:)[ \t]*(\d{10}-\d{2}-\d{6})")
-EXPLAINED_OFFSET_HOURS = ("0", "4", "5")
+CLOCK_CLASSES = ("json_reads_utc", "json_reads_new_york", "other")
+PARSED_CIKS_FILE = "filings_ciks.txt"
+NOT_FOUND_RECORD, INVALID_RECORD = "not_found.json", "invalid.json"
+# The fetch tool's URL shapes, read back from its records (earnings_trial_edgar_fetch.submissions_url and friends).
+MAIN_URL = re.compile(r"https://data\.sec\.gov/submissions/CIK(\d{10})\.json")
+PAGE_URL = re.compile(r"https://data\.sec\.gov/submissions/CIK(\d{10})-submissions-\d{3}\.json")
+HEADER_URL = re.compile(r"https://www\.sec\.gov/Archives/edgar/data/(\d{1,10})/\d{18}/(\d{10}-\d{2}-\d{6})\.hdr\.sgml")
 ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
 
 
@@ -259,16 +279,32 @@ def header_first_day(release_history_start: str) -> str:
     return (date.fromisoformat(release_history_start) - timedelta(days=1)).isoformat()
 
 
-def unexplained_offset_share(offsets: Counter[str]) -> float:
-    """The share of tallied filings whose JSON-minus-header gap is not 0, 4 or 5 hours (0.0 when none is tallied)."""
-    total = sum(offsets.values())
-    return sum(v for k, v in offsets.items() if k not in EXPLAINED_OFFSET_HOURS) / total if total else 0.0
+def json_clock_class(json_text: str, header_wall: datetime) -> str:
+    """How a filing's JSON ``acceptanceDateTime`` clock reads against its header's New York wall time:
+    ``json_reads_new_york`` (no gap), ``json_reads_utc`` (the gap is New York's UTC offset in force on that date:
+    4 hours in daylight time, 5 in standard time) or ``other``."""
+    if not ACCEPTANCE_TEXT.fullmatch(json_text):
+        raise ValueError(f"EDGAR acceptanceDateTime must look like 2024-01-25T16:05:12.000Z:{json_text}")
+    gap = (datetime.fromisoformat(json_text[:19]) - header_wall).total_seconds()
+    offset = new_york_instant(header_wall).astimezone(trial.NEW_YORK).utcoffset()
+    if gap == 0:
+        return "json_reads_new_york"
+    if offset is not None and gap == -offset.total_seconds():
+        return "json_reads_utc"
+    return "other"
+
+
+def unexplained_offset_share(classes: Counter[str]) -> float:
+    """The share of classed filings whose JSON clock is ``other`` (0.0 when none is classed)."""
+    total = sum(classes[k] for k in CLOCK_CLASSES)
+    return classes["other"] / total if total else 0.0
 
 
 def header_instants(cik: str, accessions: list[str], written: pd.Series, settings: EdgarSettings,
                     context: dict[str, Any]) -> pd.Series:
     """UTC instants from each filing's own header, read as New York wall time; a missing header stops the parse. The
-    JSON time's offset from the header time is counted (``json_minus_header_hours``) but never used."""
+    JSON time's offset from the header time is tallied (``json_minus_header_hours``) and classed (``json_clock_class``)
+    but never used as a time."""
     if settings.header_dir is None:
         raise ValueError("header times need a header directory")
     instants = []
@@ -282,6 +318,7 @@ def header_instants(cik: str, accessions: list[str], written: pd.Series, setting
         instants.append(new_york_instant(wall))
         offset = (datetime.fromisoformat(text[:19]) - wall).total_seconds() / 3600
         context["offsets"][f"{offset:g}"] += 1
+        context["classes"][json_clock_class(text, wall)] += 1
     return pd.Series(instants, index=written.index, dtype="datetime64[ns, UTC]")
 
 
@@ -322,7 +359,7 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
                      context: dict[str, Any] | None = None) -> pd.DataFrame:
     """One file's qualifying rows (a contract form listing a contract item) in the runner's schema; rows are dated
     before anything else of theirs is read. The acceptance time comes from the source IR1 names."""
-    context = context if context is not None else dict(hashes=[], offsets=Counter())
+    context = context if context is not None else dict(hashes=[], offsets=Counter(), classes=Counter())
     scan_dates(cik, columns)
     counts["rows_read"] += len(columns["acceptanceDateTime"])
     written = pd.Series(columns["acceptanceDateTime"], dtype=object).fillna("").astype(str)
@@ -371,7 +408,8 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
 
 
 def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], hashes: list[tuple[str, str]],
-                 offsets: Counter[str] | None = None) -> Iterator[pd.DataFrame]:
+                 offsets: Counter[str] | None = None, classes: Counter[str] | None = None,
+                 parsed: list[str] | None = None) -> Iterator[pd.DataFrame]:
     """Runner-schema filings per company: its main file, then each overflow page it lists, in listed order.
 
     A listed page that is absent stops the parse before any of that company's rows is read, naming the page; a page
@@ -397,11 +435,13 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
             if content is None:
                 hashes.append((path.name, digest(path)))
                 content = json.loads(path.read_text())
-            context: dict[str, Any] = dict(hashes=[], offsets=Counter())
+            context: dict[str, Any] = dict(hashes=[], offsets=Counter(), classes=Counter())
             frame = parse_submission(cik, submission_columns(content, cik), settings, counts, context)
             hashes.extend(context["hashes"])
             if offsets is not None:
                 offsets.update(context["offsets"])
+            if classes is not None:
+                classes.update(context["classes"])
             for accession in frame.accession:
                 if accession in seen and seen[accession] != cik:
                     co_registrant.setdefault(accession, {seen[accession]}).add(cik)
@@ -411,6 +451,8 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
             consumed.add(path.name)
             counts["files_read"] += 1
             yield frame
+        if parsed is not None:
+            parsed.append(cik)
     unlisted = sorted(set(pages) - consumed)
     if unlisted:
         raise ValueError(f"{len(unlisted)} overflow page(s) are listed by no main file in the directory: {', '.join(unlisted)}")
@@ -423,8 +465,38 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
         raise ValueError(f"{len(duplicates)} accession(s) appear twice under one CIK, e.g. {duplicates[0]}")
 
 
-def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, root: Path = REPOSITORY_ROOT) -> dict[str, Any]:
-    """Write ``filings.csv`` and ``filings_provenance.json``; nothing is fetched."""
+def fetch_records(fetch_dir: Path, mains: set[str]) -> dict[str, list[str]]:
+    """The fetch's records read back: companies never parsed because their main file was not found or invalid, and
+    a refusal when a parsed company (one in ``mains``) has an overflow page or header recorded as invalid."""
+    not_found = json.loads((fetch_dir / NOT_FOUND_RECORD).read_text()) if (fetch_dir / NOT_FOUND_RECORD).is_file() else []
+    invalid = json.loads((fetch_dir / INVALID_RECORD).read_text()) if (fetch_dir / INVALID_RECORD).is_file() else []
+    if not isinstance(not_found, list) or not isinstance(invalid, list) or not all(isinstance(e, dict) for e in invalid):
+        raise ValueError(f"fetch records in {fetch_dir} are not the fetch tool's lists")
+    missing_main = sorted({str(int(m.group(1))) for url in not_found if (m := MAIN_URL.fullmatch(str(url)))}, key=int)
+    invalid_main, blocking = set(), []
+    for entry in invalid:
+        url = str(entry.get("url", ""))
+        main, page, header = MAIN_URL.fullmatch(url), PAGE_URL.fullmatch(url), HEADER_URL.fullmatch(url)
+        if main is not None:
+            invalid_main.add(str(int(main.group(1))))
+        elif page is not None or header is not None:
+            cik = str(int(cast(re.Match[str], page or header).group(1)))
+            if cik in mains:
+                blocking.append(f"{entry.get('kind', '?')} {header.group(2) if header else url.rsplit('/', 1)[-1]} "
+                                f"(CIK {cik})")
+        else:
+            raise ValueError(f"fetch record {INVALID_RECORD} names a URL the fetch tool never builds: {url}")
+    if blocking:
+        raise ValueError(f"{len(blocking)} overflow page(s) or header(s) of parsed companies failed their content check at "
+                         f"fetch, e.g. {blocking[0]}; their history would be incomplete: rerun the fetch with "
+                         "--retry-invalid before parsing")
+    return dict(ciks_not_found_at_fetch=missing_main, ciks_invalid_at_fetch=sorted(invalid_main, key=int))
+
+
+def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, root: Path = REPOSITORY_ROOT,
+                  fetch_dir: Path | None = None) -> dict[str, Any]:
+    """Write ``filings.csv``, ``filings_ciks.txt`` and ``filings_provenance.json``; nothing is fetched. With
+    ``fetch_dir`` the fetch's records are read first (``fetch_records``)."""
     source = trial.local_data_directory(data_dir, root)
     out = trial.outside_every_checkout(output_dir)
     if not source.is_dir():
@@ -433,33 +505,41 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         headers = trial.local_data_directory(settings.header_dir, root)
         if not headers.is_dir() or headers == source:
             raise ValueError(f"EDGAR header directory must exist and differ from the submissions directory: {headers}")
+    mains, _ = submission_files(source)
+    records = fetch_records(fetch_dir.resolve(), set(mains)) if fetch_dir is not None else dict(
+        ciks_not_found_at_fetch=[], ciks_invalid_at_fetch=[])
     out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     hashes: list[tuple[str, str]] = []
     offsets: Counter[str] = Counter()
+    classes: Counter[str] = Counter()
+    parsed: list[str] = []
     target, partial = out / "filings.csv", out / "filings.csv.partial"
     target.unlink(missing_ok=True)
     finished = False
     try:
         with partial.open("w") as stream:
             stream.write(",".join(trial.FILING_COLUMNS) + "\n")
-            for frame in iter_filings(source, settings, counts, hashes, offsets):
+            for frame in iter_filings(source, settings, counts, hashes, offsets, classes, parsed):
                 counts["rows_written"] += len(frame)
                 frame.to_csv(stream, header=False, index=False)
         dropped = {reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}
         if counts["rows_read"] != counts["rows_written"] + sum(dropped.values()):
             raise ValueError(f"EDGAR row accounting does not balance: read {counts['rows_read']}, wrote "
                              f"{counts['rows_written']}, dropped {dropped}")
-        unexplained = unexplained_offset_share(offsets)
+        unexplained = unexplained_offset_share(classes)
         if settings.acceptance_time_basis == "new_york_wall_time" and unexplained > settings.maximum_unexplained_offset_share:
-            raise ValueError(f"{unexplained:.4f} of the filings' JSON times differ from their header times by something "
-                             f"other than 0, 4 or 5 hours, above edgar_maximum_unexplained_offset_share "
-                             f"{settings.maximum_unexplained_offset_share}; tally {dict(sorted(offsets.items()))}")
+            raise ValueError(f"{unexplained:.4f} of the filings' JSON times differ from their header times by neither 0 nor "
+                             f"New York's UTC offset that day, above edgar_maximum_unexplained_offset_share "
+                             f"{settings.maximum_unexplained_offset_share}; classes {dict(sorted(classes.items()))}, "
+                             f"hours {dict(sorted(offsets.items()))}")
         partial.replace(target)
         finished = True
     finally:
         if not finished:
             partial.unlink(missing_ok=True)
+    ciks_file = out / PARSED_CIKS_FILE
+    ciks_file.write_text("".join(f"{cik}\n" for cik in sorted(parsed, key=int)))
     provenance = trial.input_provenance(
         adapter=trial.EDGAR_ADAPTER, contract_sha256=settings.contract_sha256, outputs={"filings": target},
         declarations={"filings": dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")},
@@ -474,7 +554,10 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                      files_read=counts["files_read"], rows_read=counts["rows_read"], rows_written=counts["rows_written"],
                      rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS},
                      json_minus_header_hours=dict(sorted(offsets.items())),
-                     unexplained_offset_share=unexplained_offset_share(offsets)))
+                     json_clock_classes=dict(sorted(classes.items())),
+                     unexplained_offset_share=unexplained_offset_share(classes),
+                     parsed_ciks=len(parsed), parsed_ciks_file=ciks_file.name, parsed_ciks_sha256=digest(ciks_file),
+                     fetch_records_read=fetch_dir is not None, **records))
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 
@@ -488,11 +571,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True, help="where filings.csv is written (outside every git checkout)")
     parser.add_argument("--header-dir", type=Path,
                         help="local filing headers (git-ignored); required when IR1 is new_york_wall_time")
+    parser.add_argument("--fetch-dir", type=Path, required=True,
+                        help="the fetch tool's output directory, holding its not_found.json and invalid.json records")
     args = parser.parse_args(argv)
     root = trial.require_repository_root(args.repository_root)
     contract = json.loads((root / args.contract).resolve().read_text())
     settings = settings_from_contract(contract, root, header_dir=args.header_dir)
-    provenance = write_filings(args.data_dir, args.output_dir, settings, root=root)
+    provenance = write_filings(args.data_dir, args.output_dir, settings, root=root, fetch_dir=args.fetch_dir)
     LOGGER.info("EARNINGS_TRIAL_EDGAR_PARSED", extra={k: v for k, v in provenance["details"].items() if isinstance(v, int | str)})
     return 0
 

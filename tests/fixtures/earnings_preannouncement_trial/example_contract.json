@@ -183,6 +183,7 @@
     "maximum_acceptance_lag_share": 0.2,
     "maximum_events_with_own_release_in_ranking_window": 0,
     "minimum_resolved_cik_share": 0.9,
+    "maximum_share_member_months_cik_not_found_at_fetch": 0.0,
     "minimum_executed_events": 300,
     "eligible_event_definition": "entered_in_dates_only_schedule",
     "acceptance_hours": {

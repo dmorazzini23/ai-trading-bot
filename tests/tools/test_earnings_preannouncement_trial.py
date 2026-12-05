@@ -1,6 +1,7 @@
 """Synthetic-data tests for the earnings pre-announcement trial runner; no market, vendor or EDGAR data is read."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from bisect import bisect_left
@@ -1363,3 +1364,26 @@ def test_the_audit_counts_coverage_gaps_of_the_dated_existence_master(tmp_path):
     assert audit["ciks_ambiguous_only_by_kept_open_security_without_later_bars"] == 1
     assert 0 <= audit["universe_member_months_without_qualifying_filing_in_prior_400_days"] <= audit["universe_member_months"]
     assert audit["filing_counts"]["late_acceptance_visibility"] == "acceptance_time"
+
+
+def test_the_audit_blocks_on_universe_companies_never_parsed_or_not_found_at_fetch(tmp_path):
+    events, panel, universe = schedule(inputs(), tmp_path=tmp_path)
+    assert trial.support_summary(panel, universe, events, SPEC)["edgar_coverage_counted"] is False  # synthetic filings
+    starts, scoring = trial.month_starts(CAL), trial.scoring_index(CAL, SPEC)
+    month = next(m for m in sorted(universe) if starts[m] >= scoring and len(universe[m]))
+    member = int(universe[month][0])
+    cik = panel.master.row(member, CAL.dates[starts[month]]).cik
+    every = frozenset(row.cik for rows in panel.master.rows.values() for row in rows if row.cik is not None)
+    complete = trial.support_summary(dataclasses.replace(panel, parsed_ciks=every), universe, events, SPEC)
+    assert complete["universe_member_months_cik_never_parsed"] == complete["universe_member_months_cik_not_found_at_fetch"] == 0
+    assert not {"universe_cik_never_parsed", "universe_cik_not_found_at_fetch_share_above_maximum"} & set(
+        complete["blocking_reasons"])
+    missing = dataclasses.replace(panel, parsed_ciks=every - {cik})
+    summary = trial.support_summary(missing, universe, events, SPEC)
+    assert summary["universe_member_months_cik_never_parsed"] > 0 and "universe_cik_never_parsed" in summary["blocking_reasons"]
+    not_found = dataclasses.replace(missing, ciks_not_found=frozenset({cik}))
+    summary = trial.support_summary(not_found, universe, events, SPEC)  # the example allows a share of 0
+    assert summary["universe_member_months_cik_never_parsed"] == 0 and summary["universe_member_months_cik_not_found_at_fetch"] > 0
+    assert "universe_cik_not_found_at_fetch_share_above_maximum" in summary["blocking_reasons"]
+    allowed = trial.support_summary(not_found, universe, events, dataclasses.replace(SPEC, max_not_found_share=1.0))
+    assert "universe_cik_not_found_at_fetch_share_above_maximum" not in allowed["blocking_reasons"]

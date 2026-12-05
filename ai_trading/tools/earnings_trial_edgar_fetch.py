@@ -23,12 +23,15 @@ Two modes:
   the day before ``release_history_start`` to ``development_end``).
 
 Requests are paced to at most ``MAX_REQUESTS_PER_SECOND`` (5; the SEC publishes a limit of 10 per user). Redirects
-are refused, and a reply must come from an allowed host over https. A 429 or 5xx gateway reply (500, 502, 503, 504), a dropped or broken
-connection, or a body that fails its check is retried after a ``Retry-After`` or an exponential backoff, a few
-times, then the run stops, naming the kind of file and its CIK or accession. Every body is checked before it is
-written (a main file: JSON, its listed pages and filing arrays; an overflow page: its filing arrays; a header: its
-acceptance stamp and accession), so a file on disk is always one the parser can read. A 404 is recorded in
-``not_found.json`` and not asked again. Files are written to ``tmp/`` and moved into place when complete, so a
+are refused, and a reply must come from an allowed host over https. A 429 or 5xx gateway reply (500, 502, 503,
+504), or a dropped or broken connection, is retried after a ``Retry-After`` or an exponential backoff, a few times,
+then the run stops, naming the kind of file and its CIK or accession. Every body is checked before it is written (a
+main file: JSON, its listed pages and filing arrays; an overflow page: its filing arrays; a header: its acceptance
+stamp and accession), so a file on disk is always one the parser can read. A body that fails its check is fetched
+once more after a short wait; if it fails again it is recorded in ``invalid.json`` (kind, CIK or accession and the
+check's message), the run goes on, and it ends with a nonzero exit and the counts. A recorded file is not asked
+again on a later run unless ``--retry-invalid`` is given. A 404 is recorded in ``not_found.json`` and not asked
+again. Files are written to ``tmp/`` and moved into place when complete, so a
 stopped run resumes where it stopped and nothing on disk is fetched again. A lock file keeps a second run out of
 the same directory.
 
@@ -37,7 +40,8 @@ IR2 reading (``drop_after_loading_whole_file``) covers them. Only their dates ar
 header is ever fetched for a filing dated after development end.
 
 Layout written: ``<output>/submissions/`` (the parser's ``--data-dir``), ``<output>/headers/`` (its
-``--header-dir``), ``<output>/not_found.json``, ``<output>/fetch_summary.json`` and ``<output>/fetch.lock``.
+``--header-dir``), ``<output>/not_found.json`` and ``<output>/invalid.json`` (the parser's ``--fetch-dir`` reads
+both), ``<output>/fetch_summary.json`` and ``<output>/fetch.lock``.
 
 The URL shapes (``submissions_url``, ``overflow_url``, ``header_url``) come from public SEC documentation as
 quoted by search results and third-party descriptions, not from a request; each is marked to be verified on the
@@ -90,6 +94,10 @@ outside_every_checkout = trial.outside_every_checkout
 
 class FetchRefused(RuntimeError):
     """The SEC answered in a way this tool does not accept, or kept failing after every retry."""
+
+
+class InvalidBody(FetchRefused):
+    """A body kept failing its content check after its own retry budget; the run records it and goes on."""
 
 
 @dataclass(frozen=True)
@@ -226,7 +234,7 @@ class Fetcher:
                         LOGGER.warning("EARNINGS_TRIAL_EDGAR_FETCH_INVALID", extra=dict(target=label, attempt=invalid,
                                                                                        error=str(error)[:200]))
                         if invalid >= INVALID_BODY_ATTEMPTS:
-                            raise FetchRefused(f"{label}: no valid reply: the body failed its check {invalid} times "
+                            raise InvalidBody(f"{label}: no valid reply: the body failed its check {invalid} times "
                                                f"({str(error)[:200]})") from None
                         self._sleep(INVALID_BODY_WAIT_SECONDS)
                         continue
@@ -365,8 +373,11 @@ class Store:
             folder.mkdir(parents=True, exist_ok=True)
         for leftover in self.tmp.iterdir():  # only a stopped run's: the lock keeps any live run out
             leftover.unlink()
-        self._missing_path = self.root / "not_found.json"
+        self._missing_path = self.root / edgar.NOT_FOUND_RECORD
         self.not_found: set[str] = set(json.loads(self._missing_path.read_text())) if self._missing_path.is_file() else set()
+        self._invalid_path = self.root / edgar.INVALID_RECORD
+        entries = json.loads(self._invalid_path.read_text()) if self._invalid_path.is_file() else []
+        self.invalid: dict[str, dict[str, str]] = {str(entry["url"]): entry for entry in entries}
 
     def close(self) -> None:
         fcntl.flock(self._lock, fcntl.LOCK_UN)
@@ -389,18 +400,41 @@ class Store:
         partial.write_text(json.dumps(sorted(self.not_found), indent=1))
         os.replace(partial, self._missing_path)
 
+    def set_invalid(self, url: str, entry: dict[str, str] | None) -> None:
+        """Record a body that failed its check after its retry budget, or clear the record once a retry passes."""
+        if entry is None:
+            self.invalid.pop(url, None)
+        else:
+            self.invalid[url] = dict(entry, url=url)
+        partial = self.tmp / self._invalid_path.name
+        partial.write_text(json.dumps([self.invalid[k] for k in sorted(self.invalid)], indent=1))
+        os.replace(partial, self._invalid_path)
+
 
 def _obtain(fetcher: Fetcher, store: Store, url: str, target: Path, counts: Counter[str], kind: str, label: str,
-            check: Check) -> bool:
-    """True when ``target`` is on disk afterwards; fetched only if absent and not a 404 before, and written only
-    after ``check`` passes."""
+            check: Check, entry: dict[str, str], *, retry_invalid: bool = False) -> bool:
+    """True when ``target`` is on disk afterwards; fetched only if absent, not a 404 before and not recorded invalid
+    before (unless ``retry_invalid``), and written only after ``check`` passes. A body still failing its check after
+    its retry budget is recorded in ``invalid.json`` (``entry`` plus the message) and the run goes on; a transport
+    failure after the full retry budget still stops it."""
     if target.is_file():
         counts[f"{kind}_already_on_disk"] += 1
         return True
     if url in store.not_found:
         counts[f"{kind}_known_not_found"] += 1
         return False
-    body = fetcher.get(url, label=label, check=check)
+    if url in store.invalid and not retry_invalid:
+        counts[f"{kind}_known_invalid"] += 1
+        return False
+    try:
+        body = fetcher.get(url, label=label, check=check)
+    except InvalidBody as error:
+        counts[f"{kind}_invalid"] += 1
+        store.set_invalid(url, dict(entry, kind=kind, message=str(error)[:300]))
+        LOGGER.warning("EARNINGS_TRIAL_EDGAR_FETCH_RECORDED_INVALID", extra=dict(target=label))
+        return False
+    if url in store.invalid:
+        store.set_invalid(url, None)
     if body is None:
         counts[f"{kind}_not_found"] += 1
         store.missing(url)
@@ -430,22 +464,24 @@ def check_header(accession: str) -> Check:
     return check
 
 
-def fetch(ciks: list[str], output_dir: Path, fetcher: Fetcher, bounds: Bounds) -> dict[str, int]:
-    """Fetch every CIK's submissions, its overflow pages and the headers of its qualifying filings; return counts."""
+def fetch(ciks: list[str], output_dir: Path, fetcher: Fetcher, bounds: Bounds, *, retry_invalid: bool = False) -> dict[str, int]:
+    """Fetch every CIK's submissions, its overflow pages and the headers of its qualifying filings; return counts,
+    including ``invalid_recorded``, the entries ``invalid.json`` holds at the end."""
     with Store(output_dir) as store:
         counts: Counter[str] = Counter()
         for cik in ciks:
             name = f"CIK{int(cik):010d}.json"
             main = store.submissions / name
             if not _obtain(fetcher, store, submissions_url(cik), main, counts, "submissions", f"submissions of CIK {cik}",
-                           check_main(cik, name)):
+                           check_main(cik, name), dict(cik=cik), retry_invalid=retry_invalid):
                 continue
             payload = json.loads(main.read_text())
             sources = [payload]
             for page_name in edgar.listed_pages(payload, cik, main.name):
                 page = store.submissions / page_name
                 if _obtain(fetcher, store, overflow_url(page_name), page, counts, "overflow_pages",
-                           f"overflow page {page_name} of CIK {cik}", check_page(cik)):
+                           f"overflow page {page_name} of CIK {cik}", check_page(cik), dict(cik=cik, page=page_name),
+                           retry_invalid=retry_invalid):
                     sources.append(json.loads(page.read_text()))
             for content in sources:
                 columns = edgar.submission_columns(content, cik)
@@ -453,9 +489,10 @@ def fetch(ciks: list[str], output_dir: Path, fetcher: Fetcher, bounds: Bounds) -
                 for row in edgar.qualifying_rows(columns, bounds.forms, bounds.items, bounds.first_day, bounds.last_day):
                     accession = str(columns["accessionNumber"][row])
                     _obtain(fetcher, store, header_url(cik, accession), store.headers / edgar.header_file_name(accession),
-                            counts, "headers", f"header of accession {accession} (CIK {cik})", check_header(accession))
+                            counts, "headers", f"header of accession {accession} (CIK {cik})", check_header(accession),
+                            dict(cik=cik, accession=accession), retry_invalid=retry_invalid)
             counts["ciks_done"] += 1
-        summary = dict(sorted((counts + fetcher.counts).items()))
+        summary = dict(sorted((counts + fetcher.counts).items()), invalid_recorded=len(store.invalid))
         partial = store.tmp / "fetch_summary.json"
         partial.write_text(json.dumps(summary, indent=1))
         os.replace(partial, store.root / "fetch_summary.json")
@@ -481,6 +518,8 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
     fetching.add_argument("--output-dir", type=Path, required=True, help="outside every git checkout")
     fetching.add_argument("--user-agent-file", type=Path, required=True,
                           help="the owner's private file holding the SEC User-Agent (one line); never logged")
+    fetching.add_argument("--retry-invalid", action="store_true",
+                          help="fetch again the files invalid.json records (they are otherwise never asked again)")
     fetching.add_argument("--requests-per-second", type=float, default=MAX_REQUESTS_PER_SECOND,
                           help=f"at most {MAX_REQUESTS_PER_SECOND:g}")
     args = parser.parse_args(argv)
@@ -504,9 +543,10 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
         return 0
     user_agent = read_user_agent(args.user_agent_file)
     fetcher = Fetcher(transport, user_agent, rate=args.requests_per_second)
-    summary = fetch(read_ciks(args.cik_file), args.output_dir, fetcher, bounds)
+    summary = fetch(read_ciks(args.cik_file), args.output_dir, fetcher, bounds, retry_invalid=args.retry_invalid)
     LOGGER.info("EARNINGS_TRIAL_EDGAR_FETCHED", extra=summary)
-    return 1 if summary.get("overflow_pages_not_found") or summary.get("overflow_pages_known_not_found") else 0
+    return 1 if (summary.get("invalid_recorded") or summary.get("overflow_pages_not_found")
+                 or summary.get("overflow_pages_known_not_found")) else 0
 
 
 if __name__ == "__main__":

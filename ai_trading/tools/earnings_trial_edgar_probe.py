@@ -38,21 +38,11 @@ from ai_trading.tools.earnings_trial_edgar_fetch import Bounds, contract_bounds,
 from ai_trading.tools.registered_strategy_trial import write_json
 
 LOGGER = get_logger(__name__)
-CLASSES = ("json_reads_utc", "json_reads_new_york", "other")
+CLASSES = edgar.CLOCK_CLASSES
 
 
-def classify(json_text: str, header_wall: datetime) -> str:
-    """One filing's class from its JSON acceptance text and its header's New York wall time."""
-    if not edgar.ACCEPTANCE_TEXT.fullmatch(json_text):
-        raise ValueError(f"EDGAR acceptanceDateTime must look like 2024-01-25T16:05:12.000Z:{json_text}")
-    json_wall = datetime.fromisoformat(json_text[:19])
-    gap = (json_wall - header_wall).total_seconds()
-    offset = edgar.new_york_instant(header_wall).astimezone(trial.NEW_YORK).utcoffset()
-    if gap == 0:
-        return "json_reads_new_york"
-    if offset is not None and gap == -offset.total_seconds():
-        return "json_reads_utc"
-    return "other"
+# One filing's class: the EDGAR parser's own IR5 classification, so the probe and the parse agree.
+classify = edgar.json_clock_class
 
 
 def probe_company(cik: str, main: Path, submissions: Path, headers: Path, bounds: Bounds) -> dict[str, Any]:

@@ -297,7 +297,8 @@ FIELDS: dict[str, tuple[str, str]] = {
                "close_adjusted: closeadj under total_return_adjusted_close or close under price_return_dividends_omitted}"),
     "input_readings.edgar_maximum_unexplained_offset_share": (
         "IR5", "under header times, the largest share of qualifying filings whose JSON time differs from the header "
-               "time by anything other than 0, 4 or 5 hours; above it the EDGAR parse stops"),
+               "time by neither 0 nor New York's UTC offset that day (4 h daylight, 5 h standard); above it the "
+               "EDGAR parse stops"),
     "input_readings.as_traded_volume_rebuild": (
         "IR4", "OPEN OWNER DECISION: how as-traded volume is rebuilt from SEP's split-adjusted volume (per vendor "
                "documentation SEP has no as-traded volume); implemented: split_adjusted_rescaled_by_close_ratio "
@@ -334,6 +335,9 @@ FIELDS: dict[str, tuple[str, str]] = {
     "support_thresholds.maximum_acceptance_lag_share": ("OD11", "PENDING DATA: a share (recommended 0.10), or null"),
     "support_thresholds.maximum_events_with_own_release_in_ranking_window": ("draft", "0"),
     "support_thresholds.minimum_resolved_cik_share": ("draft", "0.95"),
+    "support_thresholds.maximum_share_member_months_cik_not_found_at_fetch": (
+        "FC", "the largest share of universe member-months whose company's EDGAR submissions file was not found (404) "
+              "at fetch; above it the audit blocks (a company never parsed for any other reason always blocks)"),
     "support_thresholds.minimum_executed_events": ("OD2", "10,000 (A) or 25,000 (B) positive-weight events, after the claim"),
     "support_thresholds.eligible_event_definition": (
         "A22", "what counts as an eligible event (and toward a supported year, by entry-session year): every entry "
@@ -591,6 +595,7 @@ class EarningsSpec:
     max_lag_share: float | None
     max_own_release_in_window: int
     min_resolved_cik_share: float
+    max_not_found_share: float
     min_executed_events: int
     expected_hours: tuple[time, time]
     min_expected_hours_share: float
@@ -787,6 +792,7 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         max_lag_share=_share(contract, "support_thresholds.maximum_acceptance_lag_share"),
         max_own_release_in_window=i("support_thresholds.maximum_events_with_own_release_in_ranking_window", 0),
         min_resolved_cik_share=cast(float, _share(contract, "support_thresholds.minimum_resolved_cik_share")),
+        max_not_found_share=cast(float, _share(contract, "support_thresholds.maximum_share_member_months_cik_not_found_at_fetch")),
         min_executed_events=i("support_thresholds.minimum_executed_events"),
         expected_hours=_window(hours["expected_window"], "acceptance_hours.expected_window"),
         min_expected_hours_share=daily._number(hours["minimum_share_in_expected_window"], "minimum_share_in_expected_window",
@@ -1193,6 +1199,10 @@ class DatesPanel:
     filings: dict[str, CikFilings]
     filing_counts: dict[str, Any]
     master_checks: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # The CIKs whose EDGAR submissions file was parsed, and those not found at fetch; None when the filings were not
+    # written by the EDGAR parser (synthetic inputs), so no coverage count applies.
+    parsed_ciks: frozenset[str] | None = None
+    ciks_not_found: frozenset[str] = frozenset()
 
     @property
     def last_bar(self) -> np.ndarray:
@@ -1501,7 +1511,7 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
             own += int(window is not None and window[0] <= record.next_release_index <= window[1])
     else:
         capture = within_one = 0.0
-    members = resolved = no_recent_filing = 0
+    members = resolved = no_recent_filing = never_parsed = not_found = 0
     stale_ambiguous: set[str] = set()
     last_bar = panel.last_bar
     filing_days = {cik: [stamp.astimezone(NEW_YORK).date() for stamp in f.accepted] for cik, f in panel.filings.items()}
@@ -1515,6 +1525,11 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
             row = panel.master.row(sec, day)
             mapped = [] if row is None or row.cik is None else panel.master.cik_securities(row.cik, day, spec)
             resolved += int(mapped == [sec])
+            if row is not None and row.cik is not None and panel.parsed_ciks is not None and row.cik not in panel.parsed_ciks:
+                if row.cik in panel.ciks_not_found:
+                    not_found += 1
+                else:
+                    never_parsed += 1
             if row is not None and row.cik is not None:
                 days = filing_days.get(row.cik, [])
                 earliest = day - timedelta(days=NO_RECENT_FILING_DAYS)
@@ -1541,6 +1556,9 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         ("acceptance_lag_share_above_maximum", spec.max_lag_share is not None and lag_share > spec.max_lag_share),
         ("own_release_inside_ranking_window", own > spec.max_own_release_in_window),
         ("resolved_cik_share_below_minimum", resolved_share < spec.min_resolved_cik_share),
+        ("universe_cik_never_parsed", never_parsed > 0),
+        ("universe_cik_not_found_at_fetch_share_above_maximum",
+         members > 0 and not_found / members > spec.max_not_found_share),
         ("acceptance_hours_expected_peak_missing", expected_share < spec.min_expected_hours_share),
         ("acceptance_hours_implausible_midday_peak", implausible_share > spec.max_implausible_hours_share)) if failed]
     statuses = Counter(events.status) if not events.empty else Counter()
@@ -1554,6 +1572,8 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         acceptance_lag_share=lag_share, events_with_own_release_in_ranking_window=own,
         universe_member_months=members, resolved_cik_share=resolved_share,
         universe_member_months_without_qualifying_filing_in_prior_400_days=no_recent_filing,
+        edgar_coverage_counted=panel.parsed_ciks is not None,
+        universe_member_months_cik_never_parsed=never_parsed, universe_member_months_cik_not_found_at_fetch=not_found,
         ciks_ambiguous_only_by_kept_open_security_without_later_bars=len(stale_ambiguous),
         acceptance_hour_histogram_new_york=histogram, acceptance_share_in_expected_window=expected_share,
         acceptance_share_in_implausible_window=implausible_share,
@@ -2081,6 +2101,7 @@ class TrialDataReader(Protocol):
 
     def declarations(self) -> dict[str, Any]: ...
     def master_basis(self) -> str: ...
+    def edgar_coverage(self) -> tuple[frozenset[str] | None, frozenset[str]]: ...
     def securities(self) -> pd.DataFrame: ...
     def filings(self, spec: EarningsSpec) -> pd.DataFrame: ...
     def price_securities(self) -> list[str]: ...
@@ -2198,6 +2219,23 @@ def input_provenance(*, adapter: str, contract_sha256: str, outputs: dict[str, P
     return dict(schema=PROVENANCE_SCHEMA, adapter=adapter, adapter_sha256=code, contract_sha256=contract_sha256,
                 network_used=False, outputs={name: dict(file=path.name, sha256=digest(path)) for name, path in outputs.items()},
                 declarations=declarations, readings=readings, details=details)
+
+
+def edgar_coverage(record: dict[str, Any], directory: Path) -> tuple[frozenset[str], frozenset[str]]:
+    """From an EDGAR parser provenance record: the CIKs whose main submissions file was parsed (its
+    ``parsed_ciks_file``, which must sit in ``directory`` with the recorded count and hash) and the CIKs not found at
+    fetch."""
+    details = record.get("details") or {}
+    name = details.get("parsed_ciks_file")
+    if not isinstance(name, str) or Path(name).name != name or not (directory / name).is_file():
+        raise ValueError(f"the EDGAR parser's list of parsed companies ({name}) is missing from {directory}")
+    path = directory / name
+    if digest(path) != details.get("parsed_ciks_sha256"):
+        raise ValueError(f"{name} is not the list the EDGAR parser wrote (sha256 differs)")
+    parsed = frozenset(line.strip() for line in path.read_text().splitlines() if line.strip())
+    if len(parsed) != details.get("parsed_ciks"):
+        raise ValueError(f"{name} holds {len(parsed)} companies; the EDGAR parser recorded {details.get('parsed_ciks')}")
+    return parsed, frozenset(str(c) for c in details.get("ciks_not_found_at_fetch") or [])
 
 
 def master_basis(declarations: dict[str, Any]) -> str:
@@ -2320,6 +2358,13 @@ class ManifestReader:
 
     def master_basis(self) -> str:
         return master_basis(self.declarations())
+
+    def edgar_coverage(self) -> tuple[frozenset[str] | None, frozenset[str]]:
+        """The CIKs the EDGAR parser parsed and those not found at fetch; (None, empty) for synthetic filings."""
+        record = self.records.get("filings", {})
+        if record.get("adapter") != EDGAR_ADAPTER:
+            return None, frozenset()
+        return edgar_coverage(record, self.path.parent)
 
     def _path(self, name: str) -> tuple[Path, str]:
         source = self.manifest["files"][name]
@@ -2492,9 +2537,11 @@ def load_dates_panel(reader: TrialDataReader, calendar: SessionCalendar, spec: E
     checks = dict(check_master_history(master_frame, spec, reader.master_basis()), labels=master_label_counts(master_frame, spec))
     filings, counts = build_filings(reader.filings(spec), calendar, spec)
     reader.benchmark_sessions()  # dates only: a holdout or 2026 row stops the audit too
+    parsed_ciks, ciks_not_found = reader.edgar_coverage()
     return DatesPanel(calendar=calendar, securities=tuple(securities), master=master,
                       present=present, close_unadjusted=close, volume=volume, invalid_input_rows=int(invalid.sum()),
-                      filings=filings, filing_counts=counts, master_checks=checks)
+                      filings=filings, filing_counts=counts, master_checks=checks, parsed_ciks=parsed_ciks,
+                      ciks_not_found=ciks_not_found)
 
 
 def release_universe_inputs(panel: DatesPanel) -> DatesPanel:
