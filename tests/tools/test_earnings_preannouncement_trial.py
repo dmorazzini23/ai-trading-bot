@@ -61,13 +61,15 @@ def canonical(payload):
 DRAFT = REPO / "docs/drafts/EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json"
 # The owner-approved contract (decision sheet sections 1 and 2, and section 3 as settled on December 5, as the JSON
 # draft holds them) differs from the draft only here: each open item gets a test stand-in, none a choice; the dates
-# move to the synthetic panel's window; the synthetic panel's filing-hour mix and its NYSE American label (the vendor
-# writes NYSEMKT) get stand-ins; and the synthetic EDGAR files are bounded by date. Every other approved rule and
-# reading is used exactly as written (test_the_approved_terms_differ_from_the_draft_only...).
+# move to the synthetic panel's window; the synthetic panel's filing-hour mix, its NYSE American label (the vendor
+# writes NYSEMKT) and its single common-stock category (it has no primary-class label) get stand-ins; and the synthetic
+# EDGAR files are bounded by date. Every other approved rule and reading is used exactly as written
+# (test_the_approved_terms_differ_from_the_draft_only...).
 APPROVED_STAND_INS = {
     "status": "registered", "campaign_id": CAMPAIGN, "development_start": "2015-01-02", "price_history_start": "2015-01-02",
     "release_history_start": "2015-01-02", "scoring_start": "2015-10-01", "development_end": "2018-12-31",
     "universe.exchanges": ["NYSE", "NASDAQ", "NYSE American"],
+    "universe.categories": ["Domestic Common Stock"],
     "support_thresholds.acceptance_hours.minimum_share_in_expected_window": 0.1,
     "support_thresholds.acceptance_hours.maximum_share_in_implausible_window": 0.5,
     "input_readings.edgar_acceptance_time_basis": "utc_instant",

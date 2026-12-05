@@ -1,6 +1,7 @@
 """The earnings trial's holdout guard, its draft contract and its offline vendor parsers, on synthetic files only."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import shutil
@@ -238,13 +239,29 @@ def test_the_draft_contract_holds_the_approved_values_and_only_the_open_items_ar
                     volume_rebuild="split_adjusted_rescaled_by_close_ratio",
                     sep_columns=(("close_adjusted", "closeadj"), ("close_unadjusted", "closeunadj"),
                                  ("split_adjusted_close", "close"), ("split_adjusted_volume", "volume")),
-                    exchanges=("NYSE", "NASDAQ", "NYSEMKT"), categories=("Domestic Common Stock",))
+                    exchanges=("NYSE", "NASDAQ", "NYSEMKT"),
+                    categories=("Domestic Common Stock", "Domestic Common Stock Primary Class"))
     assert {key: getattr(spec, key) for key in approved} == approved
     assert payload["development_start"] == "2004-01-02"
     assert spec.tier("decision")[1] == 2 and payload["primary_per_side_cost_bps"] == 2
     assert payload["entry"]["execution"] == payload["exit_rule"]["execution"] == "market_on_close"
     assert payload["holdout_policy"]["consistency_check_adopted"] is True
     assert (payload["holdout_start"], payload["holdout_end"]) == HOLDOUT
+
+
+def test_the_draft_categories_keep_one_security_per_company_under_the_approved_ambiguity_scope():
+    # Settled December 5: the primary share class joins the universe and the secondary class stays out, so a company
+    # listing both still maps its CIK to one security under A11; listing both classes would make it ambiguous.
+    spec = trial.contract_spec(draft_with_stand_ins())
+    master = pd.DataFrame([("P1", "PPA", "2001", "Domestic Common Stock Primary Class", "NYSE", "", "2010-01-04", ""),
+                           ("P2", "PPB", "2001", "Domestic Common Stock Secondary Class", "NYSE", "", "2010-01-04", ""),
+                           ("S1", "SSS", "2002", "Domestic Common Stock", "NASDAQ", "", "2010-01-04", "")],
+                          columns=trial.SECURITY_COLUMNS)
+    rows = trial.Master(master, ["P1", "P2", "S1"])
+    day = pd.Timestamp("2015-06-01").date()
+    assert rows.cik_securities("2001", day, spec) == [0] and rows.cik_securities("2002", day, spec) == [2]
+    both = dataclasses.replace(spec, categories=spec.categories + ("Domestic Common Stock Secondary Class",))
+    assert rows.cik_securities("2001", day, both) == [0, 1]
 
 
 def test_the_draft_contract_cannot_be_audited_and_names_its_open_items(tmp_path):

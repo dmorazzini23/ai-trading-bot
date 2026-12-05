@@ -1,7 +1,7 @@
 {
   "campaign_id": null,
   "status": "draft_not_registered",
-  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2) and the section 3 values settled by recommendation on 2026-12-05 (owner delegated). Still null: campaign_id waits for the registration date (OD0); input_readings.edgar_acceptance_time_basis (IR1) waits for a reliable acceptance-time source (decision sheet section 3). universe.exchanges uses the vendor's label NYSEMKT for NYSE American. Registration, the claim and the single fit each need the owner's word.",
+  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2) and the section 3 values settled by recommendation on 2026-12-05 (owner delegated). Still null: campaign_id waits for the registration date (OD0); input_readings.edgar_acceptance_time_basis (IR1) waits for a reliable acceptance-time source (decision sheet section 3). universe.exchanges uses the vendor's label NYSEMKT for NYSE American; universe.categories adds Domestic Common Stock Primary Class (amends the 2026-11-26 value; settled 2026-12-05). The securities master basis is ruled (last recorded category and exchange over each security's priced life, a stated limitation) but not yet implemented by the runner or the Sharadar parser. Registration, the claim and the single fit each need the owner's word.",
   "run_kind": "development_trial",
   "runner": "ai_trading/tools/earnings_preannouncement_trial.py",
   "max_trials": 1,
@@ -14,7 +14,7 @@
   "promotion_authority": false,
   "runtime_authority": false,
   "owner_decisions": {
-    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); section 3 settled by recommendation on 2026-12-05 (owner delegated), IR1 still open.",
+    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); section 3 settled by recommendation on 2026-12-05 (owner delegated), including the universe categories and the securities master ruling; IR1 still open.",
     "approved_on": "2026-11-26",
     "hypothesis_approved": true,
     "window": "B"
@@ -37,7 +37,8 @@
   "universe": {
     "size": 500,
     "categories": [
-      "Domestic Common Stock"
+      "Domestic Common Stock",
+      "Domestic Common Stock Primary Class"
     ],
     "exchanges": [
       "NYSE",
