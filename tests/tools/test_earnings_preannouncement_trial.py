@@ -70,6 +70,7 @@ APPROVED_STAND_INS = {
     "release_history_start": "2015-01-02", "scoring_start": "2015-10-01", "development_end": "2018-12-31",
     "universe.exchanges": ["NYSE", "NASDAQ", "NYSE American"],
     "universe.categories": ["Domestic Common Stock"],
+    "securities_master.basis": "point_in_time_history",  # the synthetic master is a dated history (a renamed ticker)
     "support_thresholds.acceptance_hours.minimum_share_in_expected_window": 0.1,
     "support_thresholds.acceptance_hours.maximum_share_in_implausible_window": 0.5,
     "input_readings.edgar_acceptance_time_basis": "utc_instant",
@@ -1022,7 +1023,7 @@ def test_a_real_run_accepts_no_synthetic_or_unparsed_input(tmp_path):
 
 @pytest.mark.parametrize(("edit", "match"), [
     ("snapshot", "no dated history"),
-    ("survivors", "no security that ends"),
+    ("survivors", "no security in the contract's categories and exchanges that ends"),
     ("overlap", "rows overlap"),
     ("reversed", "ends before it starts"),
     ("short", "no security in the master is valid on development_end"),
@@ -1247,3 +1248,118 @@ def test_the_scale_dry_run_runs_the_fit_path_on_a_throwaway_ledger_only(tmp_path
     with pytest.raises(SystemExit):
         trial.main(["--repository-root", str(REPO), "--contract", str(EXAMPLE), "--output-dir", str(tmp_path / "x"),
                     "--dry-run-scale"])
+
+
+# --- late acceptances, the dated-existence master and the audit's coverage counts --------------------------
+
+def test_federal_business_days_follow_5_usc_6103_with_observed_days():
+    holidays = {date(2016, 1, 1), date(2016, 1, 18), date(2016, 2, 15), date(2016, 5, 30), date(2016, 7, 4),
+                date(2016, 9, 5), date(2016, 10, 10), date(2016, 11, 11), date(2016, 11, 24), date(2016, 12, 26)}
+    assert trial.federal_holidays(2016) == holidays  # Christmas 2016 fell on a Sunday: observed Monday the 26th
+    observed = (date(2015, 7, 3), date(2017, 1, 2), date(2018, 11, 12), date(2021, 12, 31), date(2022, 6, 20),
+                date(2021, 6, 18))
+    assert not any(trial.is_federal_business_day(day) for day in observed)  # Saturday -> Friday, Sunday -> Monday
+    assert trial.is_federal_business_day(date(2020, 6, 19))  # Juneteenth is a federal holiday from 2021 only
+    assert trial.is_federal_business_day(date(2016, 3, 25))  # Good Friday: the exchange closes, the government does not
+    assert trial.next_federal_business_day(date(2016, 10, 7)) == date(2016, 10, 11)  # over Columbus Day
+
+
+def test_a_filing_accepted_after_17_30_is_public_at_06_00_on_the_next_federal_business_day():
+    late = trial.contract_spec(contract(release_session_rule__late_acceptance_visibility=trial.LATE_ACCEPTANCE_RULE))
+    plain = trial.contract_spec(contract())
+
+    def at(text):
+        return datetime.fromisoformat(text).replace(tzinfo=NY)
+    friday_evening = at("2016-10-07T18:00:00")
+    assert trial.public_time(friday_evening, late) == at("2016-10-11T06:00:00")  # Columbus Day skipped
+    assert trial.public_time(friday_evening, plain) == friday_evening
+    assert trial.public_time(at("2016-10-07T17:30:00"), late) == at("2016-10-07T17:30:00")  # 17:30 itself is in time
+    assert trial.public_time(at("2016-10-08T09:00:00"), late) == at("2016-10-11T06:00:00")  # a Saturday acceptance
+    for stamp in (at("2016-10-07T08:00:00"), at("2016-10-07T21:59:00"), at("2016-12-23T20:00:00")):
+        assert trial.public_time(stamp, late) >= stamp  # it can only delay
+    rows = pd.DataFrame([dict(accession="A1", cik="1000", form="8-K", items="2.02", accepted_at=friday_evening,
+                              period_of_report="2016-10-07"),
+                         dict(accession="A2", cik="1000", form="8-K", items="2.02", accepted_at=at("2017-01-20T16:30:00"),
+                              period_of_report="2017-01-20")])
+    filings, counts = trial.build_filings(rows, CAL, late)
+    monday, tuesday = CAL.on_or_after(date(2016, 10, 10)), CAL.on_or_after(date(2016, 10, 11))
+    assert CAL.dates[monday] == date(2016, 10, 10)  # the exchange is open on Columbus Day
+    assert int(filings["1000"].visible[0]) == tuesday and int(filings["1000"].release[0]) == tuesday
+    assert (counts["late_acceptance_filings_delayed"], counts["late_acceptance_visible_session_moved"],
+            counts["late_acceptance_release_session_moved"]) == (1, 1, 1)
+    before, plain_counts = trial.build_filings(rows, CAL, plain)
+    assert int(before["1000"].visible[0]) == monday and plain_counts["late_acceptance_filings_delayed"] == 0
+    assert trial.LATE_ACCEPTANCE_LIMITATION in trial.input_limitations(
+        {"securities": {"securities_master_basis": trial.POINT_IN_TIME}}, late)
+    assert "executive order are not modelled" in trial.LATE_ACCEPTANCE_LIMITATION
+
+
+def _dated_existence_frames():
+    """The synthetic inputs with one row per security, as the Sharadar TICKERS parser writes them."""
+    frames = inputs()
+    master = frames["securities"]
+    renamed = master.security_id == f"S{RENAMED:03d}"
+    master = master[~(renamed & (master.valid_from > "2016-12-31"))].copy()
+    master.loc[master.security_id == f"S{RENAMED:03d}", "valid_to"] = ""
+    frames["securities"] = master
+    return frames
+
+
+def _dated_existence_manifest(root: Path, payload, frames) -> Path:
+    """Synthetic inputs whose securities carry the Sharadar parser's own provenance (dated existence)."""
+    spec = trial.contract_spec(payload)
+    directory = root / "inputs_dated"
+    directory.mkdir(parents=True)
+    files = {}
+    for name, frame in frames.items():
+        files[name] = directory / f"{name}.csv"
+        files[name].write_text(frame.to_csv(index=False))
+    record = trial.input_provenance(
+        adapter=trial.SHARADAR_ADAPTER, contract_sha256=canonical(payload), outputs={"securities": files["securities"]},
+        declarations={"securities": dict(securities_master_basis=trial.DATED_EXISTENCE)},
+        readings={key: spec.input_readings[key] for key in trial.ADAPTER_READINGS[trial.SHARADAR_ADAPTER]}, details={})
+    (directory / "sharadar_provenance.json").write_text(json.dumps(record))
+    return trial._manifest_for(directory, files, payload, spec, provenance={"securities": directory / "sharadar_provenance.json"})
+
+
+def test_a_fit_on_the_dated_existence_master_carries_its_limitation_into_the_report_and_the_claim(tmp_path):
+    payload = contract(securities_master__basis=trial.DATED_EXISTENCE)
+    frames = _dated_existence_frames()
+    state_path, _ = _register(tmp_path, payload, frames)
+    manifest = _dated_existence_manifest(tmp_path, payload, frames)
+    audit = _run(tmp_path, "support-audit", manifest)
+    limitation = [trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]]
+    assert audit["limitations"] == limitation and audit["securities_master"]["basis"] == trial.DATED_EXISTENCE
+    assert audit["input_declarations"]["securities"] == dict(securities_master_basis=trial.DATED_EXISTENCE)
+    report = _run(tmp_path, "fit", manifest)
+    assert report["limitations"] == limitation
+    assert json.loads((tmp_path / "artifacts/out/report.json").read_text())["limitations"] == limitation
+    reader = trial.ManifestReader(manifest, payload, canonical(payload), trial.contract_spec(payload), holdout=POLICY_HOLDOUT,
+                                  synthetic_inputs=True)
+    preflight = json.loads((tmp_path / "artifacts/out/preflight.json").read_text())
+    bound = trial.evidence_signature(canonical(payload), dict(reader.provenance(), limitations=limitation), preflight["code"])
+    trials = json.loads(state_path.read_text())["trials"]
+    assert trials[0]["evidence_signature"] == report["signature"] == bound  # the claim is bound to the limitation
+    assert bound != trial.evidence_signature(canonical(payload), reader.provenance(), preflight["code"])
+    assert json.loads(state_path.read_text())["contract"]["securities_master"]["basis"] == trial.DATED_EXISTENCE
+
+
+def test_the_audit_counts_coverage_gaps_of_the_dated_existence_master(tmp_path):
+    payload = contract(securities_master__basis=trial.DATED_EXISTENCE)
+    frames = _dated_existence_frames()
+    master = frames["securities"]
+    # A security in a listed category whose last recorded exchange is not listed, delisted by development end.
+    master.loc[master.security_id == "S003", ["exchange", "valid_to"]] = ["OTC", "2017-06-30"]
+    prices = frames["prices"]
+    prices = prices[~((prices.security_id == "S003") & (prices.session > "2017-06-30"))]
+    # A kept-open security of SHARED_A's CIK whose bars stop: SHARED_A is ambiguous only because of it.
+    frames["prices"] = prices[~((prices.security_id == f"S{SHARED_B:03d}") & (prices.session > "2016-06-30"))]
+    frames["securities"] = master
+    _register(tmp_path, payload, frames)
+    audit = _run(tmp_path, "support-audit", _dated_existence_manifest(tmp_path, payload, frames))
+    checks = audit["securities_master"]
+    assert checks["securities_listed_category_last_exchange_not_listed"] == 1
+    assert checks["securities_listed_category_last_exchange_not_listed_delisted"] == 1
+    assert audit["ciks_ambiguous_only_by_kept_open_security_without_later_bars"] == 1
+    assert 0 <= audit["universe_member_months_without_qualifying_filing_in_prior_400_days"] <= audit["universe_member_months"]
+    assert audit["filing_counts"]["late_acceptance_visibility"] == "acceptance_time"

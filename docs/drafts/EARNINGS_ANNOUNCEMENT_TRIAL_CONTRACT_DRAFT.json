@@ -1,7 +1,7 @@
 {
   "campaign_id": null,
   "status": "draft_not_registered",
-  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2) and the section 3 values settled by recommendation on 2026-12-05 (owner delegated). Still null: campaign_id waits for the registration date (OD0); input_readings.edgar_acceptance_time_basis (IR1) waits for the probe (decision sheet section 3). universe.exchanges uses the vendor's label NYSEMKT for NYSE American; universe.categories adds Domestic Common Stock Primary Class (amends the 2026-11-26 value; settled 2026-12-05). The securities master basis is ruled (last recorded category and exchange over each security's priced life, a stated limitation) and implemented as dated_existence_last_recorded_attributes. IR1 new_york_wall_time now means each filing header's time and utc_instant the submissions JSON time; IR1 stays null until the probe has run. Registration, the claim and the single fit each need the owner's word.",
+  "draft_notice": "DRAFT - NOT REGISTERED. This file authorizes nothing: no data may be acquired, no audit run and no trial claimed from it, and the runner refuses it. It holds the values the owner approved on 2026-11-26 (docs/drafts/EARNINGS_TRIAL_DECISION_SHEET.md, sections 1 and 2) and the section 3 values settled by recommendation on 2026-12-05 (owner delegated). Still null: campaign_id waits for the registration date (OD0). universe.exchanges uses the vendor's label NYSEMKT for NYSE American; universe.categories adds Domestic Common Stock Primary Class (amends the 2026-11-26 value). securities_master.basis is the owner's dated-existence ruling, a stated limitation. release_session_rule.late_acceptance_visibility treats a filing accepted after 17:30 New York time as public at 06:00 on the next federal business day. Registration, the claim and the single fit each need the owner's word.",
   "run_kind": "development_trial",
   "runner": "ai_trading/tools/earnings_preannouncement_trial.py",
   "max_trials": 1,
@@ -14,7 +14,7 @@
   "promotion_authority": false,
   "runtime_authority": false,
   "owner_decisions": {
-    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); section 3 settled by recommendation on 2026-12-05 (owner delegated), including the universe categories and the securities master ruling; IR1 still open.",
+    "note": "Owner approval of 2026-11-26 (decision sheet sections 1 and 2); section 3 settled by recommendation on 2026-12-05 (owner delegated), including the universe categories, the securities master ruling, IR1 and the late-acceptance reading.",
     "approved_on": "2026-11-26",
     "hypothesis_approved": true,
     "window": "B"
@@ -70,7 +70,8 @@
   },
   "release_session_rule": {
     "close_time_basis": "actual_session_close",
-    "acceptance_lag_rule": "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it"
+    "acceptance_lag_rule": "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it",
+    "late_acceptance_visibility": "after_17_30_next_federal_business_day_06_00"
   },
   "prediction_rule": {
     "year_ago_days": 364,
@@ -84,6 +85,10 @@
   "ticker_mapping": {
     "ambiguous": "not_traded",
     "ambiguity_scope": "securities_in_universe_categories_and_exchanges"
+  },
+  "securities_master": {
+    "basis": "dated_existence_last_recorded_attributes",
+    "note": "Owner ruling of 2026-12-05 (owner delegated): each security's last recorded category, exchange, ticker, CIK and sector apply over its whole priced life, dated by its first and last price dates. The runner writes the stated limitation into every audit, preflight, report and claim signature."
   },
   "entry": {
     "offset_sessions_before_P": 6,
@@ -115,8 +120,8 @@
     "return_basis": "total_return_adjusted_close"
   },
   "input_readings": {
-    "note": "Readings that change how the input files are built; each parser records the ones it used and the runner refuses inputs whose readings differ. Settled 2026-12-05 by recommendation: IR2 drop_after_loading_whole_file, IR3 the SEP column names (vendor documentation and the export's header; closeadj by OD13), IR4 split_adjusted_rescaled_by_close_ratio. IR1 stays null: no single basis is safe for the submissions JSON acceptance time; the recommended source is each filing's own header (decision sheet section 3).",
-    "edgar_acceptance_time_basis": null,
+    "note": "Readings that change how the input files are built; each parser records the ones it used and the runner refuses inputs whose readings differ. Settled 2026-12-05 by recommendation (owner delegated): IR1 new_york_wall_time (each filing header's ACCEPTANCE-DATETIME, read as New York time; the probe verifies the reading), IR2 drop_after_loading_whole_file, IR3 the SEP column names (closeadj by OD13), IR4 split_adjusted_rescaled_by_close_ratio, IR5 at most 0.01 of filings with a JSON-minus-header gap other than 0, 4 or 5 hours.",
+    "edgar_acceptance_time_basis": "new_york_wall_time",
     "edgar_rows_after_development_end": "drop_after_loading_whole_file",
     "sharadar_sep_columns": {
       "close_unadjusted": "closeunadj",
@@ -124,7 +129,8 @@
       "split_adjusted_volume": "volume",
       "close_adjusted": "closeadj"
     },
-    "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio"
+    "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio",
+    "edgar_maximum_unexplained_offset_share": 0.01
   },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [

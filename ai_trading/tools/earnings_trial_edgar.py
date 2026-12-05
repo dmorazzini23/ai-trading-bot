@@ -1,12 +1,12 @@
 """Offline parser: SEC EDGAR submissions files already on local disk to the earnings runner's ``filings`` input.
 
-It never downloads anything and holds no download code. The files are acquired separately, on the
-owner's word, by ``earnings_trial_edgar_fetch.py``, declaring the User-Agent the owner supplies; this
-parser only records a hash of that declaration. It reads the per-company submissions JSON files from
-a local data directory, and, when the contract says so, each qualifying filing's own header from a
-second directory; inside the repository both must sit under the git-ignored ``data/`` or
-``artifacts/``. It writes ``filings.csv`` with the runner's ``FILING_COLUMNS`` plus
-``filings_provenance.json``. Only filings of the contract's forms that list one of its items are written.
+It never downloads anything, holds no download code and never reads the owner's User-Agent: the files
+are acquired separately, on the owner's word, by ``earnings_trial_edgar_fetch.py``. It reads the
+per-company submissions JSON files from a local data directory, and, when the contract says so, each
+qualifying filing's own header from a second directory; inside the repository both must sit under the
+git-ignored ``data/`` or ``artifacts/``. It writes ``filings.csv`` with the runner's ``FILING_COLUMNS``
+plus ``filings_provenance.json`` into a directory outside every git checkout. Only filings of the
+contract's forms that list one of its items are written.
 
 Each guess about the real file layout sits behind one named object, tested only on synthetic
 fixtures, and must be verified against real files before registration: ``MAIN_FILE`` and
@@ -14,8 +14,8 @@ fixtures, and must be verified against real files before registration: ``MAIN_FI
 ``acceptance_instants`` (the JSON acceptance-time text), ``runner_items`` (how items are separated),
 ``header_file_name`` and ``header_acceptance`` (the header's file name and layout).
 
-Two readings are owner decisions; they are read from the contract's ``input_readings`` (no default)
-and recorded in ``filings_provenance.json``, which the runner checks against the contract:
+Three readings come from the contract's ``input_readings`` (no default) and are recorded in
+``filings_provenance.json``, which the runner checks against the contract:
 
 * ``edgar_acceptance_time_basis`` (IR1) chooses where the acceptance time comes from and how it is
   read: ``utc_instant`` reads the submissions JSON ``acceptanceDateTime`` as a true UTC instant;
@@ -23,6 +23,9 @@ and recorded in ``filings_provenance.json``, which the runner checks against the
   York wall time (public reports say the JSON time is UTC in some company files and New York time in
   others; ``earnings_trial_edgar_probe.py`` measures that). A New York time that the clock skips or
   repeats at a daylight-saving change is refused, because its instant cannot be known;
+* ``edgar_maximum_unexplained_offset_share``: under header times, every filing's JSON clock minus its
+  header time is tallied; a gap of 0 hours (the JSON reads New York time) or 4 or 5 hours (it reads
+  UTC) is explained, and the parse stops when the share of any other gap exceeds this value;
 * ``edgar_rows_after_development_end``: a submissions file runs to the day it was fetched, so it
   holds filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must
   be bounded by date at acquisition or trimmed before it reaches this parser);
@@ -30,8 +33,6 @@ and recorded in ``filings_provenance.json``, which the runner checks against the
   every row, the late ones included, is parsed into memory; the late rows are then dropped by date
   before any other field of theirs is used, and counted.
 
-``--sec-user-agent-file`` names the private file holding the User-Agent the files were fetched with;
-only its hash is recorded, never the text.
 """
 from __future__ import annotations
 
@@ -67,9 +68,11 @@ DROP_REASONS = ("after_development_end", "other_forms", "other_items", "before_r
 SUBMISSION_ARRAYS = ("accessionNumber", "form", "items", "acceptanceDateTime", "reportDate")
 # MUST BE VERIFIED AGAINST REAL FILES: e.g. 2024-01-25T16:05:12.000Z; a nonzero fraction is refused.
 ACCEPTANCE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0{1,6})?Z")
-# MUST BE VERIFIED AGAINST REAL FILES: the header's acceptance stamp and accession line (``header_acceptance``).
+# MUST BE VERIFIED AGAINST REAL FILES: the header's acceptance stamp and accession (``header_acceptance``); the
+# accession may be a tag (``<ACCESSION-NUMBER>``, the standalone .hdr.sgml) or a text line (``ACCESSION NUMBER:``).
 HEADER_ACCEPTANCE = re.compile(r"<ACCEPTANCE-DATETIME>[ \t]*(\d{14})")
-HEADER_ACCESSION = re.compile(r"ACCESSION NUMBER:[ \t]*(\d{10}-\d{2}-\d{6})")
+HEADER_ACCESSION = re.compile(r"(?:<ACCESSION-NUMBER>|ACCESSION NUMBER:)[ \t]*(\d{10}-\d{2}-\d{6})")
+EXPLAINED_OFFSET_HOURS = ("0", "4", "5")
 ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
 
 
@@ -84,7 +87,7 @@ class EdgarSettings:
     holdout: tuple[str, str]
     acceptance_time_basis: str
     rows_after_development_end: str
-    sec_user_agent: str
+    maximum_unexplained_offset_share: float
     contract_sha256: str
     header_dir: Path | None = None
 
@@ -93,9 +96,8 @@ class EdgarSettings:
             raise ValueError(f"acceptance_time_basis is an open owner decision and must be one of {', '.join(ACCEPTANCE_BASES)}")
         if self.rows_after_development_end not in LATE_ROW_RULES:
             raise ValueError(f"rows_after_development_end is an open owner decision and must be one of {', '.join(LATE_ROW_RULES)}")
-        if not self.sec_user_agent.strip():
-            raise ValueError("sec_user_agent is required: the owner supplies the User-Agent the files were fetched with; "
-                             "there is no default")
+        if not 0 <= self.maximum_unexplained_offset_share <= 1:
+            raise ValueError("maximum_unexplained_offset_share must be a share between 0 and 1")
         if not self.forms or not all(isinstance(f, str) and f for f in self.forms):
             raise ValueError("forms must be a nonempty list of form types")
         if not self.items or not all(isinstance(i, str) and i for i in self.items):
@@ -109,8 +111,7 @@ class EdgarSettings:
             raise ValueError("release_history_start must not follow development_end, which must fall before the holdout")
 
 
-def settings_from_contract(contract: dict[str, Any], root: Path, *, sec_user_agent: str,
-                           header_dir: Path | None = None) -> EdgarSettings:
+def settings_from_contract(contract: dict[str, Any], root: Path, *, header_dir: Path | None = None) -> EdgarSettings:
     """Forms, items, dates and the input readings from the validated contract, the holdout from
     ``<root>/config/research_reset.json``."""
     holdout = trial.policy_holdout(root)
@@ -119,19 +120,8 @@ def settings_from_contract(contract: dict[str, Any], root: Path, *, sec_user_age
     return EdgarSettings(forms=spec.forms, items=spec.items, release_history_start=spec.release_history_start,
                          development_end=spec.development_end, holdout=holdout,
                          acceptance_time_basis=spec.acceptance_time_basis, rows_after_development_end=spec.late_row_rule,
-                         sec_user_agent=sec_user_agent, contract_sha256=trial.contract_hash(contract),
-                         header_dir=header_dir)
-
-
-def read_user_agent(path: Path) -> str:
-    """The owner's SEC User-Agent from its private file: one nonblank line. A missing or empty file is refused; the
-    text is never logged or written anywhere by these tools."""
-    if not path.is_file():
-        raise ValueError(f"SEC User-Agent file not found: {path}; the owner supplies it")
-    lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
-    if len(lines) != 1:
-        raise ValueError(f"SEC User-Agent file must hold exactly one nonblank line: {path}")
-    return lines[0]
+                         maximum_unexplained_offset_share=spec.max_unexplained_offset_share,
+                         contract_sha256=trial.contract_hash(contract), header_dir=header_dir)
 
 
 def submission_files(data_dir: Path) -> tuple[dict[str, Path], dict[str, Path]]:
@@ -234,8 +224,9 @@ def header_acceptance(text: str, accession: str) -> datetime:
     """The New York wall time in a filing header's ``<ACCEPTANCE-DATETIME>YYYYMMDDHHMMSS`` stamp.
 
     MUST BE VERIFIED ON THE FIRST REAL REQUEST: the layout, taken from public descriptions of EDGAR's SGML header
-    (the ``.hdr.sgml`` file; an HTML-escaped copy is read the same way). The header must hold exactly one stamp and name this
-    accession on its ``ACCESSION NUMBER:`` line, or it is refused."""
+    (the ``.hdr.sgml`` file; an HTML-escaped copy is read the same way). The header must hold exactly one stamp and
+    name exactly this accession, as an ``<ACCESSION-NUMBER>`` tag or an ``ACCESSION NUMBER:`` line, or it is
+    refused."""
     plain = html.unescape(text)
     stamps = HEADER_ACCEPTANCE.findall(plain)
     if len(stamps) != 1:
@@ -268,6 +259,12 @@ def header_first_day(release_history_start: str) -> str:
     return (date.fromisoformat(release_history_start) - timedelta(days=1)).isoformat()
 
 
+def unexplained_offset_share(offsets: Counter[str]) -> float:
+    """The share of tallied filings whose JSON-minus-header gap is not 0, 4 or 5 hours (0.0 when none is tallied)."""
+    total = sum(offsets.values())
+    return sum(v for k, v in offsets.items() if k not in EXPLAINED_OFFSET_HOURS) / total if total else 0.0
+
+
 def header_instants(cik: str, accessions: list[str], written: pd.Series, settings: EdgarSettings,
                     context: dict[str, Any]) -> pd.Series:
     """UTC instants from each filing's own header, read as New York wall time; a missing header stops the parse. The
@@ -281,7 +278,7 @@ def header_instants(cik: str, accessions: list[str], written: pd.Series, setting
             raise ValueError(f"header missing for accession {accession} (CIK {cik}): {path.name}; fetch it with "
                              "earnings_trial_edgar_fetch.py")
         context["hashes"].append((path.name, digest(path)))
-        wall = header_acceptance(path.read_text(), accession)
+        wall = header_acceptance(path.read_bytes().decode("utf-8", errors="replace"), accession)
         instants.append(new_york_instant(wall))
         offset = (datetime.fromisoformat(text[:19]) - wall).total_seconds() / 3600
         context["offsets"][f"{offset:g}"] += 1
@@ -429,7 +426,7 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
 def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, root: Path = REPOSITORY_ROOT) -> dict[str, Any]:
     """Write ``filings.csv`` and ``filings_provenance.json``; nothing is fetched."""
     source = trial.local_data_directory(data_dir, root)
-    out = trial.local_data_directory(output_dir, root)
+    out = trial.outside_every_checkout(output_dir)
     if not source.is_dir():
         raise ValueError(f"EDGAR data directory does not exist: {source}")
     if settings.header_dir is not None:
@@ -453,6 +450,11 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         if counts["rows_read"] != counts["rows_written"] + sum(dropped.values()):
             raise ValueError(f"EDGAR row accounting does not balance: read {counts['rows_read']}, wrote "
                              f"{counts['rows_written']}, dropped {dropped}")
+        unexplained = unexplained_offset_share(offsets)
+        if settings.acceptance_time_basis == "new_york_wall_time" and unexplained > settings.maximum_unexplained_offset_share:
+            raise ValueError(f"{unexplained:.4f} of the filings' JSON times differ from their header times by something "
+                             f"other than 0, 4 or 5 hours, above edgar_maximum_unexplained_offset_share "
+                             f"{settings.maximum_unexplained_offset_share}; tally {dict(sorted(offsets.items()))}")
         partial.replace(target)
         finished = True
     finally:
@@ -462,16 +464,17 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         adapter=trial.EDGAR_ADAPTER, contract_sha256=settings.contract_sha256, outputs={"filings": target},
         declarations={"filings": dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")},
         readings=dict(edgar_acceptance_time_basis=settings.acceptance_time_basis,
-                      edgar_rows_after_development_end=settings.rows_after_development_end),
+                      edgar_rows_after_development_end=settings.rows_after_development_end,
+                      edgar_maximum_unexplained_offset_share=settings.maximum_unexplained_offset_share),
         details=dict(source_format="sec_edgar_submissions_json",
                      acceptance_time_source=ACCEPTANCE_SOURCES[settings.acceptance_time_basis], files=len(hashes),
                      files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(), forms=list(settings.forms),
                      release_history_start=settings.release_history_start, development_end=settings.development_end,
                      holdout=list(settings.holdout),
-                     sec_user_agent_sha256=hashlib.sha256(settings.sec_user_agent.encode()).hexdigest(),
                      files_read=counts["files_read"], rows_read=counts["rows_read"], rows_written=counts["rows_written"],
                      rows_dropped={reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS},
-                     json_minus_header_hours=dict(sorted(offsets.items()))))
+                     json_minus_header_hours=dict(sorted(offsets.items())),
+                     unexplained_offset_share=unexplained_offset_share(offsets)))
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 
@@ -482,17 +485,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository-root", type=Path, required=True, help="the git top-level of the running code; holds config/research_reset.json (the holdout)")
     parser.add_argument("--contract", type=Path, required=True, help="the contract: forms and the release history window")
     parser.add_argument("--data-dir", type=Path, required=True, help="local submissions JSON files (git-ignored)")
-    parser.add_argument("--output-dir", type=Path, required=True, help="where filings.csv is written (git-ignored)")
-    parser.add_argument("--sec-user-agent-file", type=Path, required=True,
-                        help="private file holding the User-Agent the files were fetched with (owner supplied; only its "
-                             "hash is recorded)")
+    parser.add_argument("--output-dir", type=Path, required=True, help="where filings.csv is written (outside every git checkout)")
     parser.add_argument("--header-dir", type=Path,
                         help="local filing headers (git-ignored); required when IR1 is new_york_wall_time")
     args = parser.parse_args(argv)
     root = trial.require_repository_root(args.repository_root)
     contract = json.loads((root / args.contract).resolve().read_text())
-    settings = settings_from_contract(contract, root, sec_user_agent=read_user_agent(args.sec_user_agent_file),
-                                      header_dir=args.header_dir)
+    settings = settings_from_contract(contract, root, header_dir=args.header_dir)
     provenance = write_filings(args.data_dir, args.output_dir, settings, root=root)
     LOGGER.info("EARNINGS_TRIAL_EDGAR_PARSED", extra={k: v for k, v in provenance["details"].items() if isinstance(v, int | str)})
     return 0

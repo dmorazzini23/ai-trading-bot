@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import http.client
+import io
 import json
 import logging
 import shutil
+import ssl
 import subprocess
 import urllib.error
+import urllib.request
 from datetime import time, timedelta
 from pathlib import Path
 
@@ -19,6 +23,7 @@ from ai_trading.tools import earnings_preannouncement_trial as trial
 from ai_trading.tools import earnings_trial_edgar as edgar
 from ai_trading.tools import earnings_trial_edgar_fetch as fetch
 from ai_trading.tools import earnings_trial_edgar_probe as probe
+from ai_trading.tools import earnings_trial_manifest as manifest_writer
 from ai_trading.tools import earnings_trial_sharadar as sharadar
 from ai_trading.tools import earnings_trial_sharadar_funds as funds
 
@@ -28,9 +33,9 @@ EXAMPLE = REPO / "tests/fixtures/earnings_preannouncement_trial/example_contract
 DRAFT = REPO / "docs/drafts/EARNINGS_ANNOUNCEMENT_TRIAL_CONTRACT_DRAFT.json"
 HOLDOUT = trial.policy_holdout(REPO)
 # Still null in the draft after the December 5 settlement (decision sheet section 3): the registration date and IR1.
-OPEN_FIELDS = {"campaign_id", "input_readings.edgar_acceptance_time_basis"}
+OPEN_FIELDS = {"campaign_id"}
 # Test-only stand-ins for the open items, so the approved values can be checked against the runner; none is a choice.
-STAND_INS = {"campaign_id": "earnings_announcement_trial_test", "input_readings.edgar_acceptance_time_basis": "utc_instant"}
+STAND_INS = {"campaign_id": "earnings_announcement_trial_test"}
 REAL_ROOT_CHECK = trial.require_repository_root
 
 
@@ -38,6 +43,13 @@ REAL_ROOT_CHECK = trial.require_repository_root
 def _temporary_repository_roots(monkeypatch):
     """The parsers' CLIs and the runner run against temporary roots here; the real check has its own tests."""
     monkeypatch.setattr(trial, "require_repository_root", lambda root: Path(root).resolve())
+
+
+def dated_example():
+    """The example contract naming the dated-existence master basis the Sharadar parser declares."""
+    payload = example()
+    payload["securities_master"] = {"basis": trial.DATED_EXISTENCE}
+    return payload
 
 
 def _set(payload, path, value):
@@ -244,7 +256,9 @@ def test_the_draft_contract_holds_the_approved_values_and_only_the_open_items_ar
                     volume_rebuild="split_adjusted_rescaled_by_close_ratio",
                     sep_columns=(("close_adjusted", "closeadj"), ("close_unadjusted", "closeunadj"),
                                  ("split_adjusted_close", "close"), ("split_adjusted_volume", "volume")),
-                    exchanges=("NYSE", "NASDAQ", "NYSEMKT"),
+                    exchanges=("NYSE", "NASDAQ", "NYSEMKT"), acceptance_time_basis="new_york_wall_time",
+                    max_unexplained_offset_share=0.01, master_basis=trial.DATED_EXISTENCE,
+                    late_visibility=trial.LATE_ACCEPTANCE_RULE,
                     categories=("Domestic Common Stock", "Domestic Common Stock Primary Class"))
     assert {key: getattr(spec, key) for key in approved} == approved
     assert payload["development_start"] == "2004-01-02"
@@ -325,7 +339,7 @@ def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001", liste
 def _edgar_settings(**changes):
     values = dict(forms=("8-K",), items=("2.02",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
                   acceptance_time_basis="utc_instant", rows_after_development_end="drop_after_loading_whole_file",
-                  sec_user_agent="synthetic-test-agent", contract_sha256=trial.contract_hash(example()))
+                  maximum_unexplained_offset_share=0.01, contract_sha256=trial.contract_hash(example()))
     return edgar.EdgarSettings(**(values | changes))
 
 
@@ -358,10 +372,11 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
     assert details["acceptance_time_source"] == "submissions_json_acceptanceDateTime"
     assert details["rows_read"] == 7 and details["rows_written"] == 2 and details["files_read"] == 2
     assert provenance["network_used"] is False
-    assert "synthetic-test-agent" not in (tmp_path / "out/filings_provenance.json").read_text()
+    assert "user_agent" not in (tmp_path / "out/filings_provenance.json").read_text()
     assert provenance["adapter"] == trial.EDGAR_ADAPTER and provenance["contract_sha256"] == trial.contract_hash(example())
     assert provenance["readings"] == dict(edgar_acceptance_time_basis="utc_instant",
-                                          edgar_rows_after_development_end="drop_after_loading_whole_file")
+                                          edgar_rows_after_development_end="drop_after_loading_whole_file",
+                                          edgar_maximum_unexplained_offset_share=0.01)
     reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"},
                            provenance={"filings": tmp_path / "out/filings_provenance.json"})
     assert reader.declarations()["filings"] == dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")
@@ -417,7 +432,7 @@ def test_edgar_acceptance_time_basis_is_explicit_and_unknowable_wall_times_are_r
 
 
 @pytest.mark.parametrize(("changes", "match"), [
-    ({"sec_user_agent": " "}, "sec_user_agent is required"),
+    ({"maximum_unexplained_offset_share": 1.5}, "share between 0 and 1"),
     ({"acceptance_time_basis": "assume_utc"}, "acceptance_time_basis is an open owner decision"),
     ({"rows_after_development_end": "keep"}, "rows_after_development_end is an open owner decision"),
     ({"rows_after_development_end": "drop_by_date_before_reading_other_fields"}, "open owner decision"),  # renamed
@@ -429,33 +444,23 @@ def test_edgar_open_settings_are_required(changes, match):
         _edgar_settings(**changes)
 
 
-def test_edgar_cli_requires_the_user_agent_file_and_reads_the_holdout_from_the_policy(tmp_path):
-    source, out = tmp_path / "data/edgar", tmp_path / "artifacts/out"
-    agent = tmp_path / "private/user_agent"
+def test_edgar_cli_never_reads_a_user_agent_and_writes_outside_every_checkout(tmp_path):
+    source, out = tmp_path / "data/edgar", tmp_path / "outputs/edgar"
     base = ["--repository-root", str(tmp_path), "--contract", str(EXAMPLE), "--data-dir", str(source)]
-    with pytest.raises(SystemExit):
-        edgar.main([*base, "--output-dir", str(out)])
-    with pytest.raises(SystemExit):  # the text itself is never taken from the command line
-        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent", "synthetic-test-agent"])
-    with pytest.raises(SystemExit):  # the readings come from the contract, never from the command line
-        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent),
-                    "--acceptance-time-basis", "utc_instant"])
+    for extra in ([], ["--sec-user-agent-file", str(tmp_path / "agent")], ["--sec-user-agent", "x"],
+                  ["--acceptance-time-basis", "utc_instant"]):  # the parser takes no agent, and no reading but the contract's
+        with pytest.raises(SystemExit):
+            edgar.main([*base, *extra] if not extra else [*base, "--output-dir", str(out), *extra])
     _policy(tmp_path)
     _edgar_dir(source, MAIN_ROWS[:3])
-    with pytest.raises(ValueError, match="User-Agent file not found"):
-        edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent)])
-    agent.parent.mkdir()
-    for text, match in (("", "exactly one nonblank line"), ("one\ntwo\n", "exactly one nonblank line")):
-        agent.write_text(text)
-        with pytest.raises(ValueError, match=match):
-            edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent)])
-    agent.write_text("synthetic-test-agent\n")
-    with pytest.raises(ValueError, match="data/ or artifacts/"):
-        edgar.main([*base, "--output-dir", str(tmp_path / "out"), "--sec-user-agent-file", str(agent)])
-    assert edgar.main([*base, "--output-dir", str(out), "--sec-user-agent-file", str(agent)]) == 0
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="outside every git checkout"):
+        edgar.main([*base, "--output-dir", str(checkout / "data/out")])
+    assert edgar.main([*base, "--output-dir", str(out)]) == 0
     written = json.loads((out / "filings_provenance.json").read_text())
     assert written["details"]["holdout"] == list(HOLDOUT)
-    assert "synthetic-test-agent" not in (out / "filings_provenance.json").read_text()
+    assert "user_agent" not in json.dumps(written)
     assert written["readings"]["edgar_rows_after_development_end"] == example()["input_readings"]["edgar_rows_after_development_end"]
     with pytest.raises(ValueError, match="not the git top-level"):
         REAL_ROOT_CHECK(tmp_path)
@@ -646,16 +651,25 @@ def test_sharadar_refuses_ambiguous_joins_and_its_snapshot_master_is_refused_by_
     sharadar.write_inputs(_sharadar_dir(tmp_path / "c"), tmp_path / "out", _sharadar_settings())
     records = {name: tmp_path / "out/sharadar_provenance.json" for name in ("prices", "securities")}
     files = {"prices": tmp_path / "out/prices.csv", "securities": tmp_path / "out/securities.csv"}
-    reader, _ = _reader(tmp_path / "inputs", files, provenance=records)
+    sharadar.write_inputs(_sharadar_dir(tmp_path / "c"), tmp_path / "out", _sharadar_settings(
+        contract_sha256=trial.contract_hash(dated_example())))
+    reader, spec = _reader(tmp_path / "inputs", files, dated_example(), provenance=records)
     assert reader.master_basis() == trial.DATED_EXISTENCE and len(reader.securities()) == 3
-    assert trial.input_limitations(reader.declarations()) == [trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]]
+    assert trial.input_limitations(reader.declarations(), spec) == [trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]]
+    other = dated_example() | {"securities_master": {"basis": trial.POINT_IN_TIME}}  # a contract naming the other basis
+    record = json.loads(records["securities"].read_text()) | {"contract_sha256": trial.contract_hash(other)}
+    source = dict(path="securities.csv", sha256=trial.digest(tmp_path / "out/securities.csv"))
+    with pytest.raises(ValueError, match="the contract needs"):
+        trial.verify_provenance("securities", source, record, trial.contract_spec(other), trial.contract_hash(other),
+                                synthetic_inputs=False)
     assert "last recorded values" in trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]
     for k, basis in enumerate(("static_snapshot", "point_in_time_history", "dated_existence")):  # hand edits
         record = json.loads(records["securities"].read_text())
         record["declarations"]["securities"] = dict(securities_master_basis=basis)
         (tmp_path / f"forged{k}.json").write_text(json.dumps(record))
         with pytest.raises(ValueError, match="contradicts what ai_trading/tools/earnings_trial_sharadar.py writes"):
-            _reader(tmp_path / f"inputs{k + 2}", files, provenance=dict(records, securities=tmp_path / f"forged{k}.json"))
+            _reader(tmp_path / f"inputs{k + 2}", files, dated_example(),
+                    provenance=dict(records, securities=tmp_path / f"forged{k}.json"))
     with pytest.raises(ValueError, match="no dated history"):  # the same rows declared a point-in-time history
         _reader(tmp_path / "inputs9", {"securities": tmp_path / "out/securities.csv"})[0].securities()
 
@@ -680,7 +694,7 @@ def test_the_dated_existence_basis_keeps_every_structural_check_but_attribute_ch
         trial.check_master_history(one_row, spec, "static_snapshot")
     with pytest.raises(ValueError, match="not accepted"):
         trial.master_basis({"securities": {"securities_master_basis": "static_snapshot"}})
-    assert trial.input_limitations({"securities": {"securities_master_basis": trial.POINT_IN_TIME}}) == []
+    assert trial.input_limitations({"securities": {"securities_master_basis": trial.POINT_IN_TIME}}, spec) == []
 
 
 # --- the benchmark: Sharadar fund prices -----------------------------------------------------------------
@@ -790,14 +804,22 @@ HEADER_STAMPS = {"0000000001-16-000001": "20160503160500", "0000000001-15-000007
 def _header_contract():
     payload = example()
     payload["input_readings"]["edgar_acceptance_time_basis"] = "new_york_wall_time"
+    payload["input_readings"]["edgar_maximum_unexplained_offset_share"] = 0.5
     return payload
 
 
 def test_ir1_new_york_wall_time_takes_each_acceptance_time_from_the_filing_header(tmp_path):
     source = _edgar_dir(tmp_path / "data/edgar", MAIN_ROWS + [("0000000001-16-000008", "8-K", "5.02", "2016-06-01T20:30:00.000Z",
                                                                "2016-06-01")], PAGE_ROWS)
-    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=_headers(tmp_path / "data/headers",
-                               HEADER_STAMPS), contract_sha256=trial.contract_hash(_header_contract()))
+    headers = _headers(tmp_path / "data/headers", HEADER_STAMPS)
+    # One of the two JSON times is 4h25m off its header (neither New York nor UTC): above the 0.01 share, it stops.
+    with pytest.raises(ValueError, match=r"0.5000 of the filings' JSON times differ.*\{'4': 1, '4.41667': 1\}"):
+        edgar.write_filings(source, tmp_path / "out", _edgar_settings(acceptance_time_basis="new_york_wall_time",
+                                                                      header_dir=headers))
+    assert not (tmp_path / "out/filings.csv").exists()
+    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=headers,
+                               maximum_unexplained_offset_share=0.5,
+                               contract_sha256=trial.contract_hash(_header_contract()))
     provenance = edgar.write_filings(source, tmp_path / "out", settings)
     written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
     # 16:05 New York (EDT) is 20:05 UTC: the header, not the JSON's 20:30, gives the time.
@@ -805,7 +827,7 @@ def test_ir1_new_york_wall_time_takes_each_acceptance_time_from_the_filing_heade
                                                                      ["0000000001-15-000007", "2015-08-04T11:30:00+00:00"]]
     details = provenance["details"]
     assert details["acceptance_time_source"] == "filing_header_ACCEPTANCE-DATETIME"
-    assert details["json_minus_header_hours"] == {"4": 1, "4.41667": 1}
+    assert details["json_minus_header_hours"] == {"4": 1, "4.41667": 1} and details["unexplained_offset_share"] == 0.5
     assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, other_items=1,
                                            before_release_history_start=1)
     assert provenance["readings"]["edgar_acceptance_time_basis"] == "new_york_wall_time"
@@ -914,7 +936,8 @@ def test_the_fetch_takes_submissions_pages_and_only_qualifying_headers_at_a_pace
     summary = fetch.fetch(["1001", "2002"], out, again, BOUNDS)
     assert sec2.requests == [] and summary["submissions_known_not_found"] == 1 and summary["headers_already_on_disk"] == 2
     # The fetched files are what the parser reads under IR1 new_york_wall_time.
-    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=out / "headers")
+    settings = _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=out / "headers",
+                               maximum_unexplained_offset_share=0.5)
     assert edgar.write_filings(out / "submissions", tmp_path / "parsed", settings)["details"]["rows_written"] == 2
 
 
@@ -922,14 +945,14 @@ def test_the_fetch_backs_off_on_429_and_503_and_stops_on_anything_else(tmp_path)
     url = fetch.submissions_url("1001")
     fetcher, sec, clock = _fetcher({url: [fetch.Reply(429, b"", retry_after=30.0), fetch.Reply(503, b""),
                                           fetch.Reply(200, b"{}")]}, backoff=2.0)
-    assert fetcher.get(url) == b"{}" and len(sec.requests) == 3
+    assert fetcher.get(url, label="test") == b"{}" and len(sec.requests) == 3
     assert 30.0 in clock.sleeps and 4.0 in clock.sleeps  # Retry-After, then 2 x 2**1
     fetcher, _, _ = _fetcher({url: [fetch.Reply(503, b"")]}, max_attempts=3, backoff=1.0)
-    with pytest.raises(fetch.FetchRefused, match="after 3 attempts"):
-        fetcher.get(url)
+    with pytest.raises(fetch.FetchRefused, match="test: no valid reply after 3 attempts"):
+        fetcher.get(url, label="test")
     fetcher, sec, _ = _fetcher({url: [fetch.Reply(403, b"")]})
     with pytest.raises(fetch.FetchRefused, match="replied 403"):
-        fetcher.get(url)
+        fetcher.get(url, label="test")
     assert len(sec.requests) == 1
 
     def flaky(calls=[]):  # noqa: B006 - counts calls across the test
@@ -940,9 +963,9 @@ def test_the_fetch_backs_off_on_429_and_503_and_stops_on_anything_else(tmp_path)
             return fetch.Reply(200, b"ok")
         return transport
     clock = FakeClock()
-    assert fetch.Fetcher(flaky(), AGENT, clock=clock, sleep=clock.sleep).get(url) == b"ok"
+    assert fetch.Fetcher(flaky(), AGENT, clock=clock, sleep=clock.sleep).get(url, label="test") == b"ok"
     with pytest.raises(ValueError, match="only https requests"):
-        _fetcher({})[0].get("https://example.invalid/x")
+        _fetcher({})[0].get("https://example.invalid/x", label="test")
     with pytest.raises(ValueError, match="at most 5"):
         fetch.Fetcher(flaky(), AGENT, rate=6)
     with pytest.raises(ValueError, match="User-Agent is required"):
@@ -1032,3 +1055,159 @@ def test_the_probe_classes_each_company_file_by_how_its_json_clock_reads(tmp_pat
     assert probe.main(["--repository-root", str(tmp_path), "--contract", "config/trial.json", "--submissions-dir",
                        str(submissions), "--header-dir", str(headers), "--output", str(tmp_path / "probe.json")]) == 0
     assert json.loads((tmp_path / "probe.json").read_text())["verdicts"] == report["verdicts"]
+
+
+def test_the_fetch_never_sleeps_after_its_last_attempt_and_retries_broken_reads(tmp_path):
+    url = fetch.submissions_url("1001")
+    fetcher, sec, clock = _fetcher({url: [fetch.Reply(503, b"")]}, max_attempts=3, backoff=1.0)
+    with pytest.raises(fetch.FetchRefused):
+        fetcher.get(url, label="submissions of CIK 1001")
+    assert [s for s in clock.sleeps if s >= 1.0] == [1.0, 2.0]  # two backoffs for three attempts, none after the last
+
+    for error in (http.client.IncompleteRead(b"partial"), http.client.RemoteDisconnected("gone"), ssl.SSLError("bad read"),
+                  ConnectionResetError("reset"), TimeoutError("slow")):
+        calls = []
+
+        def broken(target, headers, error=error, calls=calls):
+            calls.append(target)
+            if len(calls) == 1:
+                raise error
+            return fetch.Reply(200, b"ok")
+        clock = FakeClock()
+        assert fetch.Fetcher(broken, AGENT, clock=clock, sleep=clock.sleep).get(url, label="t") == b"ok" and len(calls) == 2
+
+
+def test_every_body_is_checked_before_it_is_written_and_bad_ones_are_retried_then_refused(tmp_path):
+    replies = _sec_replies()
+    main_url = fetch.submissions_url("1001")
+    replies[main_url] = [fetch.Reply(200, b"{not json"), replies[main_url][0]]  # one bad body, then a good one
+    header = fetch.header_url("1001", "0000000001-16-000001")
+    replies[header] = [fetch.Reply(200, _header("0000000001-16-000099", "20160503160500").encode())]  # always wrong
+    fetcher, sec, _ = _fetcher(replies, max_attempts=2, backoff=1.0)
+    with pytest.raises(fetch.FetchRefused, match=r"header of accession 0000000001-16-000001 \(CIK 1001\): no valid reply"):
+        fetch.fetch(["1001"], tmp_path / "edgar", fetcher, BOUNDS)
+    assert fetcher.counts["invalid_bodies"] == 3
+    out = tmp_path / "edgar"
+    assert not (out / "headers" / edgar.header_file_name("0000000001-16-000001")).exists()
+    json.loads((out / "submissions/CIK0000001001.json").read_text())  # the good body was written, the bad one never
+    for kind, body in (("main", b'{"cik": "1001"}'), ("page", b'{"form": []}')):
+        with pytest.raises(ValueError):
+            (fetch.check_main("1001", "CIK0000001001.json") if kind == "main" else fetch.check_page("1001"))(body)
+    with pytest.raises(ValueError, match="names accession"):
+        fetch.check_header("0000000001-16-000001")(_header("0000000001-16-000002", "20160503160500").encode())
+
+
+def test_redirects_and_replies_from_elsewhere_are_refused(tmp_path):
+    url = fetch.submissions_url("1001")
+    fetcher, _, _ = _fetcher({url: [fetch.Reply(200, b"{}", url="https://example.invalid/moved")]})
+    with pytest.raises(fetch.FetchRefused, match="came from https://example.invalid/moved"):
+        fetcher.get(url, label="t")
+    fetcher, _, _ = _fetcher({url: [fetch.Reply(200, b"{}", url="http://www.sec.gov/plain")]})
+    with pytest.raises(fetch.FetchRefused, match="not an allowed https host"):
+        fetcher.get(url, label="t")
+    fetcher, _, _ = _fetcher({url: [fetch.Reply(301, b"")]})
+    with pytest.raises(fetch.FetchRefused, match="replied 301"):
+        fetcher.get(url, label="t")
+    request = urllib.request.Request(url)
+    with pytest.raises(fetch.FetchRefused, match="redirects are refused"):
+        fetch.RefuseRedirects().redirect_request(request, io.BytesIO(), 302, "Found", {}, "https://example.invalid/")
+    assert any(isinstance(h, fetch.RefuseRedirects) for h in fetch.OPENER.handlers)
+
+
+def test_one_fetch_per_output_directory_and_atomic_cik_lists(tmp_path):
+    first = fetch.Store(tmp_path / "edgar")
+    (first.tmp / "in_flight.json").write_text("{}")  # a live run's partial file
+    with pytest.raises(fetch.FetchRefused, match="another fetch holds"):
+        fetch.Store(tmp_path / "edgar")
+    assert (first.tmp / "in_flight.json").exists()
+    first.close()
+    with fetch.Store(tmp_path / "edgar") as second:  # the run that stopped left it; the next run clears it
+        assert not (second.tmp / "in_flight.json").exists()
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="outside every git checkout"):
+        fetch.Store(checkout / "edgar")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(example()))
+    _policy(tmp_path)
+    securities = pd.DataFrame([("1", "AAA", "1001", "Domestic Common Stock", "NYSE", "", "2010-01-04", "")],
+                              columns=trial.SECURITY_COLUMNS)
+    securities.to_csv(tmp_path / "securities.csv", index=False)
+    base = ["list-ciks", "--repository-root", str(tmp_path), "--contract", "config/trial.json", "--output", str(tmp_path / "c.txt")]
+    assert fetch.main([*base, "--securities", str(tmp_path / "securities.csv")]) == 0
+    assert (tmp_path / "c.txt").read_text() == "1001\n" and not list(tmp_path.glob(".c.txt.partial"))
+    with pytest.raises(ValueError, match="exactly one of"):
+        fetch.main(base)
+
+
+def test_list_ciks_ever_in_universe_takes_only_monthly_members(tmp_path):
+    payload = dated_example()
+    sessions = [d for d in trial.session_calendar(payload).sessions if "2015-01-02" <= d <= "2015-06-30"]
+    tickers = pd.DataFrame([
+        ("stocks", "201", "BIG", "Domestic Common Stock", "NYSE", "Energy", "N", "2015-01-02", "2026-11-20",
+         "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000002001"),
+        ("stocks", "202", "LOW", "Domestic Common Stock", "NASDAQ", "Energy", "Y", "2015-01-02", sessions[-1],
+         "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000002002"),  # under $10: never a member
+        ("stocks", "203", "ADR", "ADR Common Stock", "NYSE", "Energy", "N", "2015-01-02", "2026-11-20",
+         "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000002003"),  # not a universe label
+    ], columns=sharadar.TICKERS_COLUMNS)
+    rows = [(t, d, 1, c, 1000, c, c) for d in sessions for t, c in (("BIG", 50), ("LOW", 5), ("ADR", 60))]
+    source = _sharadar_dir(tmp_path / "s", rows, tickers)
+    inputs = tmp_path / "inputs"
+    sharadar.write_inputs(source, inputs, _sharadar_settings(contract_sha256=trial.contract_hash(payload)))
+    assert fetch.ever_in_universe_ciks(inputs, payload, REPO) == ["2001"]
+    with pytest.raises(ValueError, match="parsed for another contract"):
+        fetch.ever_in_universe_ciks(inputs, example(), REPO)
+    (inputs / "prices.csv").write_text((inputs / "prices.csv").read_text() + "201,2015-07-01,50.0,1000.0,50.0\n")
+    with pytest.raises(ValueError, match="not the file the Sharadar parser wrote"):
+        fetch.ever_in_universe_ciks(inputs, payload, REPO)
+
+
+
+# --- the data manifest ------------------------------------------------------------------------------------
+
+def _parsed_inputs(tmp_path: Path, payload) -> Path:
+    """The three parsers' outputs, written for ``payload`` into one inputs directory."""
+    inputs, digest_ = tmp_path / "inputs", trial.contract_hash(payload)
+    sharadar.write_inputs(_sharadar_dir(tmp_path / "s"), inputs, _sharadar_settings(contract_sha256=digest_))
+    funds.write_benchmark(_funds_dir(tmp_path / "f"), inputs, _funds_settings(contract_sha256=digest_))
+    edgar.write_filings(_edgar_dir(tmp_path / "e", MAIN_ROWS, PAGE_ROWS), inputs, _edgar_settings(contract_sha256=digest_))
+    return inputs
+
+
+def test_the_manifest_writer_gathers_the_three_parsers_outputs_the_runner_then_accepts(tmp_path):
+    payload = dated_example()
+    inputs = _parsed_inputs(tmp_path, payload)
+    path = manifest_writer.write_manifest(inputs, payload, REPO)
+    written = json.loads(path.read_text())
+    assert written["contract_hash"] == trial.contract_hash(payload) and written["schema"] == trial.INPUT_SCHEMA
+    assert {name: entry["provenance"] for name, entry in written["files"].items()} == manifest_writer.RECORDS
+    reader = trial.ManifestReader(path, payload, trial.contract_hash(payload), trial.contract_spec(payload), holdout=HOLDOUT)
+    assert reader.master_basis() == trial.DATED_EXISTENCE and len(reader.benchmark()) == 3
+    with pytest.raises(ValueError, match="parsed for another contract"):
+        manifest_writer.write_manifest(inputs, payload | {"annualization": 250}, REPO)
+    (inputs / "benchmark_provenance.json").rename(tmp_path / "set_aside.json")
+    with pytest.raises(ValueError, match="benchmark: provenance record benchmark_provenance.json is missing"):
+        manifest_writer.write_manifest(inputs, payload, REPO)
+    (tmp_path / "set_aside.json").rename(inputs / "benchmark_provenance.json")
+    (inputs / "prices.csv").write_text((inputs / "prices.csv").read_text() + "101,2015-01-06,1.0,1.0,1.0\n")
+    with pytest.raises(ValueError, match="not the one its parser wrote"):
+        manifest_writer.write_manifest(inputs, payload, REPO)
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="outside every git checkout"):
+        manifest_writer.write_manifest(checkout / "inputs", payload, REPO)
+
+
+def test_the_manifest_cli_writes_into_the_inputs_directory(tmp_path):
+    payload = dated_example()
+    inputs = _parsed_inputs(tmp_path, payload)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/trial.json").write_text(json.dumps(payload))
+    _policy(tmp_path)
+    assert manifest_writer.main(["--repository-root", str(tmp_path), "--contract", "config/trial.json",
+                                 "--inputs-dir", str(inputs)]) == 0
+    assert json.loads((inputs / "manifest.json").read_text())["files"]["filings"]["path"] == "filings.csv"
+    (inputs / "filings.csv").unlink()
+    with pytest.raises(ValueError, match="filings: filings.csv is missing"):
+        manifest_writer.main(["--repository-root", str(tmp_path), "--contract", "config/trial.json", "--inputs-dir", str(inputs)])

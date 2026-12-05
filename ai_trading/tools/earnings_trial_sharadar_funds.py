@@ -4,7 +4,7 @@ It never downloads anything and holds no download code. It reads one CSV export 
 table (the ``funds`` table; per vendor documentation its ``closeadj`` is adjusted for splits, stock dividends,
 cash dividends and spinoffs and ``close`` for splits and stock dividends only, as in the stocks table) from a
 local data directory, which inside the repository must sit under the git-ignored ``data/`` or ``artifacts/``,
-and writes ``benchmark.csv`` (``BENCHMARK_COLUMNS``) and ``benchmark_provenance.json``, the provenance record
+and writes, into a directory outside every git checkout, ``benchmark.csv`` (``BENCHMARK_COLUMNS``) and ``benchmark_provenance.json``, the provenance record
 the runner verifies. The adjusted close is the column the contract's ``prices.return_basis`` (OD13) names, so
 the benchmark always carries the same adjustment basis as the stock returns.
 
@@ -132,7 +132,7 @@ def benchmark_rows(path: Path, settings: FundsSettings, counts: Counter[str]) ->
 def write_benchmark(data_dir: Path, output_dir: Path, settings: FundsSettings, *, root: Path = REPOSITORY_ROOT) -> dict[str, Any]:
     """Write ``benchmark.csv`` and ``benchmark_provenance.json``; nothing is fetched."""
     source = trial.local_data_directory(data_dir, root)
-    out = trial.local_data_directory(output_dir, root)
+    out = trial.outside_every_checkout(output_dir)
     path = source / settings.funds_file
     if not path.is_file() or path.parent != source:
         raise ValueError(f"funds export must be a file directly inside {source}: {path.name}")
@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--contract", type=Path, required=True,
                         help="the contract: benchmark symbol, price window and prices.return_basis")
     parser.add_argument("--data-dir", type=Path, required=True, help="local Sharadar exports (never in git)")
-    parser.add_argument("--output-dir", type=Path, required=True, help="where benchmark.csv is written (never in git)")
+    parser.add_argument("--output-dir", type=Path, required=True, help="where benchmark.csv is written (outside every git checkout)")
     parser.add_argument("--funds-file", required=True, help="fund-prices export file name inside --data-dir")
     args = parser.parse_args(argv)
     root = trial.require_repository_root(args.repository_root)

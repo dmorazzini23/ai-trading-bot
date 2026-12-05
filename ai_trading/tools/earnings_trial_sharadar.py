@@ -2,7 +2,7 @@
 
 It never downloads anything and holds no download code. It reads two CSV exports from a local data
 directory, which inside the repository must sit under the git-ignored ``data/`` or ``artifacts/``,
-and writes ``securities.csv`` (``SECURITY_COLUMNS``), ``prices.csv`` (``PRICE_COLUMNS``) and
+and writes, into a directory outside every git checkout, ``securities.csv`` (``SECURITY_COLUMNS``), ``prices.csv`` (``PRICE_COLUMNS``) and
 ``sharadar_provenance.json``, the provenance record (``trial.input_provenance``) the runner verifies.
 
 Each reading of the exports sits behind one named object, tested on synthetic fixtures only:
@@ -232,7 +232,7 @@ def iter_prices(path: Path, settings: SharadarSettings, ids: dict[str, str], cou
 def write_inputs(data_dir: Path, output_dir: Path, settings: SharadarSettings, *, root: Path = REPOSITORY_ROOT) -> dict[str, Any]:
     """Write ``securities.csv``, ``prices.csv`` and ``sharadar_provenance.json``; nothing is fetched."""
     source = trial.local_data_directory(data_dir, root)
-    out = trial.local_data_directory(output_dir, root)
+    out = trial.outside_every_checkout(output_dir)
     tickers_path, prices_path = source / settings.tickers_file, source / settings.prices_file
     for path in (tickers_path, prices_path):
         if not path.is_file() or path.parent != source:
@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--contract", type=Path, required=True,
                         help="the contract: price window, prices.return_basis and input_readings")
     parser.add_argument("--data-dir", type=Path, required=True, help="local Sharadar exports (git-ignored)")
-    parser.add_argument("--output-dir", type=Path, required=True, help="where the runner inputs are written (git-ignored)")
+    parser.add_argument("--output-dir", type=Path, required=True, help="where the runner inputs are written (outside every git checkout)")
     parser.add_argument("--tickers-file", required=True, help="TICKERS export file name inside --data-dir")
     parser.add_argument("--prices-file", required=True, help="SEP export file name inside --data-dir")
     args = parser.parse_args(argv)

@@ -68,7 +68,8 @@
   },
   "release_session_rule": {
     "close_time_basis": "actual_session_close",
-    "acceptance_lag_rule": "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it"
+    "acceptance_lag_rule": "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it",
+    "late_acceptance_visibility": "acceptance_time"
   },
   "prediction_rule": {
     "year_ago_days": 364,
@@ -122,7 +123,8 @@
       "split_adjusted_volume": "volume",
       "close_adjusted": "closeadj"
     },
-    "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio"
+    "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio",
+    "edgar_maximum_unexplained_offset_share": 0.01
   },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [
@@ -240,5 +242,8 @@
   },
   "holdout_policy": {
     "consistency_check_adopted": true
+  },
+  "securities_master": {
+    "basis": "point_in_time_history"
   }
 }

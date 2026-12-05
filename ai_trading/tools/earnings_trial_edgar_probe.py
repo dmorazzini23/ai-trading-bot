@@ -1,4 +1,9 @@
-"""IR1 probe: does a company's submissions JSON give its acceptance times in UTC or in New York time?
+"""IR1 probe: does each filing header's acceptance time read as New York time, as the contract's IR1 assumes?
+
+The contract's IR1 is ``new_york_wall_time``: acceptance times come from each filing's own header, read as New
+York wall time (owner-delegated, December 5, 2026). This probe verifies that reading on a sample before the full
+fetch: if headers are New York time, every company file's JSON clock sits either on the header time or 4 or 5
+hours after it (the JSON in UTC), and ``other`` gaps are rare.
 
 Offline. It reads files already fetched by ``earnings_trial_edgar_fetch.py`` and contacts nothing. For a sample
 of company files it compares, filing by filing, the JSON ``acceptanceDateTime`` (its clock reading, with the
@@ -12,7 +17,9 @@ filing is classed:
 A company file (its main file and overflow pages) is ``utc``, ``new_york`` or ``mixed`` by its filings, or
 ``no_headers`` when none of its qualifying filings has a header on disk. The report holds dates, times and counts
 only; it reads no price, and it uses the same qualifying rows and dates as the fetch tool (``contract_bounds``),
-so no row after development end is compared. Which IR1 reading the contract takes stays the owner's decision.
+so no row after development end is compared. Many ``other`` gaps mean the header reading needs another look before
+the full fetch; the EDGAR parser stops on its own when they exceed the contract's
+``edgar_maximum_unexplained_offset_share``.
 """
 from __future__ import annotations
 
@@ -64,7 +71,8 @@ def probe_company(cik: str, main: Path, submissions: Path, headers: Path, bounds
             if not path.is_file():
                 counts["without_header"] += 1
                 continue
-            label = classify(str(columns["acceptanceDateTime"][row]), edgar.header_acceptance(path.read_text(), accession))
+            header = edgar.header_acceptance(path.read_bytes().decode("utf-8", errors="replace"), accession)
+            label = classify(str(columns["acceptanceDateTime"][row]), header)
             counts[label] += 1
             first.setdefault(label, accession)
     seen = [label for label in CLASSES if counts[label]]
@@ -87,7 +95,10 @@ def probe(submissions: Path, headers: Path, bounds: Bounds, *, sample: int, seed
     return dict(sample=len(chosen), files_available=len(mains), seed=seed, first_day=bounds.first_day,
                 last_day=bounds.last_day, verdicts=dict(sorted(Counter(c["verdict"] for c in companies).items())),
                 filings=dict(sorted(filings.items())), companies=companies, prices_read=False,
-                decision="IR1 stays the owner's: utc_instant only if every sampled file reads UTC")
+                other_share=(filings["other"] / sum(filings[k] for k in CLASSES)) if sum(filings[k] for k in CLASSES) else 0.0,
+                reading=("IR1 is new_york_wall_time (header times). This probe checks that reading: the JSON clock should "
+                         "sit on the header time or 4 or 5 hours after it; a high other_share means the header layout "
+                         "or its time zone needs another look before the full fetch."))
 
 
 def main(argv: list[str] | None = None) -> int:

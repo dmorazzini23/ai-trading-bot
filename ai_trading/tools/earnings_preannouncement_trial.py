@@ -112,7 +112,8 @@ LOGGER = get_logger(__name__)
 RESET_CONFIG = Path("config/research_reset.json")
 RUNNER = "ai_trading/tools/earnings_preannouncement_trial.py"
 CODE_FILES = ("tools/earnings_preannouncement_trial.py", "tools/earnings_trial_edgar.py", "tools/earnings_trial_sharadar.py",
-              "tools/earnings_trial_sharadar_funds.py",
+              "tools/earnings_trial_sharadar_funds.py", "tools/earnings_trial_edgar_fetch.py",
+              "tools/earnings_trial_edgar_probe.py", "tools/earnings_trial_manifest.py",
               "tools/intraday_momentum_trial.py", "tools/swing_reversal_trial.py", "tools/volatility_target_trial.py",
               "tools/registered_strategy_trial.py", "tools/research_feasibility.py", "tools/experiment_ledger.py",
               "config/research_policy.py", "utils/market_calendar.py")
@@ -154,17 +155,34 @@ INPUT_ADAPTERS: dict[str, tuple[str, ...]] = {"filings": (EDGAR_ADAPTER,), "pric
 POINT_IN_TIME = "point_in_time_history"
 DATED_EXISTENCE = "dated_existence_last_recorded_attributes"
 FIXED_DECLARATIONS = {(SHARADAR_ADAPTER, "securities"): dict(securities_master_basis=DATED_EXISTENCE)}
-# What a result built on each securities basis cannot claim; every audit, preflight and report carries it.
+# What a result built on each securities basis cannot claim; every audit, preflight, report and claim carries it.
 MASTER_LIMITATIONS = {
     POINT_IN_TIME: None,
-    DATED_EXISTENCE: ("securities master basis dated_existence_last_recorded_attributes (owner ruling, December 5, "
-                      "2026): each security's universe category and exchange, ticker, CIK and sector are its last "
-                      "recorded values, applied over its whole priced life; its existence is dated by its first and "
-                      "last price dates. Changes of exchange, category, ticker or CIK during its life are not "
-                      "modelled, so a security counts as listed on its last recorded exchange on every day it has "
-                      "a price."),
+    DATED_EXISTENCE: (
+        "Securities master basis dated_existence_last_recorded_attributes (owner ruling, December 5, 2026). Each "
+        "security's category, exchange, ticker, CIK and sector are its last recorded values, applied over its whole "
+        "priced life; its existence is dated by its first and last price dates. Changes of exchange, category, ticker "
+        "or CIK during its life are not modelled. (a) A security whose last recorded exchange or category is outside "
+        "the contract's lists is left out over its whole life, including years in which it would have qualified. "
+        "Securities that later moved off a listed exchange, often after poor results, are therefore missing from the "
+        "event sample, which can favour the strategy. (b) The values are as recorded on the vendor's export date, "
+        "which is after development end, so listing changes made after development end reach the development "
+        "universe. (c) A company's filings are fetched under its last recorded CIK only, so releases filed under an "
+        "earlier CIK are missing, and those firm-periods have no events (the audit counts universe member-months with "
+        "no qualifying filing in the prior 400 days)."),
 }
-ADAPTER_READINGS = {EDGAR_ADAPTER: ("edgar_acceptance_time_basis", "edgar_rows_after_development_end"),
+LATE_ACCEPTANCE_RULE = "after_17_30_next_federal_business_day_06_00"
+LATE_ACCEPTANCE_LIMITATION = (
+    "Filings accepted after 17:30 New York time, or on a day that is not a federal business day, are treated as "
+    "public at 06:00 New York time on the next federal business day (owner-delegated reading, December 5, 2026; "
+    "the dissemination fact is unverified, and this reading can only delay visibility). Federal business days skip "
+    "weekends and the holidays of 5 U.S.C. 6103 with their observed days; one-off closures by executive order are not "
+    "modelled.")
+DISSEMINATION_CUTOFF = time(17, 30)
+DISSEMINATION_START = time(6, 0)
+NO_RECENT_FILING_DAYS = 400
+ADAPTER_READINGS = {EDGAR_ADAPTER: ("edgar_acceptance_time_basis", "edgar_rows_after_development_end",
+                                    "edgar_maximum_unexplained_offset_share"),
                     SHARADAR_ADAPTER: ("as_traded_volume_rebuild", "sharadar_sep_columns"), FUNDS_ADAPTER: (),
                     SYNTHETIC_ADAPTER: ()}
 LIBRARIES = ("pandas_market_calendars", "exchange_calendars", "pandas", "numpy")
@@ -228,6 +246,12 @@ FIELDS: dict[str, tuple[str, str]] = {
     "release_session_rule.close_time_basis": (
         "A9", "on an early close, whether 'the 16:00 close' means the actual close or 16:00"),
     "release_session_rule.acceptance_lag_rule": ("draft", "period of report before the acceptance date: first session on or after it"),
+    "release_session_rule.late_acceptance_visibility": (
+        "DR", f"when a filing becomes public: acceptance_time, or {LATE_ACCEPTANCE_RULE} (accepted after 17:30 New York "
+              "time or on a non-business day: public at 06:00 on the next federal business day; it can only delay)"),
+    "securities_master.basis": (
+        "SM", f"the securities master's declared basis: {POINT_IN_TIME}, or {DATED_EXISTENCE} (the owner's ruling for "
+              "the Sharadar TICKERS snapshot; its limitation is carried into every result)"),
     "prediction_rule.year_ago_days": ("draft", "364"),
     "prediction_rule.year_ago_lag_releases": ("draft", "4 (R(k-4))"),
     "prediction_rule.bound_min_days": ("draft", "56"),
@@ -271,6 +295,9 @@ FIELDS: dict[str, tuple[str, str]] = {
         "IR3", "the SEP columns the Sharadar parser reads, per vendor documentation and the export's header: "
                "{close_unadjusted: closeunadj, split_adjusted_close: close, split_adjusted_volume: volume, "
                "close_adjusted: closeadj under total_return_adjusted_close or close under price_return_dividends_omitted}"),
+    "input_readings.edgar_maximum_unexplained_offset_share": (
+        "IR5", "under header times, the largest share of qualifying filings whose JSON time differs from the header "
+               "time by anything other than 0, 4 or 5 hours; above it the EDGAR parse stops"),
     "input_readings.as_traded_volume_rebuild": (
         "IR4", "OPEN OWNER DECISION: how as-traded volume is rebuilt from SEP's split-adjusted volume (per vendor "
                "documentation SEP has no as-traded volume); implemented: split_adjusted_rescaled_by_close_ratio "
@@ -370,6 +397,8 @@ CHOICES: dict[str, tuple[str, ...]] = {
     "event_source.dedupe_boundary": ("ignore_if_fewer_days_than_dedupe_days", "ignore_if_at_most_dedupe_days"),
     "release_session_rule.close_time_basis": ("actual_session_close", "fixed_16_00"),
     "release_session_rule.acceptance_lag_rule": ("period_of_report_before_acceptance_date_uses_first_session_on_or_after_it",),
+    "release_session_rule.late_acceptance_visibility": ("acceptance_time", LATE_ACCEPTANCE_RULE),
+    "securities_master.basis": (POINT_IN_TIME, DATED_EXISTENCE),
     "prediction_rule.fractional_median_gap": ("ceil", "floor", "round_half_up"),
     "ticker_mapping.ambiguous": ("not_traded",),
     "ticker_mapping.ambiguity_scope": ("all_securities_of_the_cik", "securities_in_universe_categories_and_exchanges"),
@@ -588,6 +617,9 @@ class EarningsSpec:
     cluster_of: str
     acceptance_time_basis: str
     late_row_rule: str
+    max_unexplained_offset_share: float
+    late_visibility: str
+    master_basis: str
     sep_columns: tuple[tuple[str, str], ...]
     volume_rebuild: str
 
@@ -598,7 +630,9 @@ class EarningsSpec:
     def input_readings(self) -> dict[str, Any]:
         """The readings that change how the inputs are built; each parser records the ones it used."""
         return dict(edgar_acceptance_time_basis=self.acceptance_time_basis,
-                    edgar_rows_after_development_end=self.late_row_rule, sharadar_sep_columns=dict(self.sep_columns),
+                    edgar_rows_after_development_end=self.late_row_rule,
+                    edgar_maximum_unexplained_offset_share=self.max_unexplained_offset_share,
+                    sharadar_sep_columns=dict(self.sep_columns),
                     as_traded_volume_rebuild=self.volume_rebuild)
 
 
@@ -774,6 +808,8 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         cluster_of=c("reported_only.cluster_quarter_of"),
         acceptance_time_basis=c("input_readings.edgar_acceptance_time_basis"),
         late_row_rule=c("input_readings.edgar_rows_after_development_end"),
+        max_unexplained_offset_share=cast(float, _share(contract, "input_readings.edgar_maximum_unexplained_offset_share")),
+        late_visibility=c("release_session_rule.late_acceptance_visibility"), master_basis=c("securities_master.basis"),
         sep_columns=tuple(sorted(expected_columns.items())), volume_rebuild=c("input_readings.as_traded_volume_rebuild"))
 
 
@@ -938,14 +974,18 @@ def check_master_history(frame: pd.DataFrame, spec: EarningsSpec, basis: str = P
     last = rows.drop_duplicates("security_id", keep="last")
     development_end = pd.Timestamp(spec.development_end)
     ended = last.end.notna() & (last.end <= development_end)
-    if not ended.any():
-        raise ValueError("securities master has no security that ends on or before development_end: delisted names "
-                         "are missing (a survivors-only master)")
+    listed_category, listed_exchange = last.category.isin(spec.categories), last.exchange.isin(spec.exchanges)
+    if not (ended & listed_category & listed_exchange).any():
+        raise ValueError("securities master has no security in the contract's categories and exchanges that ends on "
+                         "or before development_end: delisted names are missing (a survivors-only master)")
+    off_exchange = listed_category & ~listed_exchange
     for label, day in (("the first scoring session", spec.scoring_start), ("development_end", spec.development_end)):
         stamp = pd.Timestamp(day)
         if not ((rows.start <= stamp) & (rows.end.isna() | (rows.end >= stamp))).any():
             raise ValueError(f"no security in the master is valid on {label} ({day}): it does not cover the scoring window")
     return dict(basis=basis, rows=len(rows), securities=int(rows.security_id.nunique()),
+                securities_listed_category_last_exchange_not_listed=int(off_exchange.sum()),
+                securities_listed_category_last_exchange_not_listed_delisted=int((off_exchange & ended).sum()),
                 securities_with_attribute_changes=int(rows.security_id[changed].nunique()),
                 securities_ended_by_development_end=int(ended.sum()))
 
@@ -1030,12 +1070,70 @@ def qualifying(frame: pd.DataFrame, spec: EarningsSpec) -> pd.Series:
     return frame.form.astype(str).isin(spec.forms) & items.map(lambda s: bool(s & set(spec.items)))
 
 
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """The n-th given weekday of a month (n = -1: the last one)."""
+    if n > 0:
+        first = date(year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last = (date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1))
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _observed(day: date) -> date:
+    """A fixed-date holiday on a Saturday is observed the Friday before, on a Sunday the Monday after."""
+    return day - timedelta(days=1) if day.weekday() == 5 else day + timedelta(days=1) if day.weekday() == 6 else day
+
+
+@cache
+def federal_holidays(year: int) -> frozenset[date]:
+    """Observed US federal holidays of 5 U.S.C. 6103 for one year: New Year's Day, Martin Luther King Jr. Day (from
+    1986), Washington's Birthday, Memorial Day, Juneteenth (from 2021), Independence Day, Labor Day, Columbus Day,
+    Veterans Day, Thanksgiving Day and Christmas Day. Inauguration Day (Washington D.C. area only) and one-off
+    closures by executive order are not included. A New Year's Day on a Saturday is observed on December 31 of the
+    year before, so ``is_federal_business_day`` also looks at the next year's list."""
+    fixed = [date(year, 1, 1), date(year, 7, 4), date(year, 11, 11), date(year, 12, 25)]
+    if year >= 2021:
+        fixed.append(date(year, 6, 19))
+    days = {_observed(day) for day in fixed}
+    days |= {_nth_weekday(year, 2, 0, 3), _nth_weekday(year, 5, 0, -1), _nth_weekday(year, 9, 0, 1),
+             _nth_weekday(year, 10, 0, 2), _nth_weekday(year, 11, 3, 4)}
+    if year >= 1986:
+        days.add(_nth_weekday(year, 1, 0, 3))
+    return frozenset(days)
+
+
+def is_federal_business_day(day: date) -> bool:
+    return day.weekday() < 5 and day not in federal_holidays(day.year) and day not in federal_holidays(day.year + 1)
+
+
+def next_federal_business_day(day: date) -> date:
+    following = day + timedelta(days=1)
+    while not is_federal_business_day(following):
+        following += timedelta(days=1)
+    return following
+
+
+def public_time(stamp: datetime, spec: EarningsSpec) -> datetime:
+    """When a filing counts as public. Under the late-acceptance rule a filing accepted after 17:30 New York time, or
+    on a day that is not a federal business day, becomes public at 06:00 New York time on the next federal business
+    day; otherwise, and under ``acceptance_time``, at its acceptance. Never earlier than the acceptance."""
+    if spec.late_visibility == "acceptance_time":
+        return stamp
+    local = stamp.astimezone(NEW_YORK)
+    if is_federal_business_day(local.date()) and local.time() <= DISSEMINATION_CUTOFF:
+        return stamp
+    opening = datetime.combine(next_federal_business_day(local.date()), DISSEMINATION_START, NEW_YORK)
+    return max(stamp, opening.astimezone(stamp.tzinfo))
+
+
 def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: EarningsSpec) -> tuple[dict[str, CikFilings], dict[str, Any]]:
     """Qualifying filings per CIK. The visible session is the first whose decision time sees the acceptance.
 
     The release session R is the first session whose close is strictly after the acceptance (the draft:
     'the first session whose 16:00 close is after the acceptance time'), so a filing accepted at exactly
-    16:00:00 belongs to the next session; the acceptance-lag rule compares New York dates.
+    16:00:00 belongs to the next session; the acceptance-lag rule compares New York dates. Both the visible session
+    and R use the time the filing became public (``public_time``), which is its acceptance unless the contract's
+    late-acceptance rule delays it; the delayed filings, and those whose visible session or R moved, are counted.
     """
     chosen = frame[qualifying(frame, spec)]
     decisions = calendar.decisions(spec.decision_lead)
@@ -1044,6 +1142,7 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
                    else [datetime.combine(d, time(16, 0), NEW_YORK) for d in calendar.dates])
     result: dict[str, CikFilings] = {}
     lagged = 0
+    delayed: Counter[str] = Counter()
     hours: Counter[int] = Counter()
     for cik, part in chosen.groupby("cik", sort=True):
         part = part.sort_values(["accepted_at", "accession"], kind="stable")
@@ -1051,20 +1150,30 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
         periods = [date.fromisoformat(str(day)) for day in part.period_of_report]
         visible, release = [], []
         for stamp, period in zip(accepted, periods):
-            visible.append(side(decisions, stamp))
+            public = public_time(stamp, spec)
+            visible.append(side(decisions, public))
+            if public != stamp:
+                delayed["late_acceptance_filings_delayed"] += 1
+                delayed["late_acceptance_visible_session_moved"] += int(visible[-1] != side(decisions, stamp))
             local = stamp.astimezone(NEW_YORK)
             hours[local.hour] += 1
             if period < local.date():  # acceptance-lag rule: the time of day is unknown, the event date is not
                 lagged += 1
                 index = calendar.on_or_after(period)
             else:
-                first = bisect_right(close_basis, stamp)
+                first = bisect_right(close_basis, public)
                 index = first if first < len(close_basis) else None
+                delayed["late_acceptance_release_session_moved"] += int(public != stamp and first != bisect_right(
+                    close_basis, stamp))
             release.append(-1 if index is None else index)
         result[str(cik)] = CikFilings(accession=tuple(part.accession.astype(str)), accepted=tuple(accepted),
                                       period=tuple(periods), visible=np.asarray(visible, dtype=int),
                                       release=np.asarray(release, dtype=int), kept=tuple(_keep_releases(accepted, spec)))
     return result, dict(qualifying_filings=len(chosen), acceptance_lag_filings=lagged, ciks_with_filings=len(result),
+                        late_acceptance_visibility=spec.late_visibility,
+                        **{key: delayed[key] for key in ("late_acceptance_filings_delayed",
+                                                         "late_acceptance_visible_session_moved",
+                                                         "late_acceptance_release_session_moved")},
                         acceptance_hour_histogram_new_york={str(h): hours[h] for h in range(24)})
 
 
@@ -1392,7 +1501,10 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
             own += int(window is not None and window[0] <= record.next_release_index <= window[1])
     else:
         capture = within_one = 0.0
-    members = resolved = 0
+    members = resolved = no_recent_filing = 0
+    stale_ambiguous: set[str] = set()
+    last_bar = panel.last_bar
+    filing_days = {cik: [stamp.astimezone(NEW_YORK).date() for stamp in f.accepted] for cik, f in panel.filings.items()}
     for month, values in universe.items():
         start = starts[month]
         if start < scoring:
@@ -1401,8 +1513,17 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         for sec in values.tolist():
             members += 1
             row = panel.master.row(sec, day)
-            resolved += int(row is not None and row.cik is not None
-                            and panel.master.cik_securities(row.cik, day, spec) == [sec])
+            mapped = [] if row is None or row.cik is None else panel.master.cik_securities(row.cik, day, spec)
+            resolved += int(mapped == [sec])
+            if row is not None and row.cik is not None:
+                days = filing_days.get(row.cik, [])
+                earliest = day - timedelta(days=NO_RECENT_FILING_DAYS)
+                no_recent_filing += int(bisect_left(days, day) == bisect_left(days, earliest))
+            if len(mapped) > 1:  # ambiguous: is it only a kept-open security that has no bar left?
+                stale = [other for other in mapped if other != sec and panel.master.row(other, day) is not None
+                         and cast(MasterRow, panel.master.row(other, day)).valid_to is None and last_bar[other] < start]
+                if stale and len(mapped) - len(stale) == 1:
+                    stale_ambiguous.add(cast(MasterRow, row).cik or "")
     resolved_share = resolved / members if members else 0.0
     counts = panel.filing_counts
     lag_share = counts["acceptance_lag_filings"] / counts["qualifying_filings"] if counts["qualifying_filings"] else 0.0
@@ -1432,6 +1553,8 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         capture_band_share=capture, within_one_session_share=within_one, capture_band_basis=spec.capture_basis,
         acceptance_lag_share=lag_share, events_with_own_release_in_ranking_window=own,
         universe_member_months=members, resolved_cik_share=resolved_share,
+        universe_member_months_without_qualifying_filing_in_prior_400_days=no_recent_filing,
+        ciks_ambiguous_only_by_kept_open_security_without_later_bars=len(stale_ambiguous),
         acceptance_hour_histogram_new_york=histogram, acceptance_share_in_expected_window=expected_share,
         acceptance_share_in_implausible_window=implausible_share,
         predicted_events=int(len(events)), event_statuses=dict(sorted(statuses.items())),
@@ -2086,10 +2209,12 @@ def master_basis(declarations: dict[str, Any]) -> str:
     return str(basis)
 
 
-def input_limitations(declarations: dict[str, Any]) -> list[str]:
-    """The stated limitations of a result built on these inputs; a result is never written without them."""
+def input_limitations(declarations: dict[str, Any], spec: EarningsSpec) -> list[str]:
+    """The stated limitations of a result built on these inputs under this contract; a result is never written, and
+    the trial is never claimed, without them."""
     limitation = MASTER_LIMITATIONS[master_basis(declarations)]
-    return [limitation] if limitation else []
+    return ([limitation] if limitation else []) + ([LATE_ACCEPTANCE_LIMITATION] if spec.late_visibility == LATE_ACCEPTANCE_RULE
+                                                     else [])
 
 
 def expected_declaration(name: str, adapter: str, spec: EarningsSpec) -> dict[str, Any]:
@@ -2100,7 +2225,7 @@ def expected_declaration(name: str, adapter: str, spec: EarningsSpec) -> dict[st
         volume = "as_traded" if adapter == SYNTHETIC_ADAPTER else f"as_traded_rebuilt_by:{spec.volume_rebuild}"
         return dict(close_unadjusted="as_traded", volume_unadjusted=volume, close_adjusted=spec.return_basis)
     if name == "securities":
-        return dict(securities_master_basis=DATED_EXISTENCE if adapter == SHARADAR_ADAPTER else POINT_IN_TIME)
+        return dict(securities_master_basis=spec.master_basis)
     if name == "benchmark":
         return dict(symbol=spec.benchmark_symbol, close_adjusted=spec.return_basis)
     return dict(market_cap="daily_market_cap")
@@ -2413,6 +2538,18 @@ def _output_dir(path: Path, root: Path) -> Path:
     return resolved
 
 
+def outside_every_checkout(path: Path) -> Path:
+    """A directory for vendor or SEC files, refused inside any git checkout or a protected root."""
+    resolved = path.resolve()
+    for folder in (resolved, *resolved.parents):
+        if (folder / ".git").exists():
+            raise ValueError(f"this directory must be outside every git checkout: {resolved} is inside {folder}")
+    for protected in PROTECTED_OUTPUT_ROOTS:
+        if resolved == protected or protected in resolved.parents:
+            raise ValueError(f"this directory may not be inside {protected}")
+    return resolved
+
+
 def local_data_directory(path: Path, root: Path) -> Path:
     """A vendor-data directory: inside the repository only under the git-ignored data/ or artifacts/."""
     resolved, root = path.resolve(), root.resolve()
@@ -2527,7 +2664,7 @@ def _run_stages(root: Path, *, mode: str, contract_path: Path, output_dir: Path,
     blocked = dict(trial_claimed=False, holdout_evaluated=False, promotion_authority=False)
     audit = dict(support_summary(panel, universe, events, spec), audit="event_and_session_date_only",
                  market_cap_top_overlap=cap_overlap, input_declarations=reader.declarations(),
-                 limitations=input_limitations(reader.declarations()), securities_master=panel.master_checks, contract_hash=canonical, adjusted_prices_read=False, returns_computed=False,
+                 limitations=input_limitations(reader.declarations(), spec), securities_master=panel.master_checks, contract_hash=canonical, adjusted_prices_read=False, returns_computed=False,
                  strategy_outcomes_computed=False, **blocked)
     write_json(out / "support_audit.json", audit)
     if mode == "support-audit":
@@ -2540,7 +2677,8 @@ def _run_stages(root: Path, *, mode: str, contract_path: Path, output_dir: Path,
     code_root = Path(__file__).resolve().parents[1]
     code_hashes = {p: digest(code_root / p) for p in CODE_FILES} | {f"library:{k}": v for k, v in library_versions().items()}
     provenance = reader.provenance()
-    signature = evidence_signature(canonical, provenance, code_hashes)
+    # The claim's evidence signature covers the stated limitations, so the claim record is bound to them.
+    signature = evidence_signature(canonical, dict(provenance, limitations=audit["limitations"]), code_hashes)
     adjusted, benchmark, reasons = load_returns(reader, panel, spec)
     preflight = dict(blocked, status="blocked_price_validated_support" if reasons else "preflight_passed", reasons=reasons,
                      signature=signature, contract_hash=canonical, eligible_events=audit["eligible_events"], code=code_hashes,
