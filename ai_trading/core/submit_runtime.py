@@ -998,10 +998,7 @@ def submit_order_runtime(
             pricing_bid_vs_arrival_bps = round(
                 (passive_bid - arrival_bid) / arrival_bid * 10_000.0, 6
             )
-            if (
-                abs(pricing_bid_vs_arrival_bps) > _PASSIVE_SAMPLING_ARRIVAL_BID_TOLERANCE_BPS
-                or passive_bid >= arrival_ask
-            ):
+            if abs(pricing_bid_vs_arrival_bps) > _PASSIVE_SAMPLING_ARRIVAL_BID_TOLERANCE_BPS:
                 details = {
                     "symbol": str(symbol).strip().upper(),
                     "side": side_norm,

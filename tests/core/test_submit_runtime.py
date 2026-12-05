@@ -1230,21 +1230,86 @@ def test_passive_sample_skipped_when_pricing_bid_far_above_recorded_bid(
     assert context["pricing_bid_vs_arrival_bps"] == pytest.approx(11.0)
 
 
-def test_passive_sample_skipped_when_pricing_bid_reaches_recorded_ask(
+def test_passive_sample_sent_when_pricing_bid_ticks_up_to_recorded_ask(
     monkeypatch, tmp_path
 ) -> None:
-    # 100.05 is only 5 bps over the recorded bid but is the recorded ask.
+    # Sampled names quote a cent wide: a one-cent uptick (0.43 bps) puts the
+    # pricing bid on the recorded ask. It is inside the band, so it is sent
+    # like a flat or one-cent-down move, at the bid it was priced from.
     engine, order, reservations = _run_sampling_buy_with_two_quotes(
         monkeypatch,
         tmp_path,
-        arrival=_arrival_quote(100.00, 100.05),
-        pricing_bid=100.05,
-        pricing_ask=100.10,
+        arrival=_arrival_quote(230.00, 230.01),
+        pricing_bid=230.01,
+        pricing_ask=230.02,
+        price=230.0,
     )
 
-    context = _assert_quote_disagreement_skip(engine, order, reservations, tmp_path)
-    assert context["pricing_bid_vs_arrival_bps"] == pytest.approx(5.0)
-    assert context["arrival_ask"] == 100.05
+    assert order is not None
+    assert engine.skips == []
+    assert len(reservations) == 1
+    _assert_sent_and_recorded_at(engine, bid=230.01, ask=230.02)
+
+
+def test_passive_sample_leaves_the_callers_annotations_unchanged(
+    monkeypatch, tmp_path
+) -> None:
+    engine = _DummyExecEngine()
+    ctx = SimpleNamespace(market_data=None, api=SimpleNamespace(list_positions=lambda: []))
+    cfg = _base_cfg(
+        execution_mode="paper",
+        paper=True,
+        alpaca_base_url="https://paper-api.alpaca.markets",
+        launch_profile="paper_trade",
+        paper_sampling_enabled=True,
+        paper_sampling_allowed_symbols=("AAPL", "AMZN", "MSFT"),
+        paper_sampling_max_trades_per_day=12,
+        paper_sampling_max_notional_per_order=750.0,
+        paper_sampling_passive_only=True,
+    )
+    monkeypatch.setenv("AI_TRADING_DATA_DIR", str(tmp_path))
+    _reset_submit_state(monkeypatch)
+    monkeypatch.setattr(bot_engine, "_exec_engine", engine)
+    monkeypatch.setattr(bot_engine, "market_is_open", lambda: True)
+    monkeypatch.setattr(bot_engine, "_kill_switch_active", lambda _cfg: (False, None))
+    monkeypatch.setattr(bot_engine, "_resolve_trading_config", lambda _ctx: cfg)
+    monkeypatch.setattr(
+        bot_engine,
+        "_resolve_order_quote_basis",
+        lambda *_args, **_kwargs: (
+            "broker_nbbo",
+            347.10,
+            347.18,
+            347.14,
+            347.18,
+            datetime.now(UTC),
+        ),
+    )
+    caller_quote = _arrival_quote(347.28, 347.36)
+    caller_annotations: dict[str, object] = {
+        "quote": caller_quote,
+        "strategy_label": "netting",
+    }
+
+    order = submit_runtime.submit_order_runtime(
+        ctx,
+        "AAPL",
+        1,
+        "buy",
+        price=347.30,
+        client_order_id="cid-two-quotes",
+        annotations=caller_annotations,
+    )
+
+    assert order is not None
+    assert engine.calls[0]["kwargs"]["annotations"]["quote"]["bid"] == 347.10
+    # The caller's mapping and its nested quote still hold what it passed.
+    assert caller_annotations == {
+        "quote": _arrival_quote(347.28, 347.36),
+        "strategy_label": "netting",
+    }
+    assert caller_annotations["quote"] is caller_quote
+    assert caller_quote == _arrival_quote(347.28, 347.36)
 
 
 @pytest.mark.parametrize(
