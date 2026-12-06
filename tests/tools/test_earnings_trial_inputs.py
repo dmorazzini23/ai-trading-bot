@@ -339,7 +339,8 @@ def _edgar_dir(directory: Path, main_rows, page_rows=(), cik="0000001001", liste
 def _edgar_settings(**changes):
     values = dict(forms=("8-K",), items=("2.02",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
                   acceptance_time_basis="utc_instant", rows_after_development_end="drop_after_loading_whole_file",
-                  maximum_unexplained_offset_share=0.01, contract_sha256=trial.contract_hash(example()))
+                  maximum_unexplained_offset_share=0.01, maximum_invalid_header_share=0.0,
+                  contract_sha256=trial.contract_hash(example()))
     return edgar.EdgarSettings(**(values | changes))
 
 
@@ -368,7 +369,7 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
              period_of_report="2015-07-31")]
     details = provenance["details"]
     assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, other_items=0,
-                                           before_release_history_start=1)
+                                           before_release_history_start=1, header_invalid_at_fetch=0)
     assert details["acceptance_time_source"] == "submissions_json_acceptanceDateTime"
     assert details["rows_read"] == 7 and details["rows_written"] == 2 and details["files_read"] == 2
     assert provenance["network_used"] is False
@@ -376,7 +377,8 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
     assert provenance["adapter"] == trial.EDGAR_ADAPTER and provenance["contract_sha256"] == trial.contract_hash(example())
     assert provenance["readings"] == dict(edgar_acceptance_time_basis="utc_instant",
                                           edgar_rows_after_development_end="drop_after_loading_whole_file",
-                                          edgar_maximum_unexplained_offset_share=0.01)
+                                          edgar_maximum_unexplained_offset_share=0.01,
+                                          edgar_maximum_invalid_header_share=0.0)
     reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"},
                            provenance={"filings": tmp_path / "out/filings_provenance.json"})
     assert reader.declarations()["filings"] == dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")
@@ -833,7 +835,7 @@ def test_ir1_new_york_wall_time_takes_each_acceptance_time_from_the_filing_heade
     assert details["json_minus_header_hours"] == {"4": 1, "4.41667": 1} and details["unexplained_offset_share"] == 0.5
     assert details["json_clock_classes"] == {"json_reads_utc": 1, "other": 1}
     assert details["rows_dropped"] == dict(after_development_end=2, other_forms=2, other_items=1,
-                                           before_release_history_start=1)
+                                           before_release_history_start=1, header_invalid_at_fetch=0)
     assert provenance["readings"]["edgar_acceptance_time_basis"] == "new_york_wall_time"
     reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"}, _header_contract(),
                            provenance={"filings": tmp_path / "out/filings_provenance.json"})
@@ -1309,10 +1311,9 @@ def test_the_parser_lists_parsed_companies_and_reads_the_fetch_records(tmp_path)
     assert details["parsed_ciks"] == 2 and details["parsed_ciks_sha256"] == trial.digest(tmp_path / "out/filings_ciks.txt")
     assert details["ciks_not_found_at_fetch"] == ["3003"] and details["ciks_invalid_at_fetch"] == ["5005"]
     assert trial.edgar_coverage(provenance, tmp_path / "out") == (frozenset({"1001", "2002"}), frozenset({"3003"}))
-    # An invalid header of a parsed company would leave its history incomplete: the parse is refused.
-    (fetch_dir / "invalid.json").write_text(json.dumps([dict(url=fetch.header_url("1001", "0000000001-16-000001"),
-                                                             kind="headers", cik="1001", message="m")]))
-    with pytest.raises(ValueError, match=r"1 overflow page\(s\) or header\(s\) of parsed companies.*--retry-invalid"):
+    # An invalid overflow page of a parsed company would leave its history unknown: the parse is refused.
+    (fetch_dir / "invalid.json").write_text(json.dumps([_invalid_page("1001")]))
+    with pytest.raises(ValueError, match=r"1 overflow page\(s\) of parsed companies.*--retry-invalid"):
         edgar.write_filings(source, tmp_path / "out2", _edgar_settings(), fetch_dir=fetch_dir)
     (fetch_dir / "invalid.json").write_text(json.dumps([dict(url="https://example.invalid/x", kind="headers")]))
     with pytest.raises(ValueError, match="never builds"):
@@ -1323,3 +1324,78 @@ def test_the_parser_lists_parsed_companies_and_reads_the_fetch_records(tmp_path)
     (tmp_path / "out/filings_ciks.txt").unlink()
     with pytest.raises(ValueError, match="list of parsed companies"):
         trial.edgar_coverage(provenance, tmp_path / "out")
+
+
+
+def _invalid_header(cik: str, accession: str) -> dict:
+    return dict(url=fetch.header_url(cik, accession), kind="headers", cik=cik, accession=accession,
+                message="header of accession must hold exactly one ACCEPTANCE-DATETIME stamp; it holds 0")
+
+
+def _invalid_page(cik: str) -> dict:
+    name = f"CIK{int(cik):010d}-submissions-001.json"
+    return dict(url=fetch.overflow_url(name), kind="overflow_pages", cik=cik, page=name, message="m")
+
+
+BOTH_HEADERS = {"0000000001-15-000007": "20150804073000", "0000000001-16-000001": "20160503163000"}
+ONE_HEADER = {"0000000001-15-000007": "20150804073000"}  # the other qualifying filing's header was recorded invalid
+
+
+def _fetch_dir_with(tmp_path: Path, records: list, stamps=None):
+    """Fetch output: submissions, the headers in ``stamps`` and the given invalid records."""
+    fetch_dir = tmp_path / "data/edgar"
+    source = _edgar_dir(fetch_dir / "submissions", MAIN_ROWS, PAGE_ROWS)
+    headers = _headers(fetch_dir / "headers", stamps if stamps is not None else BOTH_HEADERS)
+    (fetch_dir / "invalid.json").write_text(json.dumps(records))
+    return fetch_dir, source, headers
+
+
+def _header_settings(headers: Path, share: float):
+    return _edgar_settings(acceptance_time_basis="new_york_wall_time", header_dir=headers, maximum_invalid_header_share=share)
+
+
+def test_a_qualifying_filing_with_an_invalid_header_is_left_out_counted_and_listed_within_the_tolerance(tmp_path):
+    fetch_dir, source, headers = _fetch_dir_with(tmp_path, [_invalid_header("1001", "0000000001-16-000001")], ONE_HEADER)
+    provenance = edgar.write_filings(source, tmp_path / "out", _header_settings(headers, 0.5), fetch_dir=fetch_dir)
+    written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
+    assert written.accession.tolist() == ["0000000001-15-000007"]  # the left-out filing produces no event
+    details = provenance["details"]
+    assert details["qualifying_filings_excluded_invalid_header"] == 1
+    assert details["qualifying_filings_excluded_invalid_header_share"] == 0.5
+    assert details["excluded_invalid_header_filings"] == [dict(accession="0000000001-16-000001", cik="1001")]
+    assert details["rows_dropped"]["header_invalid_at_fetch"] == 1 and details["invalid_headers_not_needed"] == 0
+    assert provenance["readings"]["edgar_maximum_invalid_header_share"] == 0.5
+
+
+def test_too_many_qualifying_filings_with_invalid_headers_stop_the_parse(tmp_path):
+    fetch_dir, source, headers = _fetch_dir_with(tmp_path, [_invalid_header("1001", "0000000001-16-000001")], ONE_HEADER)
+    with pytest.raises(ValueError, match=r"1 of 2 qualifying filings \(0.50000\).*edgar_maximum_invalid_header_share 0.4"):
+        edgar.write_filings(source, tmp_path / "out", _header_settings(headers, 0.4), fetch_dir=fetch_dir)
+    assert not (tmp_path / "out/filings.csv").exists()
+    page_dir = tmp_path / "pages"
+    fetch_dir, source, headers = _fetch_dir_with(page_dir, [_invalid_page("1001")])  # a page still refuses, at any share
+    with pytest.raises(ValueError, match=r"overflow page\(s\) of parsed companies failed"):
+        edgar.write_filings(source, page_dir / "out", _header_settings(headers, 1.0), fetch_dir=fetch_dir)
+
+
+def test_an_invalid_header_of_a_filing_that_does_not_qualify_does_not_block(tmp_path):
+    # The 10-Q in MAIN_ROWS is not a qualifying filing: its header is never needed, so its record is only counted.
+    fetch_dir, source, headers = _fetch_dir_with(tmp_path, [_invalid_header("1001", "0000000001-16-000002")])
+    provenance = edgar.write_filings(source, tmp_path / "out", _header_settings(headers, 0.0), fetch_dir=fetch_dir)
+    details = provenance["details"]
+    assert details["invalid_headers_not_needed"] == 1 and details["qualifying_filings_excluded_invalid_header"] == 0
+    assert details["rows_written"] == 2
+
+
+@pytest.mark.parametrize(("records", "match"), [
+    ([_invalid_header("1001", "0000000001-15-000007")], "yet a header file for it is on disk"),
+    ([_invalid_header("1001", "0000000001-16-000099")], "no submissions file of that company lists the accession"),
+    ([dict(url=fetch.submissions_url("1001"), kind="submissions", cik="1001", message="m")], "yet its main file is on disk"),
+    ([dict(_invalid_header("1001", "0000000001-16-000001"), kind="overflow_pages")], "disagrees with its URL"),
+    ([dict(_invalid_header("1001", "0000000001-16-000001"), cik="2002")], "disagrees with its URL"),
+    ([dict(_invalid_header("1001", "0000000001-16-000001"), accession="0000000001-16-000003")], "disagrees with its URL"),
+])
+def test_fetch_records_that_disagree_with_the_files_on_disk_stop_the_parse(tmp_path, records, match):
+    fetch_dir, source, headers = _fetch_dir_with(tmp_path, records)
+    with pytest.raises(ValueError, match=match):
+        edgar.write_filings(source, tmp_path / "out", _header_settings(headers, 1.0), fetch_dir=fetch_dir)

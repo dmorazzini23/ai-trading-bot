@@ -182,7 +182,7 @@ DISSEMINATION_CUTOFF = time(17, 30)
 DISSEMINATION_START = time(6, 0)
 NO_RECENT_FILING_DAYS = 400
 ADAPTER_READINGS = {EDGAR_ADAPTER: ("edgar_acceptance_time_basis", "edgar_rows_after_development_end",
-                                    "edgar_maximum_unexplained_offset_share"),
+                                    "edgar_maximum_unexplained_offset_share", "edgar_maximum_invalid_header_share"),
                     SHARADAR_ADAPTER: ("as_traded_volume_rebuild", "sharadar_sep_columns"), FUNDS_ADAPTER: (),
                     SYNTHETIC_ADAPTER: ()}
 LIBRARIES = ("pandas_market_calendars", "exchange_calendars", "pandas", "numpy")
@@ -299,6 +299,10 @@ FIELDS: dict[str, tuple[str, str]] = {
         "IR5", "under header times, the largest share of qualifying filings whose JSON time differs from the header "
                "time by neither 0 nor New York's UTC offset that day (4 h daylight, 5 h standard); above it the "
                "EDGAR parse stops"),
+    "input_readings.edgar_maximum_invalid_header_share": (
+        "IR6", "under header times, the largest share of qualifying filings of parsed companies that may be left out "
+               "because the fetch recorded their header as invalid (no acceptance time); a left-out filing produces no "
+               "event and is missing from its company's release history; above it the EDGAR parse stops"),
     "input_readings.as_traded_volume_rebuild": (
         "IR4", "OPEN OWNER DECISION: how as-traded volume is rebuilt from SEP's split-adjusted volume (per vendor "
                "documentation SEP has no as-traded volume); implemented: split_adjusted_rescaled_by_close_ratio "
@@ -623,6 +627,7 @@ class EarningsSpec:
     acceptance_time_basis: str
     late_row_rule: str
     max_unexplained_offset_share: float
+    max_invalid_header_share: float
     late_visibility: str
     master_basis: str
     sep_columns: tuple[tuple[str, str], ...]
@@ -637,6 +642,7 @@ class EarningsSpec:
         return dict(edgar_acceptance_time_basis=self.acceptance_time_basis,
                     edgar_rows_after_development_end=self.late_row_rule,
                     edgar_maximum_unexplained_offset_share=self.max_unexplained_offset_share,
+                    edgar_maximum_invalid_header_share=self.max_invalid_header_share,
                     sharadar_sep_columns=dict(self.sep_columns),
                     as_traded_volume_rebuild=self.volume_rebuild)
 
@@ -815,6 +821,7 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         acceptance_time_basis=c("input_readings.edgar_acceptance_time_basis"),
         late_row_rule=c("input_readings.edgar_rows_after_development_end"),
         max_unexplained_offset_share=cast(float, _share(contract, "input_readings.edgar_maximum_unexplained_offset_share")),
+        max_invalid_header_share=cast(float, _share(contract, "input_readings.edgar_maximum_invalid_header_share")),
         late_visibility=c("release_session_rule.late_acceptance_visibility"), master_basis=c("securities_master.basis"),
         sep_columns=tuple(sorted(expected_columns.items())), volume_rebuild=c("input_readings.as_traded_volume_rebuild"))
 

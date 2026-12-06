@@ -120,7 +120,7 @@
     "return_basis": "total_return_adjusted_close"
   },
   "input_readings": {
-    "note": "Readings that change how the input files are built; each parser records the ones it used and the runner refuses inputs whose readings differ. Settled 2026-12-05 by recommendation (owner delegated): IR1 new_york_wall_time (each filing header's ACCEPTANCE-DATETIME, read as New York time; the probe verifies the reading), IR2 drop_after_loading_whole_file, IR3 the SEP column names (closeadj by OD13), IR4 split_adjusted_rescaled_by_close_ratio, IR5 at most 0.01 of filings whose JSON-minus-header gap is neither 0 nor New York's UTC offset that day (4 h daylight, 5 h standard).",
+    "note": "Readings that change how the input files are built; each parser records the ones it used and the runner refuses inputs whose readings differ. Settled 2026-12-05 by recommendation (owner delegated): IR1 new_york_wall_time (each filing header's ACCEPTANCE-DATETIME, read as New York time; the probe verifies the reading), IR2 drop_after_loading_whole_file, IR3 the SEP column names (closeadj by OD13), IR4 split_adjusted_rescaled_by_close_ratio, IR5 at most 0.01 of filings whose JSON-minus-header gap is neither 0 nor New York's UTC offset that day (4 h daylight, 5 h standard). IR6 edgar_maximum_invalid_header_share 0.001, set on 2026-12-06 after a pre-registration download showed 2 qualifying filings whose SEC header has no acceptance time (only availability counts were seen; no prices, no returns). Such a filing is left out: it produces no event, and it is missing from its company's release history used to predict later releases.",
     "edgar_acceptance_time_basis": "new_york_wall_time",
     "edgar_rows_after_development_end": "drop_after_loading_whole_file",
     "sharadar_sep_columns": {
@@ -130,7 +130,8 @@
       "close_adjusted": "closeadj"
     },
     "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio",
-    "edgar_maximum_unexplained_offset_share": 0.01
+    "edgar_maximum_unexplained_offset_share": 0.01,
+    "edgar_maximum_invalid_header_share": 0.001
   },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [
@@ -190,6 +191,7 @@
     "maximum_events_with_own_release_in_ranking_window": 0,
     "minimum_resolved_cik_share": 0.95,
     "maximum_share_member_months_cik_not_found_at_fetch": 0.0,
+    "maximum_share_member_months_cik_not_found_at_fetch_note": "Kept at 0.0 on 2026-12-06: the pre-registration download found a submissions file for every company fetched (0 not found; only availability counts were seen, no prices, no returns).",
     "minimum_executed_events": 25000,
     "eligible_event_definition": "entered_with_positive_weight",
     "acceptance_hours": {

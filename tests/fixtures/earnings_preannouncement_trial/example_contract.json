@@ -124,7 +124,8 @@
       "close_adjusted": "closeadj"
     },
     "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio",
-    "edgar_maximum_unexplained_offset_share": 0.01
+    "edgar_maximum_unexplained_offset_share": 0.01,
+    "edgar_maximum_invalid_header_share": 0.0
   },
   "primary_per_side_cost_bps": 2,
   "cost_tiers": [

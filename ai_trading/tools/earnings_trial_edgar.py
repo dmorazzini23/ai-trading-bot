@@ -14,7 +14,7 @@ fixtures, and must be verified against real files before registration: ``MAIN_FI
 ``acceptance_instants`` (the JSON acceptance-time text), ``runner_items`` (how items are separated),
 ``header_file_name`` and ``header_acceptance`` (the header's file name and layout).
 
-Three readings come from the contract's ``input_readings`` (no default) and are recorded in
+Four readings come from the contract's ``input_readings`` (no default) and are recorded in
 ``filings_provenance.json``, which the runner checks against the contract:
 
 * ``edgar_acceptance_time_basis`` (IR1) chooses where the acceptance time comes from and how it is
@@ -27,6 +27,11 @@ Three readings come from the contract's ``input_readings`` (no default) and are 
   classed against its header time (``json_clock_class``): a gap of 0 (the JSON reads New York time) or
   of New York's UTC offset in force that day (4 hours in daylight time, 5 in standard time; the JSON
   reads UTC) is explained, and the parse stops when the share of any other gap exceeds this value;
+* ``edgar_maximum_invalid_header_share``: under header times, a qualifying filing whose header the
+  fetch recorded as invalid (it has no acceptance time) is left out of ``filings.csv``, counted and
+  listed with its CIK; the parse stops when their share of the qualifying filings (those written plus
+  those left out) exceeds this value. A left-out filing produces no event and is missing from its
+  company's release history;
 * ``edgar_rows_after_development_end``: a submissions file runs to the day it was fetched, so it
   holds filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must
   be bounded by date at acquisition or trimmed before it reaches this parser);
@@ -43,10 +48,16 @@ parser also reads the fetch's records, ``not_found.json`` and ``invalid.json``:
 * a company whose main file was not found (404) or failed its content check was never parsed; it is
   listed in the provenance (``ciks_not_found_at_fetch``, ``ciks_invalid_at_fetch``) and the runner's
   coverage counts and blocks cover it, so the parse goes on;
-* an overflow page or a filing header recorded as invalid for a company whose main file was parsed is
-  not covered by those counts (the company would be parsed with part of its history missing), so the
-  parse is refused until the fetch is rerun with ``--retry-invalid``; a page or header recorded as not
-  found is refused the same way, as an absent file.
+* an overflow page recorded as invalid for a company whose main file was parsed is not covered by those
+  counts (part of the company's history would be unknown), so the parse is refused until the fetch is
+  rerun with ``--retry-invalid``; a page or header recorded as not found is refused the same way, as an
+  absent file;
+* a filing header recorded as invalid for a parsed company is handled by
+  ``edgar_maximum_invalid_header_share`` (above) when the filing qualifies, and counted as not needed
+  when it does not;
+* a record that disagrees with the files on disk (a file recorded invalid that is nevertheless present,
+  a record whose kind or CIK does not match its URL, or a header record naming an accession absent from
+  the company's submissions) stops the parse.
 """
 from __future__ import annotations
 
@@ -78,7 +89,8 @@ LATE_ROW_RULES = ("refuse", "drop_after_loading_whole_file")
 MAIN_FILE = re.compile(r"CIK(\d{10})\.json")
 OVERFLOW_PAGE = re.compile(r"CIK(\d{10})-submissions-\d{3}\.json")
 COMPRESSED_SUFFIXES = (".gz", ".zip", ".bz2", ".xz", ".zst")
-DROP_REASONS = ("after_development_end", "other_forms", "other_items", "before_release_history_start")
+DROP_REASONS = ("after_development_end", "other_forms", "other_items", "before_release_history_start",
+                "header_invalid_at_fetch")
 SUBMISSION_ARRAYS = ("accessionNumber", "form", "items", "acceptanceDateTime", "reportDate")
 # MUST BE VERIFIED AGAINST REAL FILES: e.g. 2024-01-25T16:05:12.000Z; a nonzero fraction is refused.
 ACCEPTANCE_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0{1,6})?Z")
@@ -108,6 +120,7 @@ class EdgarSettings:
     acceptance_time_basis: str
     rows_after_development_end: str
     maximum_unexplained_offset_share: float
+    maximum_invalid_header_share: float
     contract_sha256: str
     header_dir: Path | None = None
 
@@ -118,6 +131,8 @@ class EdgarSettings:
             raise ValueError(f"rows_after_development_end is an open owner decision and must be one of {', '.join(LATE_ROW_RULES)}")
         if not 0 <= self.maximum_unexplained_offset_share <= 1:
             raise ValueError("maximum_unexplained_offset_share must be a share between 0 and 1")
+        if not 0 <= self.maximum_invalid_header_share <= 1:
+            raise ValueError("maximum_invalid_header_share must be a share between 0 and 1")
         if not self.forms or not all(isinstance(f, str) and f for f in self.forms):
             raise ValueError("forms must be a nonempty list of form types")
         if not self.items or not all(isinstance(i, str) and i for i in self.items):
@@ -141,6 +156,7 @@ def settings_from_contract(contract: dict[str, Any], root: Path, *, header_dir: 
                          development_end=spec.development_end, holdout=holdout,
                          acceptance_time_basis=spec.acceptance_time_basis, rows_after_development_end=spec.late_row_rule,
                          maximum_unexplained_offset_share=spec.max_unexplained_offset_share,
+                         maximum_invalid_header_share=spec.max_invalid_header_share,
                          contract_sha256=trial.contract_hash(contract), header_dir=header_dir)
 
 
@@ -359,8 +375,9 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
                      context: dict[str, Any] | None = None) -> pd.DataFrame:
     """One file's qualifying rows (a contract form listing a contract item) in the runner's schema; rows are dated
     before anything else of theirs is read. The acceptance time comes from the source IR1 names."""
-    context = context if context is not None else dict(hashes=[], offsets=Counter(), classes=Counter())
+    context = context if context is not None else _context()
     scan_dates(cik, columns)
+    context["accessions"].update(str(a) for a in columns["accessionNumber"])
     counts["rows_read"] += len(columns["acceptanceDateTime"])
     written = pd.Series(columns["acceptanceDateTime"], dtype=object).fillna("").astype(str)
     late = _after(written, settings.development_end)
@@ -370,14 +387,20 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
     forms = pd.Series(columns["form"], dtype=object).astype(str)
     chosen = keep & forms.isin(settings.forms)
     counts["dropped_other_forms"] += int((keep & ~chosen).sum())
-    listed = pd.Series(False, index=chosen.index)
-    listed[chosen] = [has_item(columns["items"][i], settings.items) for i in chosen[chosen].index]
+    listed = pd.Series([bool(chosen[i]) and has_item(columns["items"][i], settings.items) for i in chosen.index],
+                       index=chosen.index, dtype=bool)  # items are read only for rows of a contract form
     counts["dropped_other_items"] += int((chosen & ~listed).sum())
     if settings.acceptance_time_basis == "new_york_wall_time":  # no header is needed for a row far before the history
         old = listed & (written.str[:10] < header_first_day(settings.release_history_start))
         counts["dropped_before_release_history_start"] += int(old.sum())
         listed &= ~old
     index = listed[listed].index
+    if settings.acceptance_time_basis == "new_york_wall_time" and context["invalid_headers"]:
+        # A qualifying filing whose header the fetch recorded as invalid has no acceptance time: left out, counted.
+        excluded = [i for i in index if str(columns["accessionNumber"][i]) in context["invalid_headers"]]
+        context["excluded"].extend(dict(accession=str(columns["accessionNumber"][i]), cik=cik) for i in excluded)
+        counts["dropped_header_invalid_at_fetch"] += len(excluded)
+        index = index.difference(pd.Index(excluded), sort=False)
     if not len(index):
         return pd.DataFrame(columns=trial.FILING_COLUMNS)
     if settings.acceptance_time_basis == "utc_instant":
@@ -407,9 +430,16 @@ def parse_submission(cik: str, columns: dict[str, list[Any]], settings: EdgarSet
     return frame[trial.FILING_COLUMNS]
 
 
+def _context(invalid_headers: dict[str, str] | None = None) -> dict[str, Any]:
+    """What one file's parse collects: header hashes, clock tallies, the accessions it holds, and the filings left out
+    because their header was recorded invalid at fetch (``invalid_headers``: accession to CIK)."""
+    return dict(hashes=[], offsets=Counter(), classes=Counter(), accessions=set(), excluded=[],
+                invalid_headers=invalid_headers or {})
+
+
 def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], hashes: list[tuple[str, str]],
                  offsets: Counter[str] | None = None, classes: Counter[str] | None = None,
-                 parsed: list[str] | None = None) -> Iterator[pd.DataFrame]:
+                 parsed: list[str] | None = None, records: dict[str, Any] | None = None) -> Iterator[pd.DataFrame]:
     """Runner-schema filings per company: its main file, then each overflow page it lists, in listed order.
 
     A listed page that is absent stops the parse before any of that company's rows is read, naming the page; a page
@@ -435,8 +465,12 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
             if content is None:
                 hashes.append((path.name, digest(path)))
                 content = json.loads(path.read_text())
-            context: dict[str, Any] = dict(hashes=[], offsets=Counter(), classes=Counter())
+            invalid_headers = (records or {}).get("invalid_headers", {})
+            context = _context({a: c for a, c in invalid_headers.items() if c == cik})
             frame = parse_submission(cik, submission_columns(content, cik), settings, counts, context)
+            if records is not None:
+                records.setdefault("excluded", []).extend(context["excluded"])
+                records.setdefault("accessions", {}).setdefault(cik, set()).update(context["accessions"])
             hashes.extend(context["hashes"])
             if offsets is not None:
                 offsets.update(context["offsets"])
@@ -465,32 +499,54 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
         raise ValueError(f"{len(duplicates)} accession(s) appear twice under one CIK, e.g. {duplicates[0]}")
 
 
-def fetch_records(fetch_dir: Path, mains: set[str]) -> dict[str, list[str]]:
-    """The fetch's records read back: companies never parsed because their main file was not found or invalid, and
-    a refusal when a parsed company (one in ``mains``) has an overflow page or header recorded as invalid."""
+def fetch_records(fetch_dir: Path, mains: set[str], header_dir: Path | None) -> dict[str, Any]:
+    """The fetch's records read back and checked against the files on disk.
+
+    Companies whose main file was not found or invalid were never parsed (``ciks_not_found_at_fetch``,
+    ``ciks_invalid_at_fetch``). Headers recorded invalid for parsed companies (``invalid_headers``, accession to CIK)
+    are left to the parse (``edgar_maximum_invalid_header_share``). An overflow page recorded invalid for a parsed
+    company stops the parse (part of its history would be unknown), and so does any record that disagrees with the
+    files on disk."""
     not_found = json.loads((fetch_dir / NOT_FOUND_RECORD).read_text()) if (fetch_dir / NOT_FOUND_RECORD).is_file() else []
     invalid = json.loads((fetch_dir / INVALID_RECORD).read_text()) if (fetch_dir / INVALID_RECORD).is_file() else []
     if not isinstance(not_found, list) or not isinstance(invalid, list) or not all(isinstance(e, dict) for e in invalid):
         raise ValueError(f"fetch records in {fetch_dir} are not the fetch tool's lists")
     missing_main = sorted({str(int(m.group(1))) for url in not_found if (m := MAIN_URL.fullmatch(str(url)))}, key=int)
-    invalid_main, blocking = set(), []
+    invalid_main: set[str] = set()
+    invalid_headers: dict[str, str] = {}
+    blocking = []
     for entry in invalid:
         url = str(entry.get("url", ""))
         main, page, header = MAIN_URL.fullmatch(url), PAGE_URL.fullmatch(url), HEADER_URL.fullmatch(url)
-        if main is not None:
-            invalid_main.add(str(int(main.group(1))))
-        elif page is not None or header is not None:
-            cik = str(int(cast(re.Match[str], page or header).group(1)))
-            if cik in mains:
-                blocking.append(f"{entry.get('kind', '?')} {header.group(2) if header else url.rsplit('/', 1)[-1]} "
-                                f"(CIK {cik})")
-        else:
+        match = main or page or header
+        if match is None:
             raise ValueError(f"fetch record {INVALID_RECORD} names a URL the fetch tool never builds: {url}")
+        cik = str(int(match.group(1)))
+        kind = "submissions" if main else "overflow_pages" if page else "headers"
+        if entry.get("kind") != kind or str(entry.get("cik", cik)) != cik:
+            raise ValueError(f"fetch record {INVALID_RECORD} disagrees with its URL (kind {entry.get('kind')!r}, CIK "
+                             f"{entry.get('cik')!r}): {url}")
+        if main is not None:
+            if cik in mains:
+                raise ValueError(f"{INVALID_RECORD} records the submissions of CIK {cik} as invalid, yet its main file is "
+                                 "on disk; the records and the files disagree")
+            invalid_main.add(cik)
+        elif page is not None and cik in mains:
+            blocking.append(f"overflow_pages {url.rsplit('/', 1)[-1]} (CIK {cik})")
+        elif header is not None and cik in mains:
+            accession = header.group(2)
+            if str(entry.get("accession", accession)) != accession:
+                raise ValueError(f"fetch record {INVALID_RECORD} disagrees with its URL (accession {entry.get('accession')!r}): {url}")
+            if header_dir is not None and (header_dir / header_file_name(accession)).exists():
+                raise ValueError(f"{INVALID_RECORD} records the header of accession {accession} (CIK {cik}) as invalid, yet "
+                                 "a header file for it is on disk; the records and the files disagree")
+            invalid_headers[accession] = cik
     if blocking:
-        raise ValueError(f"{len(blocking)} overflow page(s) or header(s) of parsed companies failed their content check at "
-                         f"fetch, e.g. {blocking[0]}; their history would be incomplete: rerun the fetch with "
-                         "--retry-invalid before parsing")
-    return dict(ciks_not_found_at_fetch=missing_main, ciks_invalid_at_fetch=sorted(invalid_main, key=int))
+        raise ValueError(f"{len(blocking)} overflow page(s) of parsed companies failed their content check at fetch, e.g. "
+                         f"{blocking[0]}; part of their history would be unknown: rerun the fetch with --retry-invalid "
+                         "before parsing")
+    return dict(ciks_not_found_at_fetch=missing_main, ciks_invalid_at_fetch=sorted(invalid_main, key=int),
+                invalid_headers=invalid_headers)
 
 
 def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, root: Path = REPOSITORY_ROOT,
@@ -506,8 +562,8 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         if not headers.is_dir() or headers == source:
             raise ValueError(f"EDGAR header directory must exist and differ from the submissions directory: {headers}")
     mains, _ = submission_files(source)
-    records = fetch_records(fetch_dir.resolve(), set(mains)) if fetch_dir is not None else dict(
-        ciks_not_found_at_fetch=[], ciks_invalid_at_fetch=[])
+    records: dict[str, Any] = (fetch_records(fetch_dir.resolve(), set(mains), settings.header_dir) if fetch_dir is not None
+                               else dict(ciks_not_found_at_fetch=[], ciks_invalid_at_fetch=[], invalid_headers={}))
     out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     hashes: list[tuple[str, str]] = []
@@ -520,13 +576,27 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
     try:
         with partial.open("w") as stream:
             stream.write(",".join(trial.FILING_COLUMNS) + "\n")
-            for frame in iter_filings(source, settings, counts, hashes, offsets, classes, parsed):
+            for frame in iter_filings(source, settings, counts, hashes, offsets, classes, parsed, records):
                 counts["rows_written"] += len(frame)
                 frame.to_csv(stream, header=False, index=False)
         dropped = {reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}
         if counts["rows_read"] != counts["rows_written"] + sum(dropped.values()):
             raise ValueError(f"EDGAR row accounting does not balance: read {counts['rows_read']}, wrote "
                              f"{counts['rows_written']}, dropped {dropped}")
+        excluded = records.get("excluded", [])
+        needed = {e["accession"] for e in excluded}
+        for accession, cik in sorted(records["invalid_headers"].items()):
+            if accession not in records.get("accessions", {}).get(cik, set()):
+                raise ValueError(f"{INVALID_RECORD} records the header of accession {accession} (CIK {cik}) as invalid, but "
+                                 "no submissions file of that company lists the accession; the records and the files "
+                                 "disagree")
+        not_needed = len(set(records["invalid_headers"]) - needed)
+        qualifying = counts["rows_written"] + len(excluded)
+        invalid_share = len(excluded) / qualifying if qualifying else 0.0
+        if invalid_share > settings.maximum_invalid_header_share:
+            raise ValueError(f"{len(excluded)} of {qualifying} qualifying filings ({invalid_share:.5f}) have a header the "
+                             f"fetch recorded as invalid, above edgar_maximum_invalid_header_share "
+                             f"{settings.maximum_invalid_header_share}; e.g. {excluded[0]['accession']} (CIK {excluded[0]['cik']})")
         unexplained = unexplained_offset_share(classes)
         if settings.acceptance_time_basis == "new_york_wall_time" and unexplained > settings.maximum_unexplained_offset_share:
             raise ValueError(f"{unexplained:.4f} of the filings' JSON times differ from their header times by neither 0 nor "
@@ -545,7 +615,8 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         declarations={"filings": dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")},
         readings=dict(edgar_acceptance_time_basis=settings.acceptance_time_basis,
                       edgar_rows_after_development_end=settings.rows_after_development_end,
-                      edgar_maximum_unexplained_offset_share=settings.maximum_unexplained_offset_share),
+                      edgar_maximum_unexplained_offset_share=settings.maximum_unexplained_offset_share,
+                      edgar_maximum_invalid_header_share=settings.maximum_invalid_header_share),
         details=dict(source_format="sec_edgar_submissions_json",
                      acceptance_time_source=ACCEPTANCE_SOURCES[settings.acceptance_time_basis], files=len(hashes),
                      files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(), forms=list(settings.forms),
@@ -557,7 +628,13 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                      json_clock_classes=dict(sorted(classes.items())),
                      unexplained_offset_share=unexplained_offset_share(classes),
                      parsed_ciks=len(parsed), parsed_ciks_file=ciks_file.name, parsed_ciks_sha256=digest(ciks_file),
-                     fetch_records_read=fetch_dir is not None, **records))
+                     fetch_records_read=fetch_dir is not None,
+                     ciks_not_found_at_fetch=records["ciks_not_found_at_fetch"],
+                     ciks_invalid_at_fetch=records["ciks_invalid_at_fetch"],
+                     qualifying_filings_excluded_invalid_header=len(excluded),
+                     qualifying_filings_excluded_invalid_header_share=invalid_share,
+                     excluded_invalid_header_filings=sorted(excluded, key=lambda e: e["accession"]),
+                     invalid_headers_not_needed=not_needed))
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 
