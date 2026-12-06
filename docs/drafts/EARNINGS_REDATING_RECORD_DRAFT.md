@@ -114,11 +114,11 @@ Details:
   company releases on day D in the last sessions of a month, its 8-K is accepted one
   to four business days later in the next month, and an entry falls in that gap;
   R = D lies inside that month's ranking window while the filing is not yet visible
-  at entry. At least 2 of the 131 are of this kind with filings that met the
-  deadline (each accepted on its deadline day), so they stay flagged, other things
-  equal; the changed release history can move other events in either direction.
-  With the registered ceiling of 0 the audit is expected to block again on this
-  check unless the owner decides otherwise (decision sheet, item (d)).
+  at entry. Before the dry run, 2 of the 131 were found to be of this kind with
+  filings that met the deadline (each accepted on its deadline day). The scratch dry
+  run (section 5) counted **3** such events under the corrected rule (131 under the
+  registered rule). With the registered ceiling of 0 the audit blocks on this check
+  unless the owner decides otherwise (decision sheet, item (d)).
 
 ## 4. Draft withdrawal note for `earnings_announcement_trial_20261206`
 
@@ -165,9 +165,32 @@ computed. The re-registration record should say so. From the filing dates alone:
   0.122, 0.113, 0.107 (2014), 0.108 (2015), 0.085, 0.065, 0.071, 0.078, 0.093 (2020),
   0.079, 0.075, 0.082, 0.073, 0.070 (2025).
 
-**Scratch dates-only dry run of the support audit under the draft contract:**
-`[TO BE ADDED: result of the scratch dry run, its date, what it read and what it did
-not read]`
+**Scratch dates-only dry run of the support audit under the draft contract**
+(2026-12-06, about 21:07–21:32 UTC, run by the orchestrating session with the runner
+of this branch; the runner code is identical in both draft commits):
+
+- *How:* the draft contract was copied outside every checkout with campaign_id
+  `earnings_announcement_trial_scratch_never_used`; the four parsers were re-run
+  under that contract's hash into a scratch folder; the audit's own functions
+  (`load_dates_panel`, `build_universe`, `schedule_events`, `support_summary`) were
+  called directly. No ledger was created, no campaign was registered, and nothing
+  was written to any `artifacts/` folder.
+- *Read:* filing dates and times, the securities master, and as-traded close and
+  volume (for the universe ranking and for existence only). *Not read:* adjusted
+  prices for any return; no return or outcome statistic was computed.
+- *Result:* status `blocked_sampling_support`, on two checks:
+  - `acceptance_lag_share_above_maximum`: 0.1138 against 0.10 (11,479 of 100,850);
+  - `own_release_inside_ranking_window`: 3 against 0 (131 under the registered rule).
+- *Passing:* supported years 20; scoring sessions 5,221; eligible events 36,134
+  (entered 36,161); capture-band share 0.906 (0.891 under the registered rule);
+  within-one-session share 0.590 (0.579); median universe 500; resolved-CIK share
+  0.9963; expected-window hour share 0.4295; implausible-window hour share 0.0394;
+  universe member-months never parsed or not found at fetch 0; filings beyond the
+  deadline 0.0187 (1,887; 1,446 with a month-end period of report; reported only).
+
+**The owner decides (a) and (d) knowing these two numbers (0.1138 and 3), that is,
+after seeing them.** The re-registration record must say so. No other threshold is
+proposed for change.
 
 ## 6. After the owner's word (not before)
 

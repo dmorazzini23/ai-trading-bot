@@ -16,7 +16,10 @@ rule.
 11,479 / 100,850 = 0.1138. By acceptance year: 0.207 (2004, from August 23),
 0.200 (2005), 0.180, 0.175, 0.166, 0.141 (2009), 0.118, 0.123, 0.122, 0.113, 0.107
 (2014), 0.108 (2015), then 0.085, 0.065, 0.071, 0.078, 0.093 (2020), 0.079, 0.075,
-0.082, 0.073 and 0.070 (2025). The draft keeps 0.10.
+0.082, 0.073 and 0.070 (2025). The draft keeps 0.10. The scratch dry run of the
+support audit under the draft contract (2026-12-06, dates only; record, section 5)
+blocked on this check at 0.1138; every other check passed except (d). You decide
+this item after seeing that number; no other threshold is proposed for change.
 
 **What the ceiling protects:** a filing dated from its period of report has no
 known time of day, so its release session R is taken as the first session on or
@@ -116,11 +119,10 @@ EDGAR accepts it. A company can publish its results (often by newswire) on day D
 late in a month while the Form 8-K is accepted one to four business days later,
 early in the next month. If an entry falls in that gap, the bot cannot see the
 release at entry; the filing is dated R = D, which lies inside the new month's
-ranking window. At least 2 of the 131 flagged events are of this kind with filings
-that met the deadline, so they stay flagged under the corrected rule, other things
-equal; the changed release history can also move other events in either direction.
-With a ceiling of 0 the audit is expected to block again on this check unless the
-owner decides otherwise.
+ranking window. The scratch dry run of the support audit under the draft contract
+(2026-12-06, dates only; record, section 5) counted **3** such events, against 131
+under the registered rule, and blocked on this check. With a ceiling of 0 the audit
+blocks unless you decide otherwise; you decide this item after seeing that number.
 
 **Options:**
 
