@@ -1448,3 +1448,46 @@ def test_a_co_registrant_accession_with_an_invalid_header_is_left_out_under_both
                                                           dict(accession="0000000001-16-000001", cik="2002")]
     with pytest.raises(ValueError, match=r"1 of 2 qualifying filings \(0.50000\)"):  # the share uses distinct accessions
         edgar.write_filings(source, tmp_path / "out2", _header_settings(headers, 0.49), fetch_dir=fetch_dir)
+
+
+# --- the registered contract (December 6, 2026) ---------------------------------------------------------
+
+REGISTERED = REPO / "config/earnings_announcement_trial_campaign.json"
+CAMPAIGN_ID = "earnings_announcement_trial_20261206"
+
+
+def _leaves(payload, prefix=""):
+    out = {}
+    for key, value in payload.items():
+        path = f"{prefix}.{key}" if prefix else key
+        out.update(_leaves(value, path) if isinstance(value, dict) else {path: value})
+    return out
+
+
+def test_the_registered_contract_is_the_draft_with_only_registration_fields_changed(tmp_path):
+    registered, draft = json.loads(REGISTERED.read_text()), json.loads(DRAFT.read_text())
+    assert registered["status"] == "registered" and registered["campaign_id"] == CAMPAIGN_ID
+    assert "draft_notice" not in registered and registered["authorization"]
+    assert registered["promotion_authority"] is False and registered["runtime_authority"] is False
+    acceptance = registered["owner_decisions"]["registration_acceptance"]
+    assert acceptance["date"] == "2026-12-06" and len(acceptance["accepted_points"]) == 8
+    assert "to be shown" not in json.dumps(registered) and "accepted by the owner at registration on 2026-12-06" in json.dumps(registered)
+    old, new = _leaves(draft), _leaves(registered)
+    changed = {path for path in set(old) | set(new) if old.get(path) != new.get(path)}
+    allowed = {"campaign_id", "status", "draft_notice", "authorization", "input_readings.note", "securities_master.note"}
+    assert changed - allowed == {path for path in changed if path.startswith("owner_decisions.registration_acceptance.")}
+    # No rule, parameter, threshold, cost or seed differs from the draft.
+    spec, draft_spec = trial.contract_spec(registered), trial.contract_spec(draft | {"campaign_id": CAMPAIGN_ID})
+    assert spec == draft_spec
+    reset = json.loads(POLICY.read_text())
+    assert CAMPAIGN_ID in reset["registered_trials"]
+    entry = next(a for a in reset["amendments"] if a["campaign_id"] == CAMPAIGN_ID)
+    assert entry["contract"] == "config/earnings_announcement_trial_campaign.json" and (REPO / entry["record"]).is_file()
+    assert entry["ledger"] == f"artifacts/{CAMPAIGN_ID}/campaign_state.json" and entry["date"] == "2026-12-06"
+    trial.check_contract_holdout(registered, HOLDOUT)
+    _policy(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "config/registered.json").write_text(REGISTERED.read_text())
+    result = trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/registered.json"),
+                       output_dir=tmp_path / "artifacts/out")
+    assert result["status"] == "contract_valid" and result["registered"] is True and result["campaign_id"] == CAMPAIGN_ID

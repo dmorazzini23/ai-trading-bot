@@ -1,3 +1,5 @@
+> **Registered:** the registered contract is `config/earnings_announcement_trial_campaign.json` (`earnings_announcement_trial_20261206`, December 6, 2026); this draft is kept as history.
+
 # DRAFT — NOT REGISTERED — decision sheet only; it authorizes nothing.
 
 # Earnings trial: owner decision sheet
