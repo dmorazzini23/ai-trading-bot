@@ -1432,3 +1432,90 @@ def test_a_co_registrant_release_never_yields_two_events_for_one_security(tmp_pa
     spans = sorted(zip(entered.entry_index.astype(int), entered.effective_exit_index.astype(int)))
     assert all(later[0] > earlier[1] for earlier, later in zip(spans, spans[1:]))  # never held twice at once
     assert (events.status == "security_already_held").sum() > 0
+
+
+# --- the acceptance-lag rule bounded by the Form 8-K filing deadline (draft, 2026-12) --------------------
+
+REGISTERED_CONTRACT = REPO / "config/earnings_announcement_trial_campaign.json"
+
+
+def _lag_filing(cik, period, accepted):
+    stamp = pd.Timestamp(accepted, tz=NY)
+    return dict(accession=f"L{cik}-{accepted[:10]}", cik=cik, form="8-K", items="2.02", accepted_at=stamp,
+                period_of_report=period)
+
+
+def test_the_filing_deadline_is_the_fourth_federal_business_day_after_the_report_date():
+    assert trial.filing_deadline(date(2016, 10, 3)) == date(2016, 10, 7)  # Monday: Friday
+    assert trial.filing_deadline(date(2016, 10, 15)) == date(2016, 10, 20)  # Saturday: counted from Monday
+    assert trial.filing_deadline(date(2016, 10, 7)) == date(2016, 10, 14)  # over Columbus Day
+    assert trial.filing_deadline(date(2016, 10, 8)) == date(2016, 10, 14)  # Saturday before Columbus Day
+    assert trial.filing_deadline(date(2016, 12, 22)) == date(2016, 12, 29)  # over the observed Christmas holiday
+
+
+def test_the_report_date_dates_a_release_only_within_the_filing_deadline():
+    new = trial.contract_spec(contract(release_session_rule__acceptance_lag_rule=trial.LAG_RULE_WITHIN_DEADLINE))
+    rows = pd.DataFrame([
+        _lag_filing("2001", "2016-10-03", "2016-10-07 07:30"),  # 4 business days: within
+        _lag_filing("2002", "2016-10-03", "2016-10-11 07:30"),  # 5 (Columbus Day skipped): beyond
+        _lag_filing("2003", "2016-10-07", "2016-10-14 16:30"),  # 4 across the holiday: within
+        _lag_filing("2004", "2016-10-07", "2016-10-17 16:30"),  # 5 across the holiday: beyond
+        _lag_filing("2005", "2016-10-15", "2016-10-20 07:30"),  # report date on a Saturday: within
+        _lag_filing("2006", "2016-10-15", "2016-10-21 07:30"),  # beyond
+        _lag_filing("2007", "2016-09-30", "2016-10-20 07:30"),  # a month-end period: beyond
+        _lag_filing("2008", "2016-10-20", "2016-10-20 07:30"),  # no lag
+    ])
+    filings, counts = trial.build_filings(rows, CAL, new)
+    session = {cik: int(f.release[0]) for cik, f in filings.items()}
+    on = CAL.on_or_after
+    assert session["2001"] == on(date(2016, 10, 3)) and session["2003"] == on(date(2016, 10, 7))
+    assert session["2005"] == on(date(2016, 10, 17))  # the first session on or after the Saturday
+    assert session["2002"] == on(date(2016, 10, 11))  # before-open acceptance: that session's close
+    assert session["2004"] == on(date(2016, 10, 18))  # after-close acceptance: the next session's close
+    assert session["2006"] == on(date(2016, 10, 21)) and session["2007"] == on(date(2016, 10, 20))
+    assert counts["acceptance_lag_filings"] == 3  # the filings beyond the deadline are not lag filings
+    assert counts["acceptance_beyond_filing_deadline_filings"] == 4
+    assert counts["acceptance_beyond_filing_deadline_month_end_report_dates"] == 1
+    old_filings, old_counts = trial.build_filings(rows, CAL, SPEC)  # the registered rule: the report date, always
+    assert {cik: int(f.release[0]) for cik, f in old_filings.items() if cik != "2008"} == {
+        "2001": on(date(2016, 10, 3)), "2002": on(date(2016, 10, 3)), "2003": on(date(2016, 10, 7)),
+        "2004": on(date(2016, 10, 7)), "2005": on(date(2016, 10, 17)), "2006": on(date(2016, 10, 17)),
+        "2007": on(date(2016, 9, 30))}
+    assert old_counts["acceptance_lag_filings"] == 7
+    assert not any(key.startswith("acceptance_beyond") for key in old_counts)  # the registered output is unchanged
+
+
+def test_a_co_registrant_filing_beyond_the_deadline_is_dated_alike_and_counted_per_cik():
+    new = trial.contract_spec(contract(release_session_rule__acceptance_lag_rule=trial.LAG_RULE_WITHIN_DEADLINE))
+    row = _lag_filing("2001", "2016-09-30", "2016-10-20 07:30")
+    rows = pd.DataFrame([row, dict(row, cik="2002")])
+    filings, counts = trial.build_filings(rows, CAL, new)
+    assert int(filings["2001"].release[0]) == int(filings["2002"].release[0]) == CAL.on_or_after(date(2016, 10, 20))
+    assert counts["acceptance_beyond_filing_deadline_filings"] == 2  # filing counts count a co-registrant row per CIK
+
+
+def test_the_support_audit_reports_filings_beyond_the_deadline_only_under_the_new_rule(tmp_path):
+    frames = inputs()
+    late = dict(accession="LATE-1", cik="1000", form="8-K", items="2.02",
+                accepted_at=datetime(2017, 3, 1, 7, 30, tzinfo=NY).isoformat(), period_of_report="2017-01-31")
+    frames["filings"] = pd.concat([frames["filings"], pd.DataFrame([late])], ignore_index=True)
+    payload = contract(release_session_rule__acceptance_lag_rule=trial.LAG_RULE_WITHIN_DEADLINE)
+    events, panel, universe = schedule(frames, payload, tmp_path=tmp_path / "new")
+    summary = trial.support_summary(panel, universe, events, trial.contract_spec(payload))
+    assert summary["acceptance_lag_rule"] == trial.LAG_RULE_WITHIN_DEADLINE
+    assert summary["filing_counts"]["acceptance_beyond_filing_deadline_filings"] >= 1
+    assert summary["filing_counts"]["acceptance_beyond_filing_deadline_month_end_report_dates"] >= 1
+    beyond = summary["filing_counts"]["acceptance_beyond_filing_deadline_filings"]
+    assert summary["acceptance_beyond_filing_deadline_share"] == beyond / summary["filing_counts"]["qualifying_filings"]
+    events, panel, universe = schedule(frames, tmp_path=tmp_path / "old")
+    old = trial.support_summary(panel, universe, events, SPEC)
+    assert "acceptance_lag_rule" not in old and "acceptance_beyond_filing_deadline_share" not in old
+    assert old["filing_counts"]["acceptance_lag_filings"] == summary["filing_counts"]["acceptance_lag_filings"] + beyond
+
+
+def test_the_registered_contract_keeps_its_dating_rule_and_still_validates():
+    registered = json.loads(REGISTERED_CONTRACT.read_text())
+    assert registered["release_session_rule"]["acceptance_lag_rule"] == trial.LAG_RULE_ALWAYS
+    spec = trial.contract_spec(registered)
+    assert spec.lag_rule == trial.LAG_RULE_ALWAYS and registered["status"] == "registered"
+    trial.check_contract_holdout(registered, POLICY_HOLDOUT)

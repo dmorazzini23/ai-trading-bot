@@ -1491,3 +1491,26 @@ def test_the_registered_contract_is_the_draft_with_only_registration_fields_chan
     result = trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/registered.json"),
                        output_dir=tmp_path / "artifacts/out")
     assert result["status"] == "contract_valid" and result["registered"] is True and result["campaign_id"] == CAMPAIGN_ID
+
+
+# --- the draft re-dated contract (not registered) ---------------------------------------------------------
+
+REDATING_DRAFT = REPO / "docs/drafts/EARNINGS_REDATING_CONTRACT_DRAFT.json"
+
+
+def test_the_redating_draft_differs_from_the_registered_contract_only_in_the_dating_rule():
+    draft, registered = json.loads(REDATING_DRAFT.read_text()), json.loads(REGISTERED.read_text())
+    assert draft["status"] == "draft_not_registered" and draft["campaign_id"] is None and "NOT REGISTERED" in draft["draft_notice"]
+    assert draft["supersedes"]["campaign_id"] == CAMPAIGN_ID and "authorization" not in draft
+    assert draft["release_session_rule"]["acceptance_lag_rule"] == trial.LAG_RULE_WITHIN_DEADLINE
+    old, new = _leaves(registered), _leaves(draft)
+    changed = {path for path in set(old) | set(new) if old.get(path) != new.get(path)}
+    allowed = {"campaign_id", "status", "draft_notice", "authorization", "release_session_rule.acceptance_lag_rule"}
+    assert {p for p in changed - allowed if not p.startswith(("supersedes.", "owner_decisions.registration_acceptance."))} == set()
+    with pytest.raises(trial.ContractFieldMissing, match="campaign_id"):  # the draft cannot be audited as it is
+        trial.contract_spec(draft)
+    spec = trial.contract_spec(draft | {"campaign_id": "earnings_announcement_trial_redating_test"})
+    registered_spec = trial.contract_spec(registered)
+    assert spec.lag_rule == trial.LAG_RULE_WITHIN_DEADLINE and registered_spec.lag_rule == trial.LAG_RULE_ALWAYS
+    assert dataclasses.replace(spec, lag_rule=trial.LAG_RULE_ALWAYS) == registered_spec  # nothing else differs
+    assert spec.max_lag_share == registered_spec.max_lag_share == 0.10  # the ceiling is the owner's open decision

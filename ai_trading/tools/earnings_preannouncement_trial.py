@@ -172,6 +172,13 @@ MASTER_LIMITATIONS = {
         "no qualifying filing in the prior 400 days)."),
 }
 LATE_ACCEPTANCE_RULE = "after_17_30_next_federal_business_day_06_00"
+# The acceptance-lag rule: when a filing's period of report precedes its New York acceptance date, the release day is
+# the period of report, either always (the registered rule) or only when the filing was accepted within the Form 8-K
+# filing deadline (General Instruction B.1: four business days after the event; an event on a Saturday, Sunday or
+# holiday starts the count on the next business day). A filing accepted later is dated from its acceptance time.
+LAG_RULE_ALWAYS = "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it"
+LAG_RULE_WITHIN_DEADLINE = "period_of_report_within_four_federal_business_days_else_acceptance_time"
+FILING_DEADLINE_BUSINESS_DAYS = 4
 LATE_ACCEPTANCE_LIMITATION = (
     "Filings accepted after 17:30 New York time, or on a day that is not a federal business day, are treated as "
     "public at 06:00 New York time on the next federal business day (owner-delegated reading, December 5, 2026; "
@@ -246,7 +253,11 @@ FIELDS: dict[str, tuple[str, str]] = {
               "any filing outside, or at midnight, is refused"),
     "release_session_rule.close_time_basis": (
         "A9", "on an early close, whether 'the 16:00 close' means the actual close or 16:00"),
-    "release_session_rule.acceptance_lag_rule": ("draft", "period of report before the acceptance date: first session on or after it"),
+    "release_session_rule.acceptance_lag_rule": (
+        "draft", f"period of report before the acceptance date: first session on or after it ({LAG_RULE_ALWAYS}); or "
+                 f"only when the filing was accepted within the Form 8-K filing deadline of four federal business days "
+                 f"after the report date, and otherwise from the acceptance time like a filing with no lag "
+                 f"({LAG_RULE_WITHIN_DEADLINE})"),
     "release_session_rule.late_acceptance_visibility": (
         "DR", f"when a filing becomes public: acceptance_time, or {LATE_ACCEPTANCE_RULE} (accepted after 17:30 New York "
               "time or on a non-business day: public at 06:00 on the next federal business day; it can only delay)"),
@@ -412,7 +423,7 @@ CHOICES: dict[str, tuple[str, ...]] = {
     "event_source.dedupe_anchor": ("last_kept_release", "last_any_filing"),
     "event_source.dedupe_boundary": ("ignore_if_fewer_days_than_dedupe_days", "ignore_if_at_most_dedupe_days"),
     "release_session_rule.close_time_basis": ("actual_session_close", "fixed_16_00"),
-    "release_session_rule.acceptance_lag_rule": ("period_of_report_before_acceptance_date_uses_first_session_on_or_after_it",),
+    "release_session_rule.acceptance_lag_rule": (LAG_RULE_ALWAYS, LAG_RULE_WITHIN_DEADLINE),
     "release_session_rule.late_acceptance_visibility": ("acceptance_time", LATE_ACCEPTANCE_RULE),
     "securities_master.basis": (POINT_IN_TIME, DATED_EXISTENCE),
     "prediction_rule.fractional_median_gap": ("ceil", "floor", "round_half_up"),
@@ -640,6 +651,7 @@ class EarningsSpec:
     max_invalid_headers_per_cik: int
     co_registrant_filings: str
     late_visibility: str
+    lag_rule: str
     master_basis: str
     sep_columns: tuple[tuple[str, str], ...]
     volume_rebuild: str
@@ -838,6 +850,7 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         max_invalid_headers_per_cik=i("input_readings.edgar_maximum_invalid_headers_per_cik", 0),
         co_registrant_filings=c("input_readings.edgar_co_registrant_filings"),
         late_visibility=c("release_session_rule.late_acceptance_visibility"), master_basis=c("securities_master.basis"),
+        lag_rule=c("release_session_rule.acceptance_lag_rule"),
         sep_columns=tuple(sorted(expected_columns.items())), volume_rebuild=c("input_readings.as_traded_volume_rebuild"))
 
 
@@ -1141,6 +1154,15 @@ def next_federal_business_day(day: date) -> date:
     return following
 
 
+def filing_deadline(event_day: date) -> date:
+    """The last day a Form 8-K for an event on ``event_day`` is due: the fourth federal business day after it, the
+    count starting on the next business day (General Instruction B.1)."""
+    day = event_day
+    for _ in range(FILING_DEADLINE_BUSINESS_DAYS):
+        day = next_federal_business_day(day)
+    return day
+
+
 def public_time(stamp: datetime, spec: EarningsSpec) -> datetime:
     """When a filing counts as public. Under the late-acceptance rule a filing accepted after 17:30 New York time, or
     on a day that is not a federal business day, becomes public at 06:00 New York time on the next federal business
@@ -1159,7 +1181,10 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
 
     The release session R is the first session whose close is strictly after the acceptance (the draft:
     'the first session whose 16:00 close is after the acceptance time'), so a filing accepted at exactly
-    16:00:00 belongs to the next session; the acceptance-lag rule compares New York dates. Both the visible session
+    16:00:00 belongs to the next session; the acceptance-lag rule compares New York dates. Under
+    ``LAG_RULE_WITHIN_DEADLINE`` a filing whose period of report precedes its acceptance date by more than the filing
+    deadline (``filing_deadline``) is dated from its acceptance time instead; such filings are counted, with those whose
+    period of report is a calendar month end, and are not counted as acceptance-lag filings. Both the visible session
     and R use the time the filing became public (``public_time``), which is its acceptance unless the contract's
     late-acceptance rule delays it; the delayed filings, and those whose visible session or R moved, are counted.
     """
@@ -1170,6 +1195,7 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
                    else [datetime.combine(d, time(16, 0), NEW_YORK) for d in calendar.dates])
     result: dict[str, CikFilings] = {}
     lagged = 0
+    beyond: Counter[str] = Counter()
     delayed: Counter[str] = Counter()
     hours: Counter[int] = Counter()
     for cik, part in chosen.groupby("cik", sort=True):
@@ -1185,7 +1211,13 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
                 delayed["late_acceptance_visible_session_moved"] += int(visible[-1] != side(decisions, stamp))
             local = stamp.astimezone(NEW_YORK)
             hours[local.hour] += 1
-            if period < local.date():  # acceptance-lag rule: the time of day is unknown, the event date is not
+            late_filed = (spec.lag_rule == LAG_RULE_WITHIN_DEADLINE and period < local.date()
+                          and local.date() > filing_deadline(period))
+            if late_filed:  # filed after the deadline: the report date is not the release day, so the acceptance dates it
+                beyond["acceptance_beyond_filing_deadline_filings"] += 1
+                beyond["acceptance_beyond_filing_deadline_month_end_report_dates"] += int(
+                    (period + timedelta(days=1)).month != period.month)
+            if period < local.date() and not late_filed:  # acceptance-lag rule: time of day unknown, event date known
                 lagged += 1
                 index = calendar.on_or_after(period)
             else:
@@ -1197,8 +1229,11 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
         result[str(cik)] = CikFilings(accession=tuple(part.accession.astype(str)), accepted=tuple(accepted),
                                       period=tuple(periods), visible=np.asarray(visible, dtype=int),
                                       release=np.asarray(release, dtype=int), kept=tuple(_keep_releases(accepted, spec)))
+    lag_counts = {} if spec.lag_rule == LAG_RULE_ALWAYS else {  # the registered rule's output is unchanged
+        key: beyond[key] for key in ("acceptance_beyond_filing_deadline_filings",
+                                     "acceptance_beyond_filing_deadline_month_end_report_dates")}
     return result, dict(qualifying_filings=len(chosen), acceptance_lag_filings=lagged, ciks_with_filings=len(result),
-                        late_acceptance_visibility=spec.late_visibility,
+                        **lag_counts, late_acceptance_visibility=spec.late_visibility,
                         **{key: delayed[key] for key in ("late_acceptance_filings_delayed",
                                                          "late_acceptance_visible_session_moved",
                                                          "late_acceptance_release_session_moved")},
@@ -1600,6 +1635,10 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         supported_years=supported, median_universe_size=median_size, minimum_universe_size=min(sizes) if sizes else 0,
         capture_band_share=capture, within_one_session_share=within_one, capture_band_basis=spec.capture_basis,
         acceptance_lag_share=lag_share, events_with_own_release_in_ranking_window=own,
+        **({} if spec.lag_rule == LAG_RULE_ALWAYS else dict(  # reported only, no threshold
+            acceptance_lag_rule=spec.lag_rule,
+            acceptance_beyond_filing_deadline_share=(counts["acceptance_beyond_filing_deadline_filings"]
+                                                     / counts["qualifying_filings"] if counts["qualifying_filings"] else 0.0))),
         universe_member_months=members, resolved_cik_share=resolved_share,
         universe_member_months_without_qualifying_filing_in_prior_400_days=no_recent_filing,
         edgar_coverage_counted=panel.parsed_ciks is not None,
