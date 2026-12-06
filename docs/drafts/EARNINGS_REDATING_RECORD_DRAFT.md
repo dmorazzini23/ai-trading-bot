@@ -30,13 +30,12 @@ the recorded release fell inside the universe-ranking window, 1 to 61 sessions
 before the entry, although the real filing came after the entry.
 
 The gap between the period of report and the acceptance date shows the break.
-Of the 13,366 qualifying filings (of 100,850) whose period of report precedes the
-acceptance date, counted in business days with federal holidays excluded: 425 had
-a report date on a weekend or holiday and 0 business days of lag; 6,596 had 1;
-2,013 had 2; 1,375 had 3; 1,080 had 4; then 47 had 5, 16 had 6, 23 had 7, and about
-1,790 had more. Report dates on a calendar month end are 3–8% of the filings with
-1 to 4 business days of lag, 66% of those with 8 to 10, and 80% of those with 11 or
-more. The break sits at the Form 8-K filing deadline.
+13,366 of the 100,850 qualifying filings have a period of report earlier than the
+New York acceptance date (the gap histogram is in section 5). Report dates on a
+calendar month end are a few percent of the filings accepted within four business
+days, about two thirds of those accepted 8 to 10 business days later and about four
+fifths of those accepted 11 or more later. The break sits at the Form 8-K filing
+deadline.
 
 ## 2. The filing deadline
 
@@ -86,18 +85,40 @@ Details:
   2026-12-06 inputs: 1,887 filings (0.0187), 1,446 with a month-end period of
   report. The reviewer and the owner may disagree with this treatment; see the
   decision sheet.
-- The zero rule for events whose own release falls inside their ranking window
-  stays as it is.
+- The draft keeps the zero rule for events whose own release falls inside their
+  ranking window; whether it stays is an open owner decision (decision sheet, item
+  (d)).
 - The registered rule keeps its value and behaves exactly as before; the runner
   accepts both values and the registered contract still loads and validates.
 
-What the corrected rule does not fix: the acceptance-lag share on the same inputs
-is 11,479 / 100,850 = 0.1138, still above the registered ceiling of 0.10 (by
-acceptance year about 0.20 in 2005, falling to about 0.107 in 2014 and between
-0.065 and 0.093 from 2016 on). The draft contract keeps 0.10; the decision sheet
-sets out the options. Whether the 131 own-release events disappear under the
-corrected rule is expected from the diagnosis but can only be confirmed by a new
-dates-only support audit.
+### Limits of the dating that the corrected rule keeps
+
+- **EDGAR-only dating.** For the 11,479 filings dated by their period of report, the
+  release was public (often by newswire) one to four business days before EDGAR
+  shows it. The trial sees a release only when EDGAR accepts it, so an entry can fall
+  after the real release, and that trade then holds through a release that has
+  already happened. This is not look-ahead (using the report date for decisions
+  would be), but it is a real limit of the hypothesis's dating, written down here
+  for the first time.
+- **After-close releases.** "The first session on or after the report date" is one
+  session early when the release came after that day's close. That is acceptable
+  for the release history and cautious for the own-release check (it can only add
+  flagged events).
+
+### What the corrected rule does not fix
+
+- **The acceptance-lag share** on the same inputs is 11,479 / 100,850 = 0.1138,
+  still above the registered ceiling of 0.10 (by acceptance year in section 5).
+  The draft contract keeps 0.10; the decision sheet sets out the options.
+- **The own-release check.** Not all 131 flagged events go away. The mechanism: a
+  company releases on day D in the last sessions of a month, its 8-K is accepted one
+  to four business days later in the next month, and an entry falls in that gap;
+  R = D lies inside that month's ranking window while the filing is not yet visible
+  at entry. At least 2 of the 131 are of this kind with filings that met the
+  deadline (each accepted on its deadline day), so they stay flagged, other things
+  equal; the changed release history can move other events in either direction.
+  With the registered ceiling of 0 the audit is expected to block again on this
+  check unless the owner decides otherwise (decision sheet, item (d)).
 
 ## 4. Draft withdrawal note for `earnings_announcement_trial_20261206`
 
@@ -125,7 +146,28 @@ The withdrawn ledger is kept as evidence. The new contract carries the same
 Before this draft, for `earnings_announcement_trial_20261206`: the parsers' outputs,
 the blocked dates-only support audit and a dates-only reading of `filings.csv`.
 No adjusted close was read for the audit and no return or other outcome was
-computed. The re-registration record should say so.
+computed. The re-registration record should say so. From the filing dates alone:
+
+- **Gap histogram.** 13,366 qualifying filings have a period of report earlier than
+  the New York acceptance date. Counted as in the corrected rule (federal business
+  days after the report date, starting on the first business day after it, up to the
+  acceptance date): 1 day 6,956; 2 days 2,018; 3 days 1,379; 4 days 1,126; 5 days 51;
+  6 days 21; 7 days 17; 8 to 10 days 72; 11 or more 1,726. The first four buckets
+  (11,479) are dated by their period of report; the rest (1,887; 1,446 of them with a
+  month-end period of report) by their acceptance time.
+- **Report date after the acceptance date:** 635 filings. Both rules date them from
+  their acceptance time.
+- **After 17:30 on the deadline day:** 23 filings were accepted after 17:30 New York
+  time on their deadline day; late by their EDGAR filing date, within by their
+  acceptance date (decision sheet, item (c)3).
+- **Acceptance-lag share by acceptance year under the corrected rule:** 0.207 (2004,
+  from August 23), 0.200 (2005), 0.180, 0.175, 0.166, 0.141 (2009), 0.118, 0.123,
+  0.122, 0.113, 0.107 (2014), 0.108 (2015), 0.085, 0.065, 0.071, 0.078, 0.093 (2020),
+  0.079, 0.075, 0.082, 0.073, 0.070 (2025).
+
+**Scratch dates-only dry run of the support audit under the draft contract:**
+`[TO BE ADDED: result of the scratch dry run, its date, what it read and what it did
+not read]`
 
 ## 6. After the owner's word (not before)
 
