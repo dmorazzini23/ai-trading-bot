@@ -204,12 +204,20 @@ must say so. No other threshold, rule, cost or seed changes.
 `support_thresholds.maximum_acceptance_lag_share: null` (instead of 0.10), in the
 manner of OD10 (`minimum_share_within_one_session: null`). The share is still
 computed and reported; it never blocks. Reasons: the dating error of a filing dated
-by its period of report is bounded at one session early; the backtest uses exactly
-what a running bot would see and compute, so the effect is not a hindsight one; and
-the capture-band threshold (at least 0.60 of releases within ±5 sessions of the
+by its period of report is bounded at one session early; every trading decision
+(entries, exits and weights) uses only filings already visible at the decision and
+a release history whose filings are all visible, exactly what a running bot would
+see and compute, so the effect on decisions is not a hindsight one; and the
+capture-band threshold (at least 0.60 of releases within ±5 sessions of the
 prediction, unchanged) directly guards the prediction quality that this error could
 degrade. Report only rather than a new number, because any new number chosen now
 would be the one that passes.
+
+The audit gates and some reported numbers are different: the own-release check, the
+number in decision C, `exits_at_R_plus_1_or_later` and the A35/A36 non-announcer
+sets use the release session R of a filing that was not yet visible at entry. That
+is fine for gates and reports, which look back on the whole record; none of them
+feeds a trading decision.
 
 **B. Own release inside the ranking window: a share of 1 in 10,000.**
 The count ceiling `support_thresholds.maximum_events_with_own_release_in_ranking_window`
@@ -224,21 +232,34 @@ EDGAR-only basis an announcement filed one to four business days later cannot be
 seen at entry; these trades are what the strategy would really have made; dropping
 them would be a hindsight filter.
 
-**C. A new reported number (no threshold).** Under the corrected dating rule only,
-the support audit reports
-`events_entered_after_release_before_filing_visible` (count) and
-`events_entered_after_release_before_filing_visible_share` (of eligible events):
-eligible events whose recorded release session R is **on or before** the entry
-session while the filing was not yet visible at the entry decision
-(`R <= entry session < first session whose decision sees the filing`). It catches
-every trade bought after the real release without being able to know it, not only
-the month-boundary ones the ranking-window check sees. Two parts are reported so the
-numbers reconcile: `..._on_entry_session` (R is the entry session itself: the entry
-close already reflects the release) and `..._in_ranking_window` (the events the
-ranking-window check counts; always a subset). The definition includes R equal to
-the entry session, one step wider than "R before the entry session", because a
-release that the entry close already reflects was bought after the news too; the
-narrower count is the total minus `..._on_entry_session`.
+**C. New reported numbers (no threshold).** Under the corrected dating rule only,
+the support audit reports, over eligible events (entered with positive weight):
+
+- `events_entered_after_release_before_filing_visible` (count) and `..._share`:
+  events whose recorded release session R is **on or before** the entry session
+  while the filing was not yet visible at the entry decision
+  (`R <= entry session < first session whose decision sees the filing`).
+- Split by how R was dated:
+  - `..._release_dated_from_acceptance`: R comes from the acceptance time. On the
+    entry session this happens only when the filing became public between the 15:45
+    decision and the close (or, under the late-acceptance rule, before the close but
+    after the decision), so the trade was genuinely bought after the news.
+  - `..._release_dated_from_report_date`: R comes from the period of report, whose
+    time of day is unknown. On the entry session this is a mixture: a release after
+    that day's close was in fact bought before the news.
+  - The same two parts for the entry session alone:
+    `..._on_entry_session_release_dated_from_acceptance` and
+    `..._on_entry_session_release_dated_from_report_date` (their sum is
+    `..._on_entry_session`).
+- `events_release_session_before_entry_session_filing_not_visible` (count) and
+  `..._share`: R **strictly before** the entry session with the filing not yet
+  visible. This is the clean lower bound of entries bought after the release
+  without being able to know it; it equals the total minus `..._on_entry_session`.
+- `..._in_ranking_window`: the events the ranking-window check counts; always a
+  subset of the lower bound, so the numbers reconcile.
+
+These numbers catch every such trade, not only the month-boundary ones the
+ranking-window check sees. They have not been computed on the real files yet.
 
 **Acceptance points for re-registration.** The eight points accepted on 2026-12-06
 stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
@@ -251,7 +272,7 @@ stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
     0.1138.
 11. Events whose own release is inside the ranking window may be at most 0.0001 of
     eligible events and stay in the score (decision B), decided after seeing 3; the
-    wider count of entries after the release (decision C) is reported only.
+    wider counts of entries after the release (decision C) are reported only.
 
 **Second scratch dry run under the final draft:**
 `[TO BE ADDED: the second scratch dry run (number C and the final statuses), its

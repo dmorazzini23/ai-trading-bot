@@ -1594,9 +1594,18 @@ def test_a_null_lag_ceiling_reports_the_share_and_never_blocks(tmp_path):
     assert "acceptance_lag_share_above_maximum" in strict["blocking_reasons"]  # the same panel blocks under a number
 
 
+def _date_next_release(panel, events, position, by_report):
+    """Mark how the event's next release was dated: from the period of report or from the acceptance time."""
+    cik, k = str(events.at[position, "cik"]), int(events.at[position, "release_ordinal"])
+    f = panel.filings[cik]
+    flags = list(f.dated_by_report)
+    flags[f.kept[k]] = by_report
+    panel.filings[cik] = dataclasses.replace(f, dated_by_report=tuple(flags))
+
+
 def _events_with_cases(tmp_path):
     """Synthetic events with every eligible event made ordinary (release and filing three sessions after entry), then
-    four cases set by hand on four eligible events."""
+    five cases set by hand on five eligible events."""
     events, panel, universe = schedule(inputs(), contract(**NEW_RULE), tmp_path=tmp_path)
     events = events.copy()
     eligible = events.index[(events.status == trial.ENTERED) & (events.weight > 0)]
@@ -1605,7 +1614,7 @@ def _events_with_cases(tmp_path):
     events.loc[eligible, "next_release_visible_index"] = entry + 3
     windows, starts = trial.universe_windows(CAL, SPEC), trial.month_starts(CAL)
     mid = [i for i in eligible if int(events.at[i, "entry_index"]) - starts[str(events.at[i, "entry_session"])[:7]] >= 5]
-    first, second, third, fourth = mid[:4]
+    first, second, third, fourth, fifth = mid[:5]
     e1 = int(events.at[first, "entry_index"])  # mid-month: released two sessions before entry, filed after it
     events.loc[first, ["next_release_index", "next_release_visible_index"]] = [e1 - 2, e1 + 1]
     window = windows[str(events.at[second, "entry_session"])[:7]]  # month boundary: released in the ranking window
@@ -1615,19 +1624,32 @@ def _events_with_cases(tmp_path):
     events.loc[third, ["next_release_index", "next_release_visible_index"]] = [e3, e3 + 1]
     e4 = int(events.at[fourth, "entry_index"])  # normal: released and filed after entry
     events.loc[fourth, ["next_release_index", "next_release_visible_index"]] = [e4 + 2, e4 + 2]
+    e5 = int(events.at[fifth, "entry_index"])  # released on the entry session per its report date, filed the next
+    events.loc[fifth, ["next_release_index", "next_release_visible_index"]] = [e5, e5 + 1]
+    for position, by_report in ((first, True), (second, True), (third, False), (fourth, False), (fifth, True)):
+        _date_next_release(panel, events, position, by_report)
     return events, panel, universe, len(eligible)
 
 
 def test_entries_after_the_release_but_before_the_filing_are_counted_under_the_new_rule(tmp_path):
     events, panel, universe, eligible = _events_with_cases(tmp_path)
     summary = trial.support_summary(panel, universe, events, trial.contract_spec(contract(**NEW_RULE)))
-    assert summary["events_entered_after_release_before_filing_visible"] == 3  # mid-month, month boundary, entry day
-    assert summary["events_entered_after_release_before_filing_visible_share"] == 3 / eligible
-    assert summary["events_entered_after_release_before_filing_visible_on_entry_session"] == 1
-    assert summary["events_entered_after_release_before_filing_visible_in_ranking_window"] == 1
+    prefix = "events_entered_after_release_before_filing_visible"
+    assert summary[prefix] == 4  # mid-month, month boundary, and two on the entry session
+    assert summary[f"{prefix}_share"] == 4 / eligible
+    assert summary[f"{prefix}_on_entry_session"] == 2
+    assert summary[f"{prefix}_in_ranking_window"] == 1
+    # By how the release was dated: on the entry session, an acceptance-time date means the filing was public before
+    # the close (bought after the news); a report date leaves the time of day unknown.
+    assert (summary[f"{prefix}_release_dated_from_acceptance"], summary[f"{prefix}_release_dated_from_report_date"]) == (1, 3)
+    assert (summary[f"{prefix}_on_entry_session_release_dated_from_acceptance"],
+            summary[f"{prefix}_on_entry_session_release_dated_from_report_date"]) == (1, 1)
+    # The clean lower bound: release session strictly before the entry session.
+    assert summary["events_release_session_before_entry_session_filing_not_visible"] == 2
+    assert summary["events_release_session_before_entry_session_filing_not_visible_share"] == 2 / eligible
     assert summary["events_with_own_release_in_ranking_window"] == 1  # the two numbers reconcile
     old = trial.support_summary(panel, universe, events, SPEC)
-    assert not any(key.startswith("events_entered_after_release") for key in old)  # reported under the new rule only
+    assert not any(key.startswith(("events_entered_after_release", "events_release_session_before")) for key in old)
 
 
 def test_the_own_release_share_ceiling_blocks_only_above_the_share(tmp_path):
@@ -1642,3 +1664,20 @@ def test_the_own_release_share_ceiling_blocks_only_above_the_share(tmp_path):
     count = trial.support_summary(panel, universe, events, SPEC)  # the registered count ceiling of 0
     assert "own_release_inside_ranking_window" in count["blocking_reasons"]
     assert "events_with_own_release_in_ranking_window_share" not in count
+
+
+
+def test_a_support_audit_runs_end_to_end_on_a_contract_with_the_share_ceiling(tmp_path):
+    payload = contract(**NEW_RULE, support_thresholds__maximum_events_with_own_release_in_ranking_window=None,
+                       support_thresholds__maximum_acceptance_lag_share=None)
+    payload["support_thresholds"][trial.OWN_RELEASE_SHARE_KEY] = 0.0001
+    state_path, manifest = _register(tmp_path, payload)
+    audit = _run(tmp_path, "support-audit", manifest)
+    assert audit["minimum_required"][trial.OWN_RELEASE_SHARE_KEY] == 0.0001
+    assert audit["minimum_required"]["maximum_events_with_own_release_in_ranking_window"] is None
+    assert audit["minimum_required"]["maximum_acceptance_lag_share"] is None
+    assert "events_with_own_release_in_ranking_window_share" in audit and audit["acceptance_lag_rule"] == trial.LAG_RULE_WITHIN_DEADLINE
+    assert "events_release_session_before_entry_session_filing_not_visible" in audit
+    assert "acceptance_lag_share_above_maximum" not in audit["blocking_reasons"]
+    assert json.loads((tmp_path / "artifacts/out/support_audit.json").read_text())["status"] == audit["status"]
+    assert json.loads(state_path.read_text())["trials"] == []

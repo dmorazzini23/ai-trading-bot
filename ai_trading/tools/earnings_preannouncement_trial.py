@@ -1104,6 +1104,8 @@ class CikFilings:
     visible: np.ndarray  # first session whose decision sees the filing; len(calendar) when none
     release: np.ndarray  # history-rule release session R; -1 beyond the calendar
     kept: tuple[int, ...]  # indices of the deduplicated releases used for the history
+    # Per filing: True when R comes from the period of report (acceptance-lag rule), False when from the acceptance time.
+    dated_by_report: tuple[bool, ...] = ()
 
 
 def _keep_releases(accepted: list[datetime], spec: EarningsSpec) -> list[int]:
@@ -1219,7 +1221,7 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
         part = part.sort_values(["accepted_at", "accession"], kind="stable")
         accepted = [stamp.to_pydatetime() for stamp in part.accepted_at]
         periods = [date.fromisoformat(str(day)) for day in part.period_of_report]
-        visible, release = [], []
+        visible, release, by_report = [], [], []
         for stamp, period in zip(accepted, periods):
             public = public_time(stamp, spec)
             visible.append(side(decisions, public))
@@ -1234,6 +1236,7 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
                 beyond["acceptance_beyond_filing_deadline_filings"] += 1
                 beyond["acceptance_beyond_filing_deadline_month_end_report_dates"] += int(
                     (period + timedelta(days=1)).month != period.month)
+            by_report.append(period < local.date() and not late_filed)
             if period < local.date() and not late_filed:  # acceptance-lag rule: time of day unknown, event date known
                 lagged += 1
                 index = calendar.on_or_after(period)
@@ -1245,7 +1248,8 @@ def build_filings(frame: pd.DataFrame, calendar: SessionCalendar, spec: Earnings
             release.append(-1 if index is None else index)
         result[str(cik)] = CikFilings(accession=tuple(part.accession.astype(str)), accepted=tuple(accepted),
                                       period=tuple(periods), visible=np.asarray(visible, dtype=int),
-                                      release=np.asarray(release, dtype=int), kept=tuple(_keep_releases(accepted, spec)))
+                                      release=np.asarray(release, dtype=int), kept=tuple(_keep_releases(accepted, spec)),
+                                      dated_by_report=tuple(by_report))
     lag_counts = {} if spec.lag_rule == LAG_RULE_ALWAYS else {  # the registered rule's output is unchanged
         key: beyond[key] for key in ("acceptance_beyond_filing_deadline_filings",
                                      "acceptance_beyond_filing_deadline_month_end_report_dates")}
@@ -1593,12 +1597,20 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
             window = windows[str(record.entry_session)[:7]]
             inside = window is not None and window[0] <= record.next_release_index <= window[1]
             own += int(inside)
-            # Bought after the release without being able to know it: the release session R is on or before the entry
-            # session (the entry close already reflects the release), while the filing was not yet visible at the
-            # entry decision.
+            # Entered on or after the release session R while the filing was not yet visible at the entry decision. Split
+            # by how R was dated: from the acceptance time (R = the entry session only when the filing became public
+            # between the decision and the close, so bought after the news), or from the period of report (time of day
+            # unknown: on the entry session an after-close release was in fact bought before the news). R strictly
+            # before the entry session is the clean lower bound of entries bought after the release.
             if 0 <= record.next_release_index <= record.entry_index < record.next_release_visible_index:
+                f = panel.filings[str(record.cik)]
+                source = "report_date" if f.dated_by_report[f.kept[int(record.release_ordinal)]] else "acceptance"
+                on_entry = record.next_release_index == record.entry_index
                 unseen["entered_after_release_before_filing_visible"] += 1
-                unseen["of_which_release_on_entry_session"] += int(record.next_release_index == record.entry_index)
+                unseen[f"release_dated_from_{source}"] += 1
+                unseen["of_which_release_on_entry_session"] += int(on_entry)
+                unseen[f"on_entry_session_release_dated_from_{source}"] += int(on_entry)
+                unseen["release_session_before_entry_session"] += int(not on_entry)
                 unseen["of_which_in_ranking_window"] += int(inside)
     else:
         capture = within_one = 0.0
@@ -1674,6 +1686,12 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
             events_entered_after_release_before_filing_visible_on_entry_session=unseen[
                 "of_which_release_on_entry_session"],
             events_entered_after_release_before_filing_visible_in_ranking_window=unseen["of_which_in_ranking_window"],
+            **{f"events_entered_after_release_before_filing_visible_{part}": unseen[part] for part in (
+                "release_dated_from_acceptance", "release_dated_from_report_date",
+                "on_entry_session_release_dated_from_acceptance", "on_entry_session_release_dated_from_report_date")},
+            events_release_session_before_entry_session_filing_not_visible=unseen["release_session_before_entry_session"],
+            events_release_session_before_entry_session_filing_not_visible_share=(
+                unseen["release_session_before_entry_session"] / len(eligible) if len(eligible) else 0.0),
             acceptance_beyond_filing_deadline_share=(counts["acceptance_beyond_filing_deadline_filings"]
                                                      / counts["qualifying_filings"] if counts["qualifying_filings"] else 0.0))),
         universe_member_months=members, resolved_cik_share=resolved_share,

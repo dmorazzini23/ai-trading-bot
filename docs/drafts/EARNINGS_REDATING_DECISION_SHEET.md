@@ -47,8 +47,10 @@ prediction quality that the history error could degrade.
 
 **Chosen: option 2, report only** (`maximum_acceptance_lag_share: null`). The
 reason as recorded: the dating error is bounded at one session early; the backtest
-uses exactly what a running bot would see and compute, so it is not a hindsight
-effect; the capture-band threshold (at least 0.60, unchanged) directly guards the
+uses for every trading decision (entries, exits, weights) exactly what a running
+bot would see and compute, so it is not a hindsight effect on decisions (the audit
+gates and some reported numbers do use R of filings not yet visible at entry; they
+feed no decision); the capture-band threshold (at least 0.60, unchanged) directly guards the
 prediction quality this could degrade; report only rather than a new number,
 because any new number would be the one that passes. **Rejected:** 1 (the trial
 could not run), 3 (still chosen after seeing the overall share, and needs code), 4
@@ -134,8 +136,10 @@ on an EDGAR-only basis an announcement filed one to four business days later can
 be seen at entry; these trades are what the strategy would really have made;
 dropping them would be a hindsight filter. **Rejected:** 1 (the trial could not
 run), 3 (a hindsight filter), 4 (a different data source and hypothesis). With it,
-a wider reported number (no threshold) counts every entry after the release that the
-filing did not yet show (decision C in the record).
+wider reported numbers (no threshold) count every entry on or after the release
+session that the filing did not yet show, split by how the release was dated, with
+the clean lower bound of entries strictly after the release session (decision C in
+the record).
 
 **Question:** what happens to
 `support_thresholds.maximum_events_with_own_release_in_ranking_window` (0)?
