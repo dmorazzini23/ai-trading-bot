@@ -1,6 +1,35 @@
 # Current handoff
 
-## December 5 (afternoon): quote age recorded, not gated (`53758590f`) (start here)
+## December 6: earnings trial registered; support audit blocked, budget unspent (start here)
+
+- **Registered** on the owner's word: `earnings_announcement_trial_20261206`
+  (`config/earnings_announcement_trial_campaign.json`, record
+  `docs/RESEARCH_RESET_AMENDMENT_20261206_EARNINGS.md`), merged at
+  `819ab450c`. Full suite on the merged code: 7,687 passed, 2 skipped;
+  release check passes both phases, config hash unchanged. The running bot
+  stays on `53758590f` (no runtime change, no redeploy).
+- **Ledger:** `artifacts/earnings_announcement_trial_20261206/campaign_state.json`
+  in the main checkout `/home/aiuser/ai-trading-maintenance-main`
+  (git-ignored; never delete that folder). Registered 16:08 UTC, contract
+  hash `f8d9362c…`, no trial claimed.
+- **Inputs** (outside every checkout):
+  `/home/aiuser/earnings-inputs/earnings_announcement_trial_20261206/`
+  with `manifest.json`; raw files stay outside the repo under the vendor
+  licence rules.
+- **Support audit (dates only, no returns): `blocked_sampling_support`.**
+  Report: `artifacts/earnings_announcement_trial_20261206/support_audit/support_audit.json`.
+  Two blocks: `acceptance_lag_share_above_maximum` (0.133 against 0.10;
+  above 0.10 in every year to 2015, below from 2016) and
+  `own_release_inside_ranking_window` (131 events against 0). Everything
+  else passes (20 supported years, 36,019 eligible events, capture band
+  0.89, resolved CIK share 0.996).
+- **State:** the contract is immutable and the budget is unspent. Nothing
+  may be claimed or fitted. Any change (withdrawal and re-registration, or
+  closing the trial as blocked) is the owner's decision; none is taken.
+- **Not yet diagnosed:** why 131 events have their own release inside the
+  ranking window (suspected: filings dated by an old period of report).
+
+## December 5 (afternoon): quote age recorded, not gated (`53758590f`)
 
 - **Running bot:** `53758590f` since 15:58 UTC December 5 (Saturday, market
   closed, flat at deploy), owner-approved. `main` = `origin/main` = the same
