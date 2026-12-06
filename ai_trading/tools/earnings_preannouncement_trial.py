@@ -179,6 +179,9 @@ LATE_ACCEPTANCE_RULE = "after_17_30_next_federal_business_day_06_00"
 LAG_RULE_ALWAYS = "period_of_report_before_acceptance_date_uses_first_session_on_or_after_it"
 LAG_RULE_WITHIN_DEADLINE = "period_of_report_within_four_federal_business_days_else_acceptance_time"
 FILING_DEADLINE_BUSINESS_DAYS = 4
+# Own release inside the ranking window: a contract states either the count ceiling (the registered key) or this
+# share ceiling of eligible events, never both. A contract without this key keeps the count ceiling.
+OWN_RELEASE_SHARE_KEY = "maximum_share_events_with_own_release_in_ranking_window"
 LATE_ACCEPTANCE_LIMITATION = (
     "Filings accepted after 17:30 New York time, or on a day that is not a federal business day, are treated as "
     "public at 06:00 New York time on the next federal business day (owner-delegated reading, December 5, 2026; "
@@ -356,7 +359,9 @@ FIELDS: dict[str, tuple[str, str]] = {
     "support_thresholds.within_one_session_band": ("draft", "1"),
     "support_thresholds.minimum_share_within_one_session": ("OD10", "a share, or null for report only"),
     "support_thresholds.maximum_acceptance_lag_share": ("OD11", "PENDING DATA: a share (recommended 0.10), or null"),
-    "support_thresholds.maximum_events_with_own_release_in_ranking_window": ("draft", "0"),
+    "support_thresholds.maximum_events_with_own_release_in_ranking_window": (
+        "draft", "0; or null when the contract states the share ceiling "
+                 f"support_thresholds.{OWN_RELEASE_SHARE_KEY} instead (exactly one of the two)"),
     "support_thresholds.minimum_resolved_cik_share": ("draft", "0.95"),
     "support_thresholds.maximum_share_member_months_cik_not_found_at_fetch": (
         "FC", "the largest share of universe member-months whose company's EDGAR submissions file was not found (404) "
@@ -409,6 +414,7 @@ FIELDS: dict[str, tuple[str, str]] = {
 }
 REQUIRED_FIELDS = {path: f"{code}: {text}" for path, (code, text) in FIELDS.items()}
 NULLABLE_FIELDS = {"support_thresholds.minimum_share_within_one_session",
+                   "support_thresholds.maximum_events_with_own_release_in_ranking_window",
                    "support_thresholds.maximum_acceptance_lag_share", "acceptance.decay_check_period"}
 CHOICES: dict[str, tuple[str, ...]] = {
     "run_kind": ("development_trial", HOLDOUT_RUN),
@@ -617,7 +623,8 @@ class EarningsSpec:
     one_session_band: int
     min_one_session_share: float | None
     max_lag_share: float | None
-    max_own_release_in_window: int
+    max_own_release_in_window: int | None
+    max_own_release_share: float | None
     min_resolved_cik_share: float
     max_not_found_share: float
     min_executed_events: int
@@ -775,6 +782,16 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         raise ValueError(f"input_readings.sharadar_sep_columns must be {expected_columns} (per vendor documentation; the "
                          "adjusted close follows prices.return_basis); other readings are not implemented")
     i = lambda path, minimum=1: daily._int(_get(contract, path), path, minimum=minimum)  # noqa: E731
+    count_value = _get(contract, "support_thresholds.maximum_events_with_own_release_in_ranking_window")
+    own_count = None if count_value is None else daily._int(
+        count_value, "maximum_events_with_own_release_in_ranking_window", minimum=0)
+    share_value = (_get(contract, "support_thresholds") or {}).get(OWN_RELEASE_SHARE_KEY)
+    own_share = None if share_value is None else daily._number(share_value, OWN_RELEASE_SHARE_KEY, low=0, high=1,
+                                                               low_open=False)
+    if (own_count is None) == (own_share is None):
+        raise ValueError("state exactly one own-release ceiling: support_thresholds."
+                         f"maximum_events_with_own_release_in_ranking_window (a count) or {OWN_RELEASE_SHARE_KEY} (a share "
+                         "of eligible events), and null for the other")
     c = lambda path: _choice(contract, path)  # noqa: E731
     return EarningsSpec(
         scoring_start=days["scoring_start"], price_history_start=days["price_history_start"],
@@ -821,7 +838,7 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         one_session_band=i("support_thresholds.within_one_session_band", 0),
         min_one_session_share=_share(contract, "support_thresholds.minimum_share_within_one_session"),
         max_lag_share=_share(contract, "support_thresholds.maximum_acceptance_lag_share"),
-        max_own_release_in_window=i("support_thresholds.maximum_events_with_own_release_in_ranking_window", 0),
+        max_own_release_in_window=own_count, max_own_release_share=own_share,
         min_resolved_cik_share=cast(float, _share(contract, "support_thresholds.minimum_resolved_cik_share")),
         max_not_found_share=cast(float, _share(contract, "support_thresholds.maximum_share_member_months_cik_not_found_at_fetch")),
         min_executed_events=i("support_thresholds.minimum_executed_events"),
@@ -1566,6 +1583,7 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
                     if count >= spec.min_sessions_per_year and events_by_year.get(year, 0) >= spec.min_events_per_year)
     basis = "next_release_index" if spec.capture_basis == "release_session_R" else "next_release_visible_index"
     own = 0
+    unseen: Counter[str] = Counter()
     if len(eligible):
         actual = eligible[basis].to_numpy(dtype=int)
         distance = np.where(actual >= 0, np.abs(actual - eligible.predicted_index.to_numpy(dtype=int)), np.iinfo(int).max)
@@ -1573,7 +1591,15 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         within_one = float(np.mean(distance <= spec.one_session_band))
         for record in eligible.itertuples():
             window = windows[str(record.entry_session)[:7]]
-            own += int(window is not None and window[0] <= record.next_release_index <= window[1])
+            inside = window is not None and window[0] <= record.next_release_index <= window[1]
+            own += int(inside)
+            # Bought after the release without being able to know it: the release session R is on or before the entry
+            # session (the entry close already reflects the release), while the filing was not yet visible at the
+            # entry decision.
+            if 0 <= record.next_release_index <= record.entry_index < record.next_release_visible_index:
+                unseen["entered_after_release_before_filing_visible"] += 1
+                unseen["of_which_release_on_entry_session"] += int(record.next_release_index == record.entry_index)
+                unseen["of_which_in_ranking_window"] += int(inside)
     else:
         capture = within_one = 0.0
     members = resolved = no_recent_filing = never_parsed = not_found = 0
@@ -1610,6 +1636,7 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
     histogram = counts["acceptance_hour_histogram_new_york"]
     expected_share, implausible_share = _hour_share(histogram, spec.expected_hours), _hour_share(histogram, spec.implausible_hours)
     median_size = float(np.median(sizes)) if sizes else 0.0
+    own_share = own / len(eligible) if len(eligible) else 0.0
     reasons = [reason for reason, failed in (
         ("scoring_sessions_below_minimum", len(intervals) < spec.min_scoring_sessions),
         ("supported_years_below_minimum", supported < spec.min_supported_years),
@@ -1619,7 +1646,9 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         ("within_one_session_share_below_minimum",
          spec.min_one_session_share is not None and within_one < spec.min_one_session_share),
         ("acceptance_lag_share_above_maximum", spec.max_lag_share is not None and lag_share > spec.max_lag_share),
-        ("own_release_inside_ranking_window", own > spec.max_own_release_in_window),
+        ("own_release_inside_ranking_window",
+         own > spec.max_own_release_in_window if spec.max_own_release_in_window is not None
+         else own_share > cast(float, spec.max_own_release_share)),
         ("resolved_cik_share_below_minimum", resolved_share < spec.min_resolved_cik_share),
         ("universe_cik_never_parsed", never_parsed > 0),
         ("universe_cik_not_found_at_fetch_share_above_maximum",
@@ -1635,8 +1664,16 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
         supported_years=supported, median_universe_size=median_size, minimum_universe_size=min(sizes) if sizes else 0,
         capture_band_share=capture, within_one_session_share=within_one, capture_band_basis=spec.capture_basis,
         acceptance_lag_share=lag_share, events_with_own_release_in_ranking_window=own,
+        **({} if spec.max_own_release_share is None else dict(
+            events_with_own_release_in_ranking_window_share=own_share)),
         **({} if spec.lag_rule == LAG_RULE_ALWAYS else dict(  # reported only, no threshold
             acceptance_lag_rule=spec.lag_rule,
+            events_entered_after_release_before_filing_visible=unseen["entered_after_release_before_filing_visible"],
+            events_entered_after_release_before_filing_visible_share=(
+                unseen["entered_after_release_before_filing_visible"] / len(eligible) if len(eligible) else 0.0),
+            events_entered_after_release_before_filing_visible_on_entry_session=unseen[
+                "of_which_release_on_entry_session"],
+            events_entered_after_release_before_filing_visible_in_ranking_window=unseen["of_which_in_ranking_window"],
             acceptance_beyond_filing_deadline_share=(counts["acceptance_beyond_filing_deadline_filings"]
                                                      / counts["qualifying_filings"] if counts["qualifying_filings"] else 0.0))),
         universe_member_months=members, resolved_cik_share=resolved_share,
@@ -1657,6 +1694,8 @@ def support_summary(panel: DatesPanel, universe: dict[str, np.ndarray], events: 
                               within_one_session_share=spec.min_one_session_share,
                               maximum_acceptance_lag_share=spec.max_lag_share,
                               maximum_events_with_own_release_in_ranking_window=spec.max_own_release_in_window,
+                              **({} if spec.max_own_release_share is None else {
+                                  OWN_RELEASE_SHARE_KEY: spec.max_own_release_share}),
                               resolved_cik_share=spec.min_resolved_cik_share,
                               share_in_expected_acceptance_hours=spec.min_expected_hours_share,
                               maximum_share_in_implausible_acceptance_hours=spec.max_implausible_hours_share),
@@ -2932,8 +2971,11 @@ def dry_run_scale(contract_path: Path, output_dir: Path, *, securities: int, see
     for key in list(thresholds):
         if key.startswith("minimum_") and key != "minimum_share_within_one_session":
             thresholds[key] = 0 if "share" in key else 1
-    thresholds.update(maximum_acceptance_lag_share=1, maximum_events_with_own_release_in_ranking_window=10**9,
-                      minimum_share_within_one_session=None)
+    thresholds.update(maximum_acceptance_lag_share=1, minimum_share_within_one_session=None)
+    if thresholds.get(OWN_RELEASE_SHARE_KEY) is None:
+        thresholds.update(maximum_events_with_own_release_in_ranking_window=10**9)
+    else:
+        thresholds[OWN_RELEASE_SHARE_KEY] = 1
     if isinstance(thresholds.get("acceptance_hours"), dict):
         thresholds["acceptance_hours"].update(minimum_share_in_expected_window=0, maximum_share_in_implausible_window=1)
     spec = contract_spec(contract)

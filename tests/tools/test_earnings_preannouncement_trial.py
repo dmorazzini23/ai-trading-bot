@@ -1556,3 +1556,89 @@ def test_the_registered_rule_reproduces_main_s_filing_counts_and_support_summary
     summary = trial.support_summary(panel, universe, events, SPEC)
     digest_ = hashlib.sha256(json.dumps(summary, sort_keys=True, default=str).encode()).hexdigest()
     assert digest_ == MAIN_0A7905293_SUMMARY_SHA256
+
+
+# --- the re-registration draft's thresholds (owner decisions after seeing 0.1138 and 3) ------------------
+
+NEW_RULE = dict(release_session_rule__acceptance_lag_rule=trial.LAG_RULE_WITHIN_DEADLINE)
+
+
+def _share_spec(share, **changes):
+    payload = contract(**NEW_RULE, support_thresholds__maximum_events_with_own_release_in_ranking_window=None, **changes)
+    payload["support_thresholds"][trial.OWN_RELEASE_SHARE_KEY] = share
+    return trial.contract_spec(payload)
+
+
+def test_exactly_one_own_release_ceiling_is_stated():
+    assert _share_spec(0.0001).max_own_release_share == 0.0001 and _share_spec(0.0001).max_own_release_in_window is None
+    assert SPEC.max_own_release_in_window == 0 and SPEC.max_own_release_share is None  # a contract without the key
+    both = contract()
+    both["support_thresholds"][trial.OWN_RELEASE_SHARE_KEY] = 0.0001
+    with pytest.raises(ValueError, match="exactly one own-release ceiling"):
+        trial.contract_spec(both)
+    with pytest.raises(ValueError, match="exactly one own-release ceiling"):
+        trial.contract_spec(contract(support_thresholds__maximum_events_with_own_release_in_ranking_window=None))
+    with pytest.raises(ValueError):
+        _share_spec(1.5)
+
+
+def test_a_null_lag_ceiling_reports_the_share_and_never_blocks(tmp_path):
+    payload = contract(support_thresholds__maximum_acceptance_lag_share=None)
+    spec = trial.contract_spec(payload)
+    assert spec.max_lag_share is None
+    events, panel, universe = schedule(inputs(), payload, tmp_path=tmp_path)
+    summary = trial.support_summary(panel, universe, events, spec)
+    assert summary["acceptance_lag_share"] > 0 and summary["minimum_required"]["maximum_acceptance_lag_share"] is None
+    assert "acceptance_lag_share_above_maximum" not in summary["blocking_reasons"]
+    strict = trial.support_summary(panel, universe, events, dataclasses.replace(spec, max_lag_share=0.0))
+    assert "acceptance_lag_share_above_maximum" in strict["blocking_reasons"]  # the same panel blocks under a number
+
+
+def _events_with_cases(tmp_path):
+    """Synthetic events with every eligible event made ordinary (release and filing three sessions after entry), then
+    four cases set by hand on four eligible events."""
+    events, panel, universe = schedule(inputs(), contract(**NEW_RULE), tmp_path=tmp_path)
+    events = events.copy()
+    eligible = events.index[(events.status == trial.ENTERED) & (events.weight > 0)]
+    entry = events.loc[eligible, "entry_index"].astype(int)
+    events.loc[eligible, "next_release_index"] = entry + 3
+    events.loc[eligible, "next_release_visible_index"] = entry + 3
+    windows, starts = trial.universe_windows(CAL, SPEC), trial.month_starts(CAL)
+    mid = [i for i in eligible if int(events.at[i, "entry_index"]) - starts[str(events.at[i, "entry_session"])[:7]] >= 5]
+    first, second, third, fourth = mid[:4]
+    e1 = int(events.at[first, "entry_index"])  # mid-month: released two sessions before entry, filed after it
+    events.loc[first, ["next_release_index", "next_release_visible_index"]] = [e1 - 2, e1 + 1]
+    window = windows[str(events.at[second, "entry_session"])[:7]]  # month boundary: released in the ranking window
+    events.loc[second, ["next_release_index", "next_release_visible_index"]] = [window[1],
+                                                                                 int(events.at[second, "entry_index"]) + 1]
+    e3 = int(events.at[third, "entry_index"])  # released on the entry session itself, filed the next
+    events.loc[third, ["next_release_index", "next_release_visible_index"]] = [e3, e3 + 1]
+    e4 = int(events.at[fourth, "entry_index"])  # normal: released and filed after entry
+    events.loc[fourth, ["next_release_index", "next_release_visible_index"]] = [e4 + 2, e4 + 2]
+    return events, panel, universe, len(eligible)
+
+
+def test_entries_after_the_release_but_before_the_filing_are_counted_under_the_new_rule(tmp_path):
+    events, panel, universe, eligible = _events_with_cases(tmp_path)
+    summary = trial.support_summary(panel, universe, events, trial.contract_spec(contract(**NEW_RULE)))
+    assert summary["events_entered_after_release_before_filing_visible"] == 3  # mid-month, month boundary, entry day
+    assert summary["events_entered_after_release_before_filing_visible_share"] == 3 / eligible
+    assert summary["events_entered_after_release_before_filing_visible_on_entry_session"] == 1
+    assert summary["events_entered_after_release_before_filing_visible_in_ranking_window"] == 1
+    assert summary["events_with_own_release_in_ranking_window"] == 1  # the two numbers reconcile
+    old = trial.support_summary(panel, universe, events, SPEC)
+    assert not any(key.startswith("events_entered_after_release") for key in old)  # reported under the new rule only
+
+
+def test_the_own_release_share_ceiling_blocks_only_above_the_share(tmp_path):
+    events, panel, universe, eligible = _events_with_cases(tmp_path)
+    flagged = 1 / eligible  # the month-boundary case
+    at = trial.support_summary(panel, universe, events, _share_spec(flagged))
+    assert at["events_with_own_release_in_ranking_window_share"] == flagged
+    assert at["minimum_required"][trial.OWN_RELEASE_SHARE_KEY] == flagged
+    assert "own_release_inside_ranking_window" not in at["blocking_reasons"]  # at the share: allowed, kept, reported
+    above = trial.support_summary(panel, universe, events, _share_spec(flagged * (1 - 1e-9)))
+    assert "own_release_inside_ranking_window" in above["blocking_reasons"]  # just above the share: blocks
+    count = trial.support_summary(panel, universe, events, SPEC)  # the registered count ceiling of 0
+    assert "own_release_inside_ranking_window" in count["blocking_reasons"]
+    assert "events_with_own_release_in_ranking_window_share" not in count

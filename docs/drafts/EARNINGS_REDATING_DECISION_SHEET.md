@@ -1,11 +1,16 @@
-# DRAFT — NOT ADOPTED — owner decision sheet for the corrected release dating; it authorizes nothing.
+# DRAFT — NOT ADOPTED — record of the owner's choices for the corrected release dating; it authorizes nothing.
 
-# Earnings trial re-dating: owner decisions
+# Earnings trial re-dating: what was chosen and what was rejected
 
 For [the draft record](EARNINGS_REDATING_RECORD_DRAFT.md) and
-[the draft contract](EARNINGS_REDATING_CONTRACT_DRAFT.json). None of these is
-decided here. The draft contract keeps every registered value except the dating
-rule.
+[the draft contract](EARNINGS_REDATING_CONTRACT_DRAFT.json). On 2026-12-06, after
+seeing the scratch dry run (lag share 0.1138; 3 events with their own release in the
+ranking window), the owner accepted the recommendation for items (a) and (d)
+("let's do it"). Those choices were made **after seeing the numbers they concern**.
+The draft contract now differs from the registered one in the dating rule and in
+those two thresholds only. Nothing is registered until the owner's word at
+re-registration. The options and their costs are kept below as the record of what
+was weighed.
 
 ## (a) The acceptance-lag ceiling
 
@@ -16,10 +21,10 @@ rule.
 11,479 / 100,850 = 0.1138. By acceptance year: 0.207 (2004, from August 23),
 0.200 (2005), 0.180, 0.175, 0.166, 0.141 (2009), 0.118, 0.123, 0.122, 0.113, 0.107
 (2014), 0.108 (2015), then 0.085, 0.065, 0.071, 0.078, 0.093 (2020), 0.079, 0.075,
-0.082, 0.073 and 0.070 (2025). The draft keeps 0.10. The scratch dry run of the
-support audit under the draft contract (2026-12-06, dates only; record, section 5)
-blocked on this check at 0.1138; every other check passed except (d). You decide
-this item after seeing that number; no other threshold is proposed for change.
+0.082, 0.073 and 0.070 (2025). The scratch dry run of the support audit under the
+first draft contract (2026-12-06, dates only; record, section 5) blocked on this
+check at 0.1138 with the registered ceiling of 0.10; every other check passed except
+(d). This item was decided after seeing that number; no other threshold changes.
 
 **What the ceiling protects:** a filing dated from its period of report has no
 known time of day, so its release session R is taken as the first session on or
@@ -39,6 +44,16 @@ share (at least 0.60 of releases within ±5 sessions of the prediction) measures
 prediction quality that the history error could degrade.
 
 **Options:**
+
+**Chosen: option 2, report only** (`maximum_acceptance_lag_share: null`). The
+reason as recorded: the dating error is bounded at one session early; the backtest
+uses exactly what a running bot would see and compute, so it is not a hindsight
+effect; the capture-band threshold (at least 0.60, unchanged) directly guards the
+prediction quality this could degrade; report only rather than a new number,
+because any new number would be the one that passes. **Rejected:** 1 (the trial
+could not run), 3 (still chosen after seeing the overall share, and needs code), 4
+(biases the history late and departs further from the approved rule), 5 (breaks the
+supported-years requirement).
 
 1. **Keep 0.10.** The audit is expected to block again on this check, and the
    trial cannot run without a further change. Cost: the budget stays unspent but
@@ -81,14 +96,18 @@ acceptance time puts R after the real release.
 another value chosen after seeing the data; cost of none: a large late share would
 pass unchecked.
 
+**Not decided separately:** the draft's report-only treatment stands (no
+threshold); it is part of acceptance point 9 at re-registration (record, section 6).
+
 ## (c) What else the change forces
 
 1. A new campaign id and date at re-registration, a new contract hash, and a
    withdrawal entry for `earnings_announcement_trial_20261206` (draft in the record).
-2. The owner's acceptance again: the eight points accepted on 2026-12-06, plus a
-   ninth on the dating rule and its treatment of filings beyond the deadline
-   (counted apart, not in the lag share), and the limitation on EDGAR-only dating
-   (record, section 3).
+2. The owner's acceptance again at re-registration: the eight points accepted on
+   2026-12-06 (point 6's lag ceiling replaced) and points 9 to 11 (record,
+   section 6): the dating rule with its treatment of filings beyond the deadline and
+   the EDGAR-only limitation, the report-only lag share, and the own-release share
+   ceiling.
 3. Whether the deadline is compared with the New York acceptance date (the draft)
    or with the EDGAR filing date. A filing accepted after 17:30 gets the next
    business day's filing date: 23 filings were accepted after 17:30 New York time on
@@ -107,6 +126,17 @@ pass unchecked.
 
 ## (d) The own-release-inside-ranking-window rule
 
+**Chosen: option 2, a counted tolerance of 1 in 10,000.** The count ceiling (0)
+becomes `null` and `maximum_share_events_with_own_release_in_ranking_window: 0.0001`
+replaces it: the audit blocks when flagged events / eligible events is greater than
+0.0001; flagged events stay in the score and are reported. The reason as recorded:
+on an EDGAR-only basis an announcement filed one to four business days later cannot
+be seen at entry; these trades are what the strategy would really have made;
+dropping them would be a hindsight filter. **Rejected:** 1 (the trial could not
+run), 3 (a hindsight filter), 4 (a different data source and hypothesis). With it,
+a wider reported number (no threshold) counts every entry after the release that the
+filing did not yet show (decision C in the record).
+
 **Question:** what happens to
 `support_thresholds.maximum_events_with_own_release_in_ranking_window` (0)?
 
@@ -121,8 +151,8 @@ early in the next month. If an entry falls in that gap, the bot cannot see the
 release at entry; the filing is dated R = D, which lies inside the new month's
 ranking window. The scratch dry run of the support audit under the draft contract
 (2026-12-06, dates only; record, section 5) counted **3** such events, against 131
-under the registered rule, and blocked on this check. With a ceiling of 0 the audit
-blocks unless you decide otherwise; you decide this item after seeing that number.
+under the registered rule, and blocked on this check against the registered count
+ceiling of 0. This item was decided after seeing that number.
 
 **Options:**
 
@@ -141,4 +171,5 @@ blocks unless you decide otherwise; you decide this item after seeing that numbe
    source of release dates). Cost: a different data source and a different
    hypothesis; out of scope for this re-dating.
 
-None is recommended here.
+The options as weighed before the choice are above; none was recommended on this
+sheet before the owner chose.

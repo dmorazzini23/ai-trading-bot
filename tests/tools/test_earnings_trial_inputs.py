@@ -1505,12 +1505,21 @@ def test_the_redating_draft_differs_from_the_registered_contract_only_in_the_dat
     assert draft["release_session_rule"]["acceptance_lag_rule"] == trial.LAG_RULE_WITHIN_DEADLINE
     old, new = _leaves(registered), _leaves(draft)
     changed = {path for path in set(old) | set(new) if old.get(path) != new.get(path)}
-    allowed = {"campaign_id", "status", "draft_notice", "authorization", "release_session_rule.acceptance_lag_rule"}
-    assert {p for p in changed - allowed if not p.startswith(("supersedes.", "owner_decisions.registration_acceptance."))} == set()
+    rules = {"release_session_rule.acceptance_lag_rule", "support_thresholds.maximum_acceptance_lag_share",
+             "support_thresholds.maximum_events_with_own_release_in_ranking_window",
+             f"support_thresholds.{trial.OWN_RELEASE_SHARE_KEY}"}
+    bookkeeping = {"campaign_id", "status", "draft_notice", "authorization"}
+    prefixes = ("supersedes.", "owner_decisions.registration_acceptance.")
+    assert {p for p in changed if not p.startswith(prefixes)} == rules | bookkeeping  # exactly these, every one changed
+    assert (old["support_thresholds.maximum_acceptance_lag_share"], new["support_thresholds.maximum_acceptance_lag_share"]) == (0.1, None)
+    assert old["support_thresholds.maximum_events_with_own_release_in_ranking_window"] == 0
+    assert new["support_thresholds.maximum_events_with_own_release_in_ranking_window"] is None
+    assert new[f"support_thresholds.{trial.OWN_RELEASE_SHARE_KEY}"] == 0.0001
     with pytest.raises(trial.ContractFieldMissing, match="campaign_id"):  # the draft cannot be audited as it is
         trial.contract_spec(draft)
     spec = trial.contract_spec(draft | {"campaign_id": "earnings_announcement_trial_redating_test"})
     registered_spec = trial.contract_spec(registered)
     assert spec.lag_rule == trial.LAG_RULE_WITHIN_DEADLINE and registered_spec.lag_rule == trial.LAG_RULE_ALWAYS
-    assert dataclasses.replace(spec, lag_rule=trial.LAG_RULE_ALWAYS) == registered_spec  # nothing else differs
-    assert spec.max_lag_share == registered_spec.max_lag_share == 0.10  # the ceiling is the owner's open decision
+    assert spec.max_lag_share is None and spec.max_own_release_share == 0.0001 and spec.max_own_release_in_window is None
+    assert dataclasses.replace(spec, lag_rule=trial.LAG_RULE_ALWAYS, max_lag_share=0.10, max_own_release_in_window=0,
+                               max_own_release_share=None) == registered_spec  # nothing else differs

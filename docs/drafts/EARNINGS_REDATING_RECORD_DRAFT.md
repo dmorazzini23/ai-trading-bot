@@ -109,7 +109,7 @@ Details:
 
 - **The acceptance-lag share** on the same inputs is 11,479 / 100,850 = 0.1138,
   still above the registered ceiling of 0.10 (by acceptance year in section 5).
-  The draft contract keeps 0.10; the decision sheet sets out the options.
+  The owner's decision on it is in section 6 (decision A).
 - **The own-release check.** Not all 131 flagged events go away. The mechanism: a
   company releases on day D in the last sessions of a month, its 8-K is accepted one
   to four business days later in the next month, and an entry falls in that gap;
@@ -117,8 +117,8 @@ Details:
   at entry. Before the dry run, 2 of the 131 were found to be of this kind with
   filings that met the deadline (each accepted on its deadline day). The scratch dry
   run (section 5) counted **3** such events under the corrected rule (131 under the
-  registered rule). With the registered ceiling of 0 the audit blocks on this check
-  unless the owner decides otherwise (decision sheet, item (d)).
+  registered rule). With the registered ceiling of 0 the audit would block on this
+  check; the owner's decision on it is in section 6 (decision B).
 
 ## 4. Draft withdrawal note for `earnings_announcement_trial_20261206`
 
@@ -188,11 +188,76 @@ of this branch; the runner code is identical in both draft commits):
   universe member-months never parsed or not found at fetch 0; filings beyond the
   deadline 0.0187 (1,887; 1,446 with a month-end period of report; reported only).
 
-**The owner decides (a) and (d) knowing these two numbers (0.1138 and 3), that is,
-after seeing them.** The re-registration record must say so. No other threshold is
-proposed for change.
+**The owner decided (a) and (d) on 2026-12-06 knowing these two numbers (0.1138
+and 3), that is, after seeing them (section 6).** The re-registration record must
+say so. No other threshold is changed.
 
-## 6. After the owner's word (not before)
+## 6. Owner decisions of 2026-12-06, made after seeing 0.1138 and 3
+
+The owner accepted the orchestrating session's recommendation ("let's do it") on
+2026-12-06, after seeing the scratch dry run's lag share (0.1138) and its count of
+events with their own release in the ranking window (3). Both decisions are
+therefore made after seeing the numbers they concern, and the re-registration record
+must say so. No other threshold, rule, cost or seed changes.
+
+**A. Acceptance-lag ceiling: report only.**
+`support_thresholds.maximum_acceptance_lag_share: null` (instead of 0.10), in the
+manner of OD10 (`minimum_share_within_one_session: null`). The share is still
+computed and reported; it never blocks. Reasons: the dating error of a filing dated
+by its period of report is bounded at one session early; the backtest uses exactly
+what a running bot would see and compute, so the effect is not a hindsight one; and
+the capture-band threshold (at least 0.60 of releases within ±5 sessions of the
+prediction, unchanged) directly guards the prediction quality that this error could
+degrade. Report only rather than a new number, because any new number chosen now
+would be the one that passes.
+
+**B. Own release inside the ranking window: a share of 1 in 10,000.**
+The count ceiling `support_thresholds.maximum_events_with_own_release_in_ranking_window`
+(0) becomes `null`, and the new
+`support_thresholds.maximum_share_events_with_own_release_in_ranking_window: 0.0001`
+takes its place. The check blocks when the flagged events divided by the eligible
+events (entered with positive weight, A22) is **greater than** 0.0001; at exactly
+0.0001 it passes. Flagged events stay in the score and are reported (count and
+share). A contract states exactly one of the two ceilings; the registered contract
+keeps its count ceiling of 0 and behaves exactly as before. Reasons: on an
+EDGAR-only basis an announcement filed one to four business days later cannot be
+seen at entry; these trades are what the strategy would really have made; dropping
+them would be a hindsight filter.
+
+**C. A new reported number (no threshold).** Under the corrected dating rule only,
+the support audit reports
+`events_entered_after_release_before_filing_visible` (count) and
+`events_entered_after_release_before_filing_visible_share` (of eligible events):
+eligible events whose recorded release session R is **on or before** the entry
+session while the filing was not yet visible at the entry decision
+(`R <= entry session < first session whose decision sees the filing`). It catches
+every trade bought after the real release without being able to know it, not only
+the month-boundary ones the ranking-window check sees. Two parts are reported so the
+numbers reconcile: `..._on_entry_session` (R is the entry session itself: the entry
+close already reflects the release) and `..._in_ranking_window` (the events the
+ranking-window check counts; always a subset). The definition includes R equal to
+the entry session, one step wider than "R before the entry session", because a
+release that the entry close already reflects was bought after the news too; the
+narrower count is the total minus `..._on_entry_session`.
+
+**Acceptance points for re-registration.** The eight points accepted on 2026-12-06
+stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
+
+9. Release dating: the period of report dates a release only for filings accepted
+   within the Form 8-K deadline; later filings are dated from their acceptance time
+   and reported apart (not in the lag share). The trial sees a release only when
+   EDGAR accepts it, so an entry can fall after a release that was already public.
+10. The acceptance-lag share is reported only (decision A), decided after seeing
+    0.1138.
+11. Events whose own release is inside the ranking window may be at most 0.0001 of
+    eligible events and stay in the score (decision B), decided after seeing 3; the
+    wider count of entries after the release (decision C) is reported only.
+
+**Second scratch dry run under the final draft:**
+`[TO BE ADDED: the second scratch dry run (number C and the final statuses), its
+date, what it read and what it did not read]`
+
+## 7. After the owner's word (not before)
 
 1. Withdraw `earnings_announcement_trial_20261206` (section 4) and register the
    new contract with its own amendment record, acceptance and ledger.
