@@ -14,7 +14,7 @@ fixtures, and must be verified against real files before registration: ``MAIN_FI
 ``acceptance_instants`` (the JSON acceptance-time text), ``runner_items`` (how items are separated),
 ``header_file_name`` and ``header_acceptance`` (the header's file name and layout).
 
-Four readings come from the contract's ``input_readings`` (no default) and are recorded in
+Five readings come from the contract's ``input_readings`` (no default) and are recorded in
 ``filings_provenance.json``, which the runner checks against the contract:
 
 * ``edgar_acceptance_time_basis`` (IR1) chooses where the acceptance time comes from and how it is
@@ -32,6 +32,10 @@ Four readings come from the contract's ``input_readings`` (no default) and are r
   listed with its CIK; the parse stops when their share of the qualifying filings (those written plus
   those left out) exceeds this value. A left-out filing produces no event and is missing from its
   company's release history;
+* ``edgar_co_registrant_filings`` (only ``keep_under_every_cik``): a filing listed under more than one
+  company's CIK (a co-registrant filing, such as a parent and its subsidiary) is written once for each of
+  those CIKs, with the same acceptance time; the parse stops if the copies' acceptance times disagree.
+  The fetch stores one header per accession, so both rows read the same header;
 * ``edgar_rows_after_development_end``: a submissions file runs to the day it was fetched, so it
   holds filings dated in 2026 and in the holdout. ``refuse`` stops on any such row (the file must
   be bounded by date at acquisition or trimmed before it reaches this parser);
@@ -85,6 +89,7 @@ ACCEPTANCE_BASES = ("utc_instant", "new_york_wall_time")
 ACCEPTANCE_SOURCES = {"utc_instant": "submissions_json_acceptanceDateTime",
                       "new_york_wall_time": "filing_header_ACCEPTANCE-DATETIME"}
 LATE_ROW_RULES = ("refuse", "drop_after_loading_whole_file")
+CO_REGISTRANT_RULES = ("keep_under_every_cik",)
 # MUST BE VERIFIED AGAINST REAL FILES: a company's main file, and the overflow pages its ``filings.files`` lists.
 MAIN_FILE = re.compile(r"CIK(\d{10})\.json")
 OVERFLOW_PAGE = re.compile(r"CIK(\d{10})-submissions-\d{3}\.json")
@@ -121,6 +126,7 @@ class EdgarSettings:
     rows_after_development_end: str
     maximum_unexplained_offset_share: float
     maximum_invalid_header_share: float
+    co_registrant_filings: str
     contract_sha256: str
     header_dir: Path | None = None
 
@@ -133,6 +139,8 @@ class EdgarSettings:
             raise ValueError("maximum_unexplained_offset_share must be a share between 0 and 1")
         if not 0 <= self.maximum_invalid_header_share <= 1:
             raise ValueError("maximum_invalid_header_share must be a share between 0 and 1")
+        if self.co_registrant_filings not in CO_REGISTRANT_RULES:
+            raise ValueError(f"co_registrant_filings must be one of {', '.join(CO_REGISTRANT_RULES)}")
         if not self.forms or not all(isinstance(f, str) and f for f in self.forms):
             raise ValueError("forms must be a nonempty list of form types")
         if not self.items or not all(isinstance(i, str) and i for i in self.items):
@@ -157,6 +165,7 @@ def settings_from_contract(contract: dict[str, Any], root: Path, *, header_dir: 
                          acceptance_time_basis=spec.acceptance_time_basis, rows_after_development_end=spec.late_row_rule,
                          maximum_unexplained_offset_share=spec.max_unexplained_offset_share,
                          maximum_invalid_header_share=spec.max_invalid_header_share,
+                         co_registrant_filings=spec.co_registrant_filings,
                          contract_sha256=trial.contract_hash(contract), header_dir=header_dir)
 
 
@@ -443,12 +452,14 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
     """Runner-schema filings per company: its main file, then each overflow page it lists, in listed order.
 
     A listed page that is absent stops the parse before any of that company's rows is read, naming the page; a page
-    no main file lists stops it at the end. Accessions seen under two CIKs (co-registrant filings) or twice under one
-    CIK are counted over the whole parse and then refused with the count: how to count them is an open decision.
+    no main file lists stops it at the end. An accession written under more than one CIK (a co-registrant filing) is
+    kept under each of them (``edgar_co_registrant_filings: keep_under_every_cik``) and counted in ``records``; their
+    acceptance times must agree. An accession written twice under one CIK is counted and then refused.
     """
     mains, pages = submission_files(data_dir)
     consumed: set[str] = set()
     seen: dict[str, str] = {}
+    first_time: dict[str, str] = {}
     co_registrant: dict[str, set[str]] = {}
     duplicates: list[str] = []
     for cik in sorted(mains, key=int):
@@ -466,7 +477,7 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
                 hashes.append((path.name, digest(path)))
                 content = json.loads(path.read_text())
             invalid_headers = (records or {}).get("invalid_headers", {})
-            context = _context({a: c for a, c in invalid_headers.items() if c == cik})
+            context = _context(invalid_headers)  # a co-registrant accession is left out under every CIK listing it
             frame = parse_submission(cik, submission_columns(content, cik), settings, counts, context)
             if records is not None:
                 records.setdefault("excluded", []).extend(context["excluded"])
@@ -476,12 +487,18 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
                 offsets.update(context["offsets"])
             if classes is not None:
                 classes.update(context["classes"])
-            for accession in frame.accession:
+            for accession, accepted in zip(frame.accession, frame.accepted_at):
                 if accession in seen and seen[accession] != cik:
+                    if cik in co_registrant.get(accession, set()):
+                        duplicates.append(accession)
                     co_registrant.setdefault(accession, {seen[accession]}).add(cik)
+                    if accepted != first_time[accession]:
+                        raise ValueError(f"co-registrant accession {accession} has acceptance time {accepted} under CIK {cik} "
+                                         f"but {first_time[accession]} under CIK {seen[accession]}; the copies disagree")
                 elif accession in seen:
                     duplicates.append(accession)
                 seen.setdefault(accession, cik)
+                first_time.setdefault(accession, accepted)
             consumed.add(path.name)
             counts["files_read"] += 1
             yield frame
@@ -490,11 +507,11 @@ def iter_filings(data_dir: Path, settings: EdgarSettings, counts: Counter[str], 
     unlisted = sorted(set(pages) - consumed)
     if unlisted:
         raise ValueError(f"{len(unlisted)} overflow page(s) are listed by no main file in the directory: {', '.join(unlisted)}")
-    if co_registrant:
-        first = min(co_registrant)
-        raise ValueError(f"{len(co_registrant)} accession(s) are filed under more than one CIK (co-registrant filings), e.g. "
-                         f"{first} under CIKs {', '.join(sorted(co_registrant[first], key=int))}; the runner keys filings by "
-                         "accession, so how to count them is an open owner decision and the parse is refused")
+    if records is not None:
+        groups = Counter(tuple(sorted(ciks, key=int)) for ciks in co_registrant.values())
+        records["co_registrant"] = dict(
+            accessions=len(co_registrant), rows_written=sum(len(ciks) for ciks in co_registrant.values()),
+            cik_groups=[dict(ciks=list(group), accessions=n) for group, n in sorted(groups.items())])
     if duplicates:
         raise ValueError(f"{len(duplicates)} accession(s) appear twice under one CIK, e.g. {duplicates[0]}")
 
@@ -614,6 +631,7 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
         adapter=trial.EDGAR_ADAPTER, contract_sha256=settings.contract_sha256, outputs={"filings": target},
         declarations={"filings": dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")},
         readings=dict(edgar_acceptance_time_basis=settings.acceptance_time_basis,
+                      edgar_co_registrant_filings=settings.co_registrant_filings,
                       edgar_rows_after_development_end=settings.rows_after_development_end,
                       edgar_maximum_unexplained_offset_share=settings.maximum_unexplained_offset_share,
                       edgar_maximum_invalid_header_share=settings.maximum_invalid_header_share),
@@ -634,7 +652,8 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                      qualifying_filings_excluded_invalid_header=len(excluded),
                      qualifying_filings_excluded_invalid_header_share=invalid_share,
                      excluded_invalid_header_filings=sorted(excluded, key=lambda e: e["accession"]),
-                     invalid_headers_not_needed=not_needed))
+                     invalid_headers_not_needed=not_needed,
+                     co_registrant_filings=records.get("co_registrant", dict(accessions=0, rows_written=0, cik_groups=[]))))
     write_json(out / "filings_provenance.json", provenance)
     return provenance
 

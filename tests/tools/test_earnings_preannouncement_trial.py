@@ -1387,3 +1387,43 @@ def test_the_audit_blocks_on_universe_companies_never_parsed_or_not_found_at_fet
     assert "universe_cik_not_found_at_fetch_share_above_maximum" in summary["blocking_reasons"]
     allowed = trial.support_summary(not_found, universe, events, dataclasses.replace(SPEC, max_not_found_share=1.0))
     assert "universe_cik_not_found_at_fetch_share_above_maximum" not in allowed["blocking_reasons"]
+
+
+def _co_registrant_frames():
+    """Firm 1000's filings also listed under CIK 1001 (a co-registrant), in place of firm 1001's own."""
+    frames = inputs()
+    filings = frames["filings"]
+    copies = filings[filings.cik == "1000"].assign(cik="1001")
+    frames["filings"] = pd.concat([filings[filings.cik != "1001"], copies], ignore_index=True)
+    return frames
+
+
+def test_a_co_registrant_release_yields_one_event_for_each_of_two_listed_securities(tmp_path):
+    frames = _co_registrant_frames()
+    events, panel, _ = schedule(frames, tmp_path=tmp_path)  # the reader accepts one accession under two CIKs
+    entered = events[events.status == trial.ENTERED]
+    first, second = entered[entered.cik == "1000"], entered[entered.cik == "1001"]
+    assert set(first.security_id) == {"S000"} and set(second.security_id) == {"S001"}
+    both = set(first.entry_index) & set(second.entry_index)
+    assert both  # one release, two events in two related securities
+    shared = first[first.entry_index.isin(both)].set_index("entry_index").trigger_accession
+    assert (shared == second[second.entry_index.isin(both)].set_index("entry_index").trigger_accession).all()
+    frames["filings"] = pd.concat([frames["filings"], frames["filings"].iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="same accession twice under one CIK"):
+        schedule(frames, tmp_path=tmp_path / "twice")
+
+
+def test_a_co_registrant_release_never_yields_two_events_for_one_security(tmp_path, monkeypatch):
+    _, spec, panel, universe = panel_and_universe(tmp_path, _co_registrant_frames())
+    original = panel.master.cik_securities
+    s000 = panel.master.index["S000"]
+
+    def both_ciks_map_to_s000(cik, day, spec=None):  # should both CIKs ever map to one security
+        return [s000] if cik in ("1000", "1001") else original(cik, day, spec)
+    monkeypatch.setattr(panel.master, "cik_securities", both_ciks_map_to_s000)
+    events = trial.schedule_events(panel, universe, spec, exit_mode=spec.exit_session)
+    entered = events[(events.status == trial.ENTERED) & (events.security_id == "S000")]
+    assert len(entered) and not entered.entry_index.duplicated().any()
+    spans = sorted(zip(entered.entry_index.astype(int), entered.effective_exit_index.astype(int)))
+    assert all(later[0] > earlier[1] for earlier, later in zip(spans, spans[1:]))  # never held twice at once
+    assert (events.status == "security_already_held").sum() > 0

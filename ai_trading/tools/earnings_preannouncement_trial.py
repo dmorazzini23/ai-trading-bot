@@ -182,7 +182,8 @@ DISSEMINATION_CUTOFF = time(17, 30)
 DISSEMINATION_START = time(6, 0)
 NO_RECENT_FILING_DAYS = 400
 ADAPTER_READINGS = {EDGAR_ADAPTER: ("edgar_acceptance_time_basis", "edgar_rows_after_development_end",
-                                    "edgar_maximum_unexplained_offset_share", "edgar_maximum_invalid_header_share"),
+                                    "edgar_maximum_unexplained_offset_share", "edgar_maximum_invalid_header_share",
+                                    "edgar_co_registrant_filings"),
                     SHARADAR_ADAPTER: ("as_traded_volume_rebuild", "sharadar_sep_columns"), FUNDS_ADAPTER: (),
                     SYNTHETIC_ADAPTER: ()}
 LIBRARIES = ("pandas_market_calendars", "exchange_calendars", "pandas", "numpy")
@@ -303,6 +304,10 @@ FIELDS: dict[str, tuple[str, str]] = {
         "IR6", "under header times, the largest share of qualifying filings of parsed companies that may be left out "
                "because the fetch recorded their header as invalid (no acceptance time); a left-out filing produces no "
                "event and is missing from its company's release history; above it the EDGAR parse stops"),
+    "input_readings.edgar_co_registrant_filings": (
+        "IR7", "a filing listed under more than one company's CIK (co-registrant): keep_under_every_cik writes it once "
+               "for each of them; where both companies have a universe security, one release yields two events in "
+               "related securities"),
     "input_readings.as_traded_volume_rebuild": (
         "IR4", "OPEN OWNER DECISION: how as-traded volume is rebuilt from SEP's split-adjusted volume (per vendor "
                "documentation SEP has no as-traded volume); implemented: split_adjusted_rescaled_by_close_ratio "
@@ -422,6 +427,7 @@ CHOICES: dict[str, tuple[str, ...]] = {
     "input_readings.edgar_acceptance_time_basis": ("utc_instant", "new_york_wall_time"),
     "input_readings.edgar_rows_after_development_end": ("refuse", "drop_after_loading_whole_file"),
     "input_readings.as_traded_volume_rebuild": ("split_adjusted_rescaled_by_close_ratio",),
+    "input_readings.edgar_co_registrant_filings": ("keep_under_every_cik",),
     "costs.entry_cost_interval": ("first_held_interval",),
     "controls.deciding": ("exposure_matched_equal_weight_universe",),
     "controls.second": ("exposure_matched_spy",),
@@ -628,6 +634,7 @@ class EarningsSpec:
     late_row_rule: str
     max_unexplained_offset_share: float
     max_invalid_header_share: float
+    co_registrant_filings: str
     late_visibility: str
     master_basis: str
     sep_columns: tuple[tuple[str, str], ...]
@@ -643,6 +650,7 @@ class EarningsSpec:
                     edgar_rows_after_development_end=self.late_row_rule,
                     edgar_maximum_unexplained_offset_share=self.max_unexplained_offset_share,
                     edgar_maximum_invalid_header_share=self.max_invalid_header_share,
+                    edgar_co_registrant_filings=self.co_registrant_filings,
                     sharadar_sep_columns=dict(self.sep_columns),
                     as_traded_volume_rebuild=self.volume_rebuild)
 
@@ -822,6 +830,7 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         late_row_rule=c("input_readings.edgar_rows_after_development_end"),
         max_unexplained_offset_share=cast(float, _share(contract, "input_readings.edgar_maximum_unexplained_offset_share")),
         max_invalid_header_share=cast(float, _share(contract, "input_readings.edgar_maximum_invalid_header_share")),
+        co_registrant_filings=c("input_readings.edgar_co_registrant_filings"),
         late_visibility=c("release_session_rule.late_acceptance_visibility"), master_basis=c("securities_master.basis"),
         sep_columns=tuple(sorted(expected_columns.items())), volume_rebuild=c("input_readings.as_traded_volume_rebuild"))
 
@@ -1422,6 +1431,9 @@ def schedule_events(panel: DatesPanel, universe: dict[str, np.ndarray], spec: Ea
     frame = frame.sort_values(["entry_index", "cik", "release_ordinal"], kind="stable", na_position="last",
                               ignore_index=True)
     held_until: dict[str, int] = {}
+    # A security is held by one event at a time, whichever CIK the event came through (a co-registrant filing is
+    # listed under two CIKs; should both ever map to one security, it still yields one event).
+    security_held_until: dict[int, int] = {}
     extra: dict[int, dict[str, Any]] = {}
     book = WeightBook(spec)
     candidates = frame[frame.status == "candidate"]
@@ -1432,6 +1444,10 @@ def schedule_events(panel: DatesPanel, universe: dict[str, np.ndarray], spec: Ea
             cik, p_index = str(record.cik), int(record.predicted_index)
             if entry <= held_until.get(cik, -1):
                 extra[int(cast(int, position))] = dict(status="cik_already_held", weight=0.0, cap_scaled=False)
+                continue
+            if (entry <= security_held_until.get(int(record.security_index), -1)
+                    or int(record.security_index) in {int(frame.at[p, "security_index"]) for p, _ in entering}):
+                extra[int(cast(int, position))] = dict(status="security_already_held", weight=0.0, cap_scaled=False)
                 continue
             f = panel.filings[cik]
             after = int(np.searchsorted(f.visible, entry, side="right"))
@@ -1470,6 +1486,7 @@ def schedule_events(panel: DatesPanel, universe: dict[str, np.ndarray], spec: Ea
             book.add(int(values["effective_exit_index"]), weight, bool(values["delisted"]))
             if weight > 0 or spec.zero_weight_blocks_reentry:
                 held_until[str(frame.at[position, "cik"])] = int(values["effective_exit_index"])
+                security_held_until[int(frame.at[position, "security_index"])] = int(values["effective_exit_index"])
             extra[position] = values
     frame["weight"], frame["cap_scaled"] = 0.0, False
     if extra:
@@ -2466,8 +2483,9 @@ class ManifestReader:
             chunk["cik"] = chunk.cik.map(_cik)
             kept.append(chunk[qualifying(chunk, spec)])
         frame = pd.concat(kept, ignore_index=True) if kept else pd.DataFrame(columns=FILING_COLUMNS)
-        if frame.accession.duplicated().any():
-            raise ValueError("duplicate filing accession")
+        # A co-registrant filing is listed once under each of its companies' CIKs: the key is (CIK, accession).
+        if frame.duplicated(["cik", "accession"]).any():
+            raise ValueError("duplicate filing: the same accession twice under one CIK")
         return frame
 
     def price_securities(self) -> list[str]:

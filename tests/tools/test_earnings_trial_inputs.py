@@ -340,6 +340,7 @@ def _edgar_settings(**changes):
     values = dict(forms=("8-K",), items=("2.02",), release_history_start="2015-01-02", development_end="2018-12-31", holdout=HOLDOUT,
                   acceptance_time_basis="utc_instant", rows_after_development_end="drop_after_loading_whole_file",
                   maximum_unexplained_offset_share=0.01, maximum_invalid_header_share=0.0,
+                  co_registrant_filings="keep_under_every_cik",
                   contract_sha256=trial.contract_hash(example()))
     return edgar.EdgarSettings(**(values | changes))
 
@@ -378,7 +379,8 @@ def test_edgar_submissions_become_runner_filings_the_runner_reads(tmp_path):
     assert provenance["readings"] == dict(edgar_acceptance_time_basis="utc_instant",
                                           edgar_rows_after_development_end="drop_after_loading_whole_file",
                                           edgar_maximum_unexplained_offset_share=0.01,
-                                          edgar_maximum_invalid_header_share=0.0)
+                                          edgar_maximum_invalid_header_share=0.0,
+                                          edgar_co_registrant_filings="keep_under_every_cik")
     reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"},
                            provenance={"filings": tmp_path / "out/filings_provenance.json"})
     assert reader.declarations()["filings"] == dict(accepted_at_basis="utc_instant", event_provider="sec_edgar")
@@ -471,11 +473,7 @@ def test_edgar_cli_never_reads_a_user_agent_and_writes_outside_every_checkout(tm
         REAL_ROOT_CHECK(tmp_path)
 
 
-def test_edgar_refuses_co_registrant_accessions_missing_report_dates_and_stray_files(tmp_path):
-    source = _edgar_dir(tmp_path / "a", MAIN_ROWS[:1])
-    _edgar_dir(source, MAIN_ROWS[:1], cik="0000002002")
-    with pytest.raises(ValueError, match="co-registrant"):
-        edgar.write_filings(source, tmp_path / "out", _edgar_settings())
+def test_edgar_refuses_missing_report_dates_and_stray_files(tmp_path):
     with pytest.raises(ValueError, match="without reportDate"):
         edgar.write_filings(_edgar_dir(tmp_path / "b", [MAIN_ROWS[0][:4] + ("",)]), tmp_path / "out", _edgar_settings())
     stray = _edgar_dir(tmp_path / "c", MAIN_ROWS[:1])
@@ -508,12 +506,32 @@ def test_edgar_overflow_pages_must_all_be_listed_present_and_read(tmp_path):
             edgar.write_filings(directory, tmp_path / "out", _edgar_settings())
 
 
-def test_edgar_counts_every_co_registrant_accession_before_refusing(tmp_path):
+def test_a_co_registrant_filing_is_kept_under_every_cik_with_one_acceptance_time(tmp_path):
     source = _edgar_dir(tmp_path / "a", MAIN_ROWS[:1])
     _edgar_dir(source, MAIN_ROWS[:1], cik="0000002002")
     _edgar_dir(source, MAIN_ROWS[:1], cik="0000003003")
-    with pytest.raises(ValueError, match="1 accession.*co-registrant.*0000000001-16-000001 under CIKs 1001, 2002, 3003.*open owner"):
-        edgar.write_filings(source, tmp_path / "out", _edgar_settings())
+    provenance = edgar.write_filings(source, tmp_path / "out", _edgar_settings())
+    written = pd.read_csv(tmp_path / "out/filings.csv", dtype=str)
+    assert written[["cik", "accession"]].values.tolist() == [["1001", "0000000001-16-000001"], ["2002", "0000000001-16-000001"],
+                                                             ["3003", "0000000001-16-000001"]]
+    assert written.accepted_at.nunique() == 1
+    assert provenance["details"]["co_registrant_filings"] == dict(
+        accessions=1, rows_written=3, cik_groups=[dict(ciks=["1001", "2002", "3003"], accessions=1)])
+    assert provenance["readings"]["edgar_co_registrant_filings"] == "keep_under_every_cik"
+    reader, spec = _reader(tmp_path / "inputs", {"filings": tmp_path / "out/filings.csv"},
+                           provenance={"filings": tmp_path / "out/filings_provenance.json"})
+    assert sorted(reader.filings(spec).cik) == ["1001", "2002", "3003"]  # the runner keys filings by (CIK, accession)
+    # Copies whose acceptance times disagree stop the parse.
+    disagree = _edgar_dir(tmp_path / "b", MAIN_ROWS[:1])
+    _edgar_dir(disagree, [MAIN_ROWS[0][:3] + ("2016-05-03T16:30:00.000Z",) + MAIN_ROWS[0][4:]], cik="0000002002")
+    with pytest.raises(ValueError, match="co-registrant accession 0000000001-16-000001 has acceptance time .* copies disagree"):
+        edgar.write_filings(disagree, tmp_path / "out2", _edgar_settings())
+    # The same accession twice under one CIK is still refused.
+    twice = _edgar_dir(tmp_path / "c", MAIN_ROWS[:1], [MAIN_ROWS[0]])
+    with pytest.raises(ValueError, match="1 accession\\(s\\) appear twice under one CIK"):
+        edgar.write_filings(twice, tmp_path / "out3", _edgar_settings())
+    with pytest.raises(ValueError, match="co_registrant_filings must be one of keep_under_every_cik"):
+        _edgar_settings(co_registrant_filings="drop")
 
 
 # --- task 4: the Sharadar parser -------------------------------------------------------------------
