@@ -1331,9 +1331,14 @@ def test_a_fit_on_the_dated_existence_master_carries_its_limitation_into_the_rep
     audit = _run(tmp_path, "support-audit", manifest)
     limitation = [trial.MASTER_LIMITATIONS[trial.DATED_EXISTENCE]]
     assert audit["limitations"] == limitation and audit["securities_master"]["basis"] == trial.DATED_EXISTENCE
+    assert audit["edgar_filings_left_out_invalid_header"] is None  # synthetic filings: nothing to report
+    # One CIK per security under dated existence: the security-level guard never fires on an unpatched run.
+    assert audit["event_statuses"].get("security_already_held", 0) == 0
     assert audit["input_declarations"]["securities"] == dict(securities_master_basis=trial.DATED_EXISTENCE)
     report = _run(tmp_path, "fit", manifest)
     assert report["limitations"] == limitation
+    events = pd.read_csv(tmp_path / "artifacts/out/predicted_events.csv", dtype=str)
+    assert (events.status == "security_already_held").sum() == 0
     assert json.loads((tmp_path / "artifacts/out/report.json").read_text())["limitations"] == limitation
     reader = trial.ManifestReader(manifest, payload, canonical(payload), trial.contract_spec(payload), holdout=POLICY_HOLDOUT,
                                   synthetic_inputs=True)

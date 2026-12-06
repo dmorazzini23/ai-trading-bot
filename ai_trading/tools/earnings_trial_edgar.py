@@ -14,7 +14,7 @@ fixtures, and must be verified against real files before registration: ``MAIN_FI
 ``acceptance_instants`` (the JSON acceptance-time text), ``runner_items`` (how items are separated),
 ``header_file_name`` and ``header_acceptance`` (the header's file name and layout).
 
-Five readings come from the contract's ``input_readings`` (no default) and are recorded in
+Six readings come from the contract's ``input_readings`` (no default) and are recorded in
 ``filings_provenance.json``, which the runner checks against the contract:
 
 * ``edgar_acceptance_time_basis`` (IR1) chooses where the acceptance time comes from and how it is
@@ -29,9 +29,13 @@ Five readings come from the contract's ``input_readings`` (no default) and are r
   reads UTC) is explained, and the parse stops when the share of any other gap exceeds this value;
 * ``edgar_maximum_invalid_header_share``: under header times, a qualifying filing whose header the
   fetch recorded as invalid (it has no acceptance time) is left out of ``filings.csv``, counted and
-  listed with its CIK; the parse stops when their share of the qualifying filings (those written plus
-  those left out) exceeds this value. A left-out filing produces no event and is missing from its
-  company's release history;
+  listed with its CIK; the parse stops when their share of the qualifying filings exceeds this value,
+  counting distinct accessions (those written plus those left out), so a co-registrant copy counts once.
+  A left-out filing produces no event and is missing from its company's release history. A header that
+  is missing (not found at fetch) is not tolerated: the parse stops on it;
+* ``edgar_maximum_invalid_headers_per_cik``: the parse also stops when any one company has more
+  left-out filings than this (a co-registrant accession counts against each of its CIKs), so a
+  systematic failure in one company cannot hide under the overall share;
 * ``edgar_co_registrant_filings`` (only ``keep_under_every_cik``): a filing listed under more than one
   company's CIK (a co-registrant filing, such as a parent and its subsidiary) is written once for each of
   those CIKs, with the same acceptance time; the parse stops if the copies' acceptance times disagree.
@@ -126,6 +130,7 @@ class EdgarSettings:
     rows_after_development_end: str
     maximum_unexplained_offset_share: float
     maximum_invalid_header_share: float
+    maximum_invalid_headers_per_cik: int
     co_registrant_filings: str
     contract_sha256: str
     header_dir: Path | None = None
@@ -139,6 +144,9 @@ class EdgarSettings:
             raise ValueError("maximum_unexplained_offset_share must be a share between 0 and 1")
         if not 0 <= self.maximum_invalid_header_share <= 1:
             raise ValueError("maximum_invalid_header_share must be a share between 0 and 1")
+        if isinstance(self.maximum_invalid_headers_per_cik, bool) or not isinstance(self.maximum_invalid_headers_per_cik, int) \
+                or self.maximum_invalid_headers_per_cik < 0:
+            raise ValueError("maximum_invalid_headers_per_cik must be a whole number of filings, 0 or more")
         if self.co_registrant_filings not in CO_REGISTRANT_RULES:
             raise ValueError(f"co_registrant_filings must be one of {', '.join(CO_REGISTRANT_RULES)}")
         if not self.forms or not all(isinstance(f, str) and f for f in self.forms):
@@ -165,6 +173,7 @@ def settings_from_contract(contract: dict[str, Any], root: Path, *, header_dir: 
                          acceptance_time_basis=spec.acceptance_time_basis, rows_after_development_end=spec.late_row_rule,
                          maximum_unexplained_offset_share=spec.max_unexplained_offset_share,
                          maximum_invalid_header_share=spec.max_invalid_header_share,
+                         maximum_invalid_headers_per_cik=spec.max_invalid_headers_per_cik,
                          co_registrant_filings=spec.co_registrant_filings,
                          contract_sha256=trial.contract_hash(contract), header_dir=header_dir)
 
@@ -587,6 +596,7 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
     offsets: Counter[str] = Counter()
     classes: Counter[str] = Counter()
     parsed: list[str] = []
+    written_accessions: set[str] = set()
     target, partial = out / "filings.csv", out / "filings.csv.partial"
     target.unlink(missing_ok=True)
     finished = False
@@ -595,6 +605,7 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
             stream.write(",".join(trial.FILING_COLUMNS) + "\n")
             for frame in iter_filings(source, settings, counts, hashes, offsets, classes, parsed, records):
                 counts["rows_written"] += len(frame)
+                written_accessions.update(frame.accession)
                 frame.to_csv(stream, header=False, index=False)
         dropped = {reason: counts[f"dropped_{reason}"] for reason in DROP_REASONS}
         if counts["rows_read"] != counts["rows_written"] + sum(dropped.values()):
@@ -608,12 +619,18 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                                  "no submissions file of that company lists the accession; the records and the files "
                                  "disagree")
         not_needed = len(set(records["invalid_headers"]) - needed)
-        qualifying = counts["rows_written"] + len(excluded)
-        invalid_share = len(excluded) / qualifying if qualifying else 0.0
+        left_out = {e["accession"] for e in excluded}  # distinct accessions: a co-registrant copy counts once
+        qualifying = len(written_accessions | left_out)
+        invalid_share = len(left_out) / qualifying if qualifying else 0.0
         if invalid_share > settings.maximum_invalid_header_share:
-            raise ValueError(f"{len(excluded)} of {qualifying} qualifying filings ({invalid_share:.5f}) have a header the "
+            raise ValueError(f"{len(left_out)} of {qualifying} qualifying filings ({invalid_share:.5f}) have a header the "
                              f"fetch recorded as invalid, above edgar_maximum_invalid_header_share "
                              f"{settings.maximum_invalid_header_share}; e.g. {excluded[0]['accession']} (CIK {excluded[0]['cik']})")
+        per_cik = Counter(e["cik"] for e in excluded)
+        worst = max(per_cik.items(), key=lambda item: (item[1], -int(item[0])), default=("", 0))
+        if worst[1] > settings.maximum_invalid_headers_per_cik:
+            raise ValueError(f"CIK {worst[0]} has {worst[1]} qualifying filings whose header the fetch recorded as invalid, "
+                             f"above edgar_maximum_invalid_headers_per_cik {settings.maximum_invalid_headers_per_cik}")
         unexplained = unexplained_offset_share(classes)
         if settings.acceptance_time_basis == "new_york_wall_time" and unexplained > settings.maximum_unexplained_offset_share:
             raise ValueError(f"{unexplained:.4f} of the filings' JSON times differ from their header times by neither 0 nor "
@@ -634,7 +651,8 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                       edgar_co_registrant_filings=settings.co_registrant_filings,
                       edgar_rows_after_development_end=settings.rows_after_development_end,
                       edgar_maximum_unexplained_offset_share=settings.maximum_unexplained_offset_share,
-                      edgar_maximum_invalid_header_share=settings.maximum_invalid_header_share),
+                      edgar_maximum_invalid_header_share=settings.maximum_invalid_header_share,
+                      edgar_maximum_invalid_headers_per_cik=settings.maximum_invalid_headers_per_cik),
         details=dict(source_format="sec_edgar_submissions_json",
                      acceptance_time_source=ACCEPTANCE_SOURCES[settings.acceptance_time_basis], files=len(hashes),
                      files_sha256=hashlib.sha256(json.dumps(hashes).encode()).hexdigest(), forms=list(settings.forms),
@@ -649,7 +667,10 @@ def write_filings(data_dir: Path, output_dir: Path, settings: EdgarSettings, *, 
                      fetch_records_read=fetch_dir is not None,
                      ciks_not_found_at_fetch=records["ciks_not_found_at_fetch"],
                      ciks_invalid_at_fetch=records["ciks_invalid_at_fetch"],
-                     qualifying_filings_excluded_invalid_header=len(excluded),
+                     qualifying_filings_excluded_invalid_header=len(left_out),
+                     qualifying_filings_distinct=qualifying,
+                     qualifying_filing_rows_excluded_invalid_header=len(excluded),
+                     ciks_with_excluded_invalid_header=len(per_cik),
                      qualifying_filings_excluded_invalid_header_share=invalid_share,
                      excluded_invalid_header_filings=sorted(excluded, key=lambda e: e["accession"]),
                      invalid_headers_not_needed=not_needed,

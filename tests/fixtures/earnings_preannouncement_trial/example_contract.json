@@ -126,6 +126,7 @@
     "as_traded_volume_rebuild": "split_adjusted_rescaled_by_close_ratio",
     "edgar_maximum_unexplained_offset_share": 0.01,
     "edgar_maximum_invalid_header_share": 0.0,
+    "edgar_maximum_invalid_headers_per_cik": 0,
     "edgar_co_registrant_filings": "keep_under_every_cik"
   },
   "primary_per_side_cost_bps": 2,

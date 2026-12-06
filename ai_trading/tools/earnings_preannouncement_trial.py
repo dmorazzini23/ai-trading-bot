@@ -183,7 +183,7 @@ DISSEMINATION_START = time(6, 0)
 NO_RECENT_FILING_DAYS = 400
 ADAPTER_READINGS = {EDGAR_ADAPTER: ("edgar_acceptance_time_basis", "edgar_rows_after_development_end",
                                     "edgar_maximum_unexplained_offset_share", "edgar_maximum_invalid_header_share",
-                                    "edgar_co_registrant_filings"),
+                                    "edgar_maximum_invalid_headers_per_cik", "edgar_co_registrant_filings"),
                     SHARADAR_ADAPTER: ("as_traded_volume_rebuild", "sharadar_sep_columns"), FUNDS_ADAPTER: (),
                     SYNTHETIC_ADAPTER: ()}
 LIBRARIES = ("pandas_market_calendars", "exchange_calendars", "pandas", "numpy")
@@ -304,6 +304,9 @@ FIELDS: dict[str, tuple[str, str]] = {
         "IR6", "under header times, the largest share of qualifying filings of parsed companies that may be left out "
                "because the fetch recorded their header as invalid (no acceptance time); a left-out filing produces no "
                "event and is missing from its company's release history; above it the EDGAR parse stops"),
+    "input_readings.edgar_maximum_invalid_headers_per_cik": (
+        "IR8", "the most qualifying filings one company may lose to invalid headers (a co-registrant accession counts "
+               "against each of its CIKs); above it the EDGAR parse stops"),
     "input_readings.edgar_co_registrant_filings": (
         "IR7", "a filing listed under more than one company's CIK (co-registrant): keep_under_every_cik writes it once "
                "for each of them; where both companies have a universe security, one release yields two events in "
@@ -634,6 +637,7 @@ class EarningsSpec:
     late_row_rule: str
     max_unexplained_offset_share: float
     max_invalid_header_share: float
+    max_invalid_headers_per_cik: int
     co_registrant_filings: str
     late_visibility: str
     master_basis: str
@@ -650,6 +654,7 @@ class EarningsSpec:
                     edgar_rows_after_development_end=self.late_row_rule,
                     edgar_maximum_unexplained_offset_share=self.max_unexplained_offset_share,
                     edgar_maximum_invalid_header_share=self.max_invalid_header_share,
+                    edgar_maximum_invalid_headers_per_cik=self.max_invalid_headers_per_cik,
                     edgar_co_registrant_filings=self.co_registrant_filings,
                     sharadar_sep_columns=dict(self.sep_columns),
                     as_traded_volume_rebuild=self.volume_rebuild)
@@ -830,6 +835,7 @@ def contract_spec(contract: dict[str, Any]) -> EarningsSpec:
         late_row_rule=c("input_readings.edgar_rows_after_development_end"),
         max_unexplained_offset_share=cast(float, _share(contract, "input_readings.edgar_maximum_unexplained_offset_share")),
         max_invalid_header_share=cast(float, _share(contract, "input_readings.edgar_maximum_invalid_header_share")),
+        max_invalid_headers_per_cik=i("input_readings.edgar_maximum_invalid_headers_per_cik", 0),
         co_registrant_filings=c("input_readings.edgar_co_registrant_filings"),
         late_visibility=c("release_session_rule.late_acceptance_visibility"), master_basis=c("securities_master.basis"),
         sep_columns=tuple(sorted(expected_columns.items())), volume_rebuild=c("input_readings.as_traded_volume_rebuild"))
@@ -2126,6 +2132,7 @@ class TrialDataReader(Protocol):
     def declarations(self) -> dict[str, Any]: ...
     def master_basis(self) -> str: ...
     def edgar_coverage(self) -> tuple[frozenset[str] | None, frozenset[str]]: ...
+    def edgar_left_out(self) -> dict[str, Any] | None: ...
     def securities(self) -> pd.DataFrame: ...
     def filings(self, spec: EarningsSpec) -> pd.DataFrame: ...
     def price_securities(self) -> list[str]: ...
@@ -2389,6 +2396,18 @@ class ManifestReader:
         if record.get("adapter") != EDGAR_ADAPTER:
             return None, frozenset()
         return edgar_coverage(record, self.path.parent)
+
+    def edgar_left_out(self) -> dict[str, Any] | None:
+        """Qualifying filings the EDGAR parser left out because their header was recorded invalid at fetch (report
+        only); None for synthetic filings."""
+        record = self.records.get("filings", {})
+        if record.get("adapter") != EDGAR_ADAPTER:
+            return None
+        details = record.get("details") or {}
+        return dict(filings=details.get("qualifying_filings_excluded_invalid_header"),
+                    share=details.get("qualifying_filings_excluded_invalid_header_share"),
+                    companies=details.get("ciks_with_excluded_invalid_header"),
+                    accessions=details.get("excluded_invalid_header_filings"))
 
     def _path(self, name: str) -> tuple[Path, str]:
         source = self.manifest["files"][name]
@@ -2736,7 +2755,8 @@ def _run_stages(root: Path, *, mode: str, contract_path: Path, output_dir: Path,
     blocked = dict(trial_claimed=False, holdout_evaluated=False, promotion_authority=False)
     audit = dict(support_summary(panel, universe, events, spec), audit="event_and_session_date_only",
                  market_cap_top_overlap=cap_overlap, input_declarations=reader.declarations(),
-                 limitations=input_limitations(reader.declarations(), spec), securities_master=panel.master_checks, contract_hash=canonical, adjusted_prices_read=False, returns_computed=False,
+                 limitations=input_limitations(reader.declarations(), spec), securities_master=panel.master_checks,
+                 edgar_filings_left_out_invalid_header=reader.edgar_left_out(), contract_hash=canonical, adjusted_prices_read=False, returns_computed=False,
                  strategy_outcomes_computed=False, **blocked)
     write_json(out / "support_audit.json", audit)
     if mode == "support-audit":
