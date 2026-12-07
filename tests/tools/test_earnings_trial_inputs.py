@@ -1549,6 +1549,7 @@ def test_the_redated_contract_is_the_redating_draft_with_only_registration_field
     registered, draft = json.loads(REDATED.read_text()), json.loads(REDATING_DRAFT.read_text())
     assert registered["status"] == "registered" and registered["campaign_id"] == REDATED_ID
     assert "draft_notice" not in registered and REDATED_RECORD in registered["authorization"]
+    assert trial.contract_hash(registered) == "b4c34705f84542dbe5f04cc5599a392d94138ef659cf6488bc33ab8dfc138696"
     assert "Yes, do it" in registered["authorization"]
     assert registered["promotion_authority"] is False and registered["runtime_authority"] is False
     acceptance = registered["owner_decisions"]["registration_acceptance"]

@@ -9,6 +9,11 @@ entered strictly after the recorded release (chosen blind on 2026-12-07); the el
 points below; and "if the official audit blocks on the 1% guard, the trial closes
 with no further loosening".
 
+Order of events: the owner gave this word after being shown the final scratch dry
+run, in which the 1% guard's number (0.00149) was already seen to pass. The 1%
+value itself was chosen on December 7 before that number was read; the scratch run
+is not the official audit (section 5 below).
+
 This withdraws `earnings_announcement_trial_20261206` before any claim and
 authorizes one registered development trial, `earnings_announcement_trial_20261207`,
 under the `registered_strategy_research` allowance of the
