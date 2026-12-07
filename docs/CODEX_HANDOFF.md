@@ -26,11 +26,25 @@
   only: acceptance-lag share 0.1138, ranking-window count 3. Result in
   `artifacts/earnings_announcement_trial_20261207/support_audit/support_audit.json`.
   No return has been computed.
-- **Tests:** targeted tests and market-hours validation only on the
-  registration commits; the full suite last passed on `f43fc35e6` (7,705
-  passed, 2 skipped) and is to be rerun after the December 7 close.
-- **Claim and `--fit`** need the owner's separate word; no return may be
-  computed before it.
+- **Tests:** full suite on `main` after the December 7 close: first run 1
+  failed (an opening-range test pinned `withdrawn_trials` to one entry;
+  fixed in the test only), second run 7,708 passed, 2 skipped; release check
+  passes both phases, config hash unchanged.
+- **Claimed and scored once, on the owner's word of December 7** ("Wait for
+  the full suite to pass before claiming the trial's single budget and run
+  scoring"): claimed 22:49 UTC, finished 22:51 UTC. **Decision: retired.**
+  The budget is consumed and must not be reused. Net of 2 bps per side the
+  strategy made 3.00 bps per session, but only 0.47 bps per session more
+  than the exposure-matched equal-weight universe, and the lower bound of
+  that difference is negative (-0.23 bps), which is the failed criterion
+  (`positive_lower_bound_vs_equal_weight_at_primary`); the out-of-basket
+  overlap criterion also failed. Report:
+  `artifacts/earnings_announcement_trial_20261207/fit/report.json`.
+  Read-only copy of both earnings trials' records:
+  `/home/aiuser/ai-trading-research-archive/earnings-trial-artifacts-20261207/`.
+- **Do not** re-run, re-tune or re-register this hypothesis from its result;
+  any new hypothesis needs its own pre-registered contract and the owner's
+  word.
 
 ## December 6: earnings trial registered; support audit blocked, budget unspent
 
