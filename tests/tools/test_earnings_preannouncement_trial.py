@@ -1684,7 +1684,9 @@ def test_entries_after_the_release_but_before_the_filing_are_counted_under_the_n
 
 def _events_with_lower_bound(tmp_path, eligible_wanted, flagged):
     """Synthetic events cut to ``eligible_wanted`` eligible events (weight 0 for the rest), all ordinary except
-    ``flagged`` of them released mid-month two sessions before entry and filed the session after entry."""
+    ``flagged`` of them released mid-month two sessions before entry and filed the session after entry. Those
+    releases are dated from their period of report: only such a release can fall before the entry session while its
+    filing is not yet visible (see the test that schedules both kinds of filing)."""
     events, panel, universe = schedule(inputs(), contract(**NEW_RULE), tmp_path=tmp_path)
     events = events.copy()
     eligible = list(events.index[(events.status == trial.ENTERED) & (events.weight > 0)])
@@ -1699,7 +1701,54 @@ def _events_with_lower_bound(tmp_path, eligible_wanted, flagged):
     for position in mid[:flagged]:
         e = int(events.at[position, "entry_index"])
         events.loc[position, ["next_release_index", "next_release_visible_index"]] = [e - 2, e + 1]
+        _date_next_release(panel, events, position, True)
     return events, panel, universe
+
+
+def _one_firm_under_the_new_rule(tmp_path, *extra_rows):
+    """The one-firm history under the deadline-bounded rule, scheduled for real; the event of the fifth release and
+    the support summary over all events (only this firm has filings)."""
+    payload = contract(**NEW_RULE)
+    frames = inputs()
+    rows = [_filing(f"X{k}", stamp) for k, stamp in enumerate(HISTORY)] + list(extra_rows)
+    frames["filings"] = pd.DataFrame(rows, columns=trial.FILING_COLUMNS)
+    events, panel, universe = schedule(frames, payload, tmp_path=tmp_path)
+    row = events[(events.cik == "1000") & (events.release_ordinal == 4)].iloc[0]
+    return row, panel, trial.support_summary(panel, universe, events, trial.contract_spec(payload))
+
+
+def test_only_a_release_dated_from_its_period_of_report_can_fall_in_the_lower_bound(tmp_path):
+    base, _, _ = _one_firm_under_the_new_rule(tmp_path / "base")
+    assert base.status == trial.ENTERED
+    e = int(base.entry_index)
+    lower = "events_release_session_before_entry_session_filing_not_visible"
+    prefix = "events_entered_after_release_before_filing_visible"
+    # Released (period of report) the session before entry, filed before the next open: inside the deadline, so dated
+    # by the report date; the entry decision could not see it.
+    report = _filing("X9", _at(e + 1, time(7, 0)), period=CAL.dates[e - 1].isoformat())
+    row, panel, summary = _one_firm_under_the_new_rule(tmp_path / "report", report)
+    assert row.status == trial.ENTERED
+    assert (int(row.next_release_index), int(row.next_release_visible_index)) == (e - 1, e + 1)
+    f = panel.filings["1000"]
+    assert f.dated_by_report[f.kept[int(row.release_ordinal)]]
+    assert summary[lower] == 1 and summary[f"{prefix}_release_dated_from_report_date"] == 1
+    # Dated from the acceptance time, a filing is visible by the session after R, so R < entry < visible cannot occur:
+    # wherever it is accepted, it never counts in the lower bound.
+    for label, accepted in (("before_open_day_before", _at(e - 1, time(7, 0))),
+                            ("after_close_day_before", _at(e - 1, time(17, 0))),
+                            ("before_decision_entry_day", _at(e, time(9, 0))),
+                            ("after_decision_entry_day", _at(e, time(15, 50))),
+                            ("before_open_day_after", _at(e + 1, time(7, 0)))):
+        _, _, summary = _one_firm_under_the_new_rule(tmp_path / label, _filing("X9", accepted))
+        assert summary[lower] == 0, label
+        assert summary[f"{prefix}_release_dated_from_report_date"] == 0, label
+    _, _, after_news = _one_firm_under_the_new_rule(tmp_path / "after_news", _filing("X9", _at(e, time(15, 50))))
+    assert after_news[f"{prefix}_on_entry_session_release_dated_from_acceptance"] == 1  # bought after the news,
+    assert after_news[lower] == 0  # and outside the gate: a stated limit of the lower bound
+    # A period of report beyond the four-business-day deadline dates the release from the acceptance time instead.
+    stale = _filing("X9", _at(e + 1, time(7, 0)), period=CAL.dates[e - 10].isoformat())
+    row, _, summary = _one_firm_under_the_new_rule(tmp_path / "stale", stale)
+    assert int(row.next_release_index) == e + 1 and summary[lower] == 0
 
 
 @pytest.mark.parametrize(("flagged", "blocks"), [(4, False), (5, True)])

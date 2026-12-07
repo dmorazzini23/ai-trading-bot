@@ -129,7 +129,7 @@ threshold); it is part of acceptance point 9 at re-registration (record, section
 
 ## (d) The own-release-inside-ranking-window rule
 
-**Chosen (2026-12-07): option 2 in a different form, a 1% ceiling on the clean
+**Chosen (2026-12-07): option 2 in a different form, a 1% ceiling on the
 lower bound, set blind.** The count ceiling (0) becomes `null`: the ranking-window
 count is reported and never blocks. In its place,
 `maximum_share_events_release_session_before_entry_session_filing_not_visible: 0.01`
@@ -161,8 +161,26 @@ hindsight filter. **Rejected:** 1 (the trial could not run), 3 (a hindsight filt
 4 (a different data source and hypothesis). The other wider numbers stay reported
 only (no threshold): every entry on or after the release session that the filing
 did not yet show, split by how the release was dated (acceptance time or report
-date, and the parts on the entry session), next to the clean lower bound that the
-ceiling limits (decision C in the record).
+date, and the parts on the entry session), next to the lower bound that the
+ceiling limits (decision C in the record). Together they are a wider count than the
+ranking-window check; see the stated limits.
+
+**Limits of the lower bound, written down on 2026-12-07 before the number was
+seen** (in full in the record, decision C): the lower bound counts only releases
+dated from their period of report. It assumes that date is the public release date,
+and it examines each event's next deduplicated release only, so it can miss
+after-news entries dated from acceptance (on the entry session) or tied to a
+deduplicated-away filing.
+
+- A release dated from its acceptance time is visible at the latest on the session
+  after R, so an entry before it is visible falls on or before R; it can never be
+  strictly after R. After-news entries of that kind (public between the 15:45
+  decision and the close on the entry session) sit in
+  `..._on_entry_session_release_dated_from_acceptance`, outside the gate.
+- If a filer's period of report is an earlier, different event, R is too early and
+  the count can include trades that were not bought after the news.
+- A second Item 2.02 filing removed by the dedupe rule in the same gap is never
+  counted (a rare undercount).
 
 **Question:** what happens to
 `support_thresholds.maximum_events_with_own_release_in_ranking_window` (0)?

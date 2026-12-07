@@ -224,7 +224,7 @@ sets use the release session R of a filing that was not yet visible at entry. Th
 is fine for gates and reports, which look back on the whole record; none of them
 feeds a trading decision.
 
-**B. Entries after the release: a ceiling of 1% on the clean lower bound, set
+**B. Entries after the release: a ceiling of 1% on the lower bound, set
 blind (2026-12-07; replaces the 0.0001 proposal of 2026-12-06).**
 `support_thresholds.maximum_share_events_release_session_before_entry_session_filing_not_visible: 0.01`.
 The audit blocks with the reason `entries_after_release_share_above_maximum` when
@@ -287,15 +287,39 @@ reported only:
     `..._on_entry_session`).
 - `events_release_session_before_entry_session_filing_not_visible` (count) and
   `..._share`: R **strictly before** the entry session with the filing not yet
-  visible. This is the clean lower bound of entries bought after the release
-  without being able to know it; it equals the total minus `..._on_entry_session`.
+  visible. This is the lower bound of entries bought after the release without
+  being able to know it, within the limits stated below; it equals the total minus
+  `..._on_entry_session`.
 - `..._in_ranking_window`: the events the ranking-window check counts; always a
   subset of the lower bound, so the numbers reconcile.
 
-These numbers catch every such trade, not only the month-boundary ones the
-ranking-window check sees. Nobody has seen them on the real files: the builder and
-the reviewer never computed them there, and the unsplit version written by the
-second scratch dry run was not opened before decision B.
+These numbers are a wider count than the ranking-window check; see the stated
+limits. Nobody has seen them on the real files: the builder and the reviewer never
+computed them there, and the unsplit version written by the second scratch dry run
+was not opened before decision B.
+
+**Limits of the lower bound (the number decision B limits), written down on
+2026-12-07 before the number was seen.** The lower bound counts only releases dated
+from their period of report. It assumes that date is the public release date, and
+it examines each event's next deduplicated release only, so it can miss after-news
+entries dated from acceptance (on the entry session) or tied to a deduplicated-away
+filing. In detail:
+
+1. *Only releases dated from their period of report can count.* For a release
+   dated from its acceptance time, the filing is visible at the latest on the
+   session after R (visible <= R + 1), so an entry before the filing is visible
+   falls on or before R (entry < visible forces entry <= R), and R strictly before
+   the entry is impossible. After-news entries dated from acceptance, whose filing
+   became public between the 15:45 decision and the close on the entry session,
+   are counted in `..._on_entry_session_release_dated_from_acceptance` and are
+   outside the gate.
+2. *It assumes the period of report is the public release date.* If a filer's
+   period of report is an earlier, different event (within the four-business-day
+   deadline), R is too early, and the count can include trades that were not bought
+   after the news.
+3. *Only each event's next kept (deduplicated) release is examined.* A second
+   Item 2.02 filing removed by the dedupe rule in the same gap is never counted. This
+   can undercount, rarely.
 
 **Acceptance points for re-registration.** The eight points accepted on 2026-12-06
 stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
