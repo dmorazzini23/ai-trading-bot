@@ -1,3 +1,5 @@
+> **Registered:** the registered contract is `config/earnings_announcement_trial_20261207_campaign.json` (`earnings_announcement_trial_20261207`, December 7, 2026), with the record `docs/RESEARCH_RESET_AMENDMENT_20261207_EARNINGS_REDATING.md`; `earnings_announcement_trial_20261206` is withdrawn before any claim. This draft is kept as history.
+
 # DRAFT — NOT ADOPTED — record of the owner's choices for the corrected release dating; it authorizes nothing.
 
 # Earnings trial re-dating: what was chosen and what was rejected

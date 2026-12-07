@@ -1,6 +1,31 @@
 # Current handoff
 
-## December 6: earnings trial registered; support audit blocked, budget unspent (start here)
+## December 7: earnings trial withdrawn unspent and registered again with deadline-bounded dating (start here)
+
+- **Withdrawn** on the owner's word of 2026-12-07 ("Yes, do it"):
+  `earnings_announcement_trial_20261206`, before any claim (trials 0, no
+  budget used, none carried over). Its contract file and record are
+  unchanged; its ledger in `/home/aiuser/ai-trading-maintenance-main` is kept
+  as evidence (`config/research_reset.json` `withdrawn_trials`).
+- **Registered:** `earnings_announcement_trial_20261207`
+  (`config/earnings_announcement_trial_20261207_campaign.json`, record
+  `docs/RESEARCH_RESET_AMENDMENT_20261207_EARNINGS_REDATING.md`), on branch
+  `claude/earnings-trial-redating`, not yet merged at the time of writing.
+  Changes from December 6: release dating bounded by the Form 8-K deadline;
+  acceptance-lag share and ranking-window count reported only; at most 0.01
+  of eligible entries strictly after their recorded release session (chosen
+  blind; a block on it closes the trial, no further loosening).
+- **Not yet done at the time of writing:** the ledger
+  (`artifacts/earnings_announcement_trial_20261207/campaign_state.json` in the
+  main checkout, after merge), the parsers and manifest under the new hash
+  (inputs under `/home/aiuser/earnings-inputs/earnings_announcement_trial_20261207/`),
+  and the official dates-only support audit under the new hash. Scratch dry
+  runs passed (lower bound 54 of 36,134 = 0.00149) but are not the official
+  audit.
+- **Claim and `--fit`** need the owner's separate word; no return may be
+  computed before it.
+
+## December 6: earnings trial registered; support audit blocked, budget unspent
 
 - **Registered** on the owner's word: `earnings_announcement_trial_20261206`
   (`config/earnings_announcement_trial_campaign.json`, record
@@ -26,8 +51,11 @@
 - **State:** the contract is immutable and the budget is unspent. Nothing
   may be claimed or fitted. Any change (withdrawal and re-registration, or
   closing the trial as blocked) is the owner's decision; none is taken.
-- **Not yet diagnosed:** why 131 events have their own release inside the
-  ranking window (suspected: filings dated by an old period of report).
+- **Diagnosed December 6–7 (dates only):** the 131 events had their own
+  release inside the ranking window because the registered rule dated a
+  release by its period of report however old it was, and for many filings
+  that date is the fiscal period end. Fixed by the deadline-bounded rule in
+  `earnings_announcement_trial_20261207` (see the December 7 section).
 
 ## December 5 (afternoon): quote age recorded, not gated (`53758590f`)
 

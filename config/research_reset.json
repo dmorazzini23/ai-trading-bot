@@ -10,7 +10,7 @@
   "holdout_end": "2026-12-08",
   "allowed_work": ["evidence_reconciliation", "correctness_fixes", "weekly_scorecard", "registered_development_trial", "portfolio_manager_mode_build", "registered_strategy_research"],
   "paused_work": ["unregistered_search", "scheduled_training", "day_sleeve_retraining", "holdout_evaluation"],
-  "registered_trials": ["day_sleeve_horizon_trial_20261018", "cross_sectional_momentum_trial_20261018", "volatility_target_core_trial_20261025", "swing_reversal_trial_20261115", "intraday_momentum_trial_20261115", "opening_range_trial_20261118", "weak_close_trial_20261120", "earnings_announcement_trial_20261206"],
+  "registered_trials": ["day_sleeve_horizon_trial_20261018", "cross_sectional_momentum_trial_20261018", "volatility_target_core_trial_20261025", "swing_reversal_trial_20261115", "intraday_momentum_trial_20261115", "opening_range_trial_20261118", "weak_close_trial_20261120", "earnings_announcement_trial_20261207"],
   "withdrawn_trials": [
     {
       "campaign_id": "opening_range_trial_20261117",
@@ -21,6 +21,16 @@
       "budget_consumed": false,
       "superseded_by": "opening_range_trial_20261118",
       "reason": "The one-time acquisition refused on 2022-03-08 (opening bars for 1041 of 1161 names; a provider outage for NYSE-listed stocks) and wrote no manifest. The owner decided on 2026-11-18, before any scoring, to leave that session unscored. The exclusion changes the contract hash and a registered contract is immutable in the ledger, so the same trial is registered again under opening_range_trial_20261118 with no other rule changed. No claim was made, so no budget was used and none is carried over or reused."
+    },
+    {
+      "campaign_id": "earnings_announcement_trial_20261206",
+      "status": "withdrawn_before_any_claim",
+      "date": "2026-12-07",
+      "ledger": "artifacts/earnings_announcement_trial_20261206/campaign_state.json",
+      "trials_claimed": 0,
+      "budget_consumed": false,
+      "superseded_by": "earnings_announcement_trial_20261207",
+      "reason": "Its official dates-only support audit blocked on acceptance_lag_share_above_maximum (0.1325 against 0.10) and own_release_inside_ranking_window (131 against 0). Diagnosed from filing dates alone: the acceptance-lag rule dated a release by its period of report however old it was, and for many filings that date is the fiscal period end, which put recorded releases before the entry. The rule is corrected to the Form 8-K filing deadline; the change alters the contract hash and a registered contract is immutable in the ledger, so the trial is registered again under earnings_announcement_trial_20261207. No claim was made, so no budget was used and none is carried over or reused."
     }
   ],
   "amendments": [
@@ -96,6 +106,14 @@
       "contract": "config/earnings_announcement_trial_campaign.json",
       "ledger": "artifacts/earnings_announcement_trial_20261206/campaign_state.json",
       "scope": "one registered development trial of buying 500 liquid US common stocks in the closing auction six sessions before each predicted earnings release and selling in the closing auction once the release is public on EDGAR (time stop five sessions after the predicted session), 2005-2025 daily data, long-only; training block, holdout and real-money gate unchanged"
+    },
+    {
+      "date": "2026-12-07",
+      "record": "docs/RESEARCH_RESET_AMENDMENT_20261207_EARNINGS_REDATING.md",
+      "campaign_id": "earnings_announcement_trial_20261207",
+      "contract": "config/earnings_announcement_trial_20261207_campaign.json",
+      "ledger": "artifacts/earnings_announcement_trial_20261207/campaign_state.json",
+      "scope": "re-registration of the earnings announcement trial with release dating bounded by the Form 8-K filing deadline, the acceptance-lag share and the ranking-window count reported only, and at most 0.01 of eligible entries strictly after their recorded release session; no other rule changed; replaces earnings_announcement_trial_20261206, withdrawn before any claim; training block, holdout and real-money gate unchanged"
     }
   ],
   "promotion_authority": false

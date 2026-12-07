@@ -1450,10 +1450,14 @@ def test_a_co_registrant_accession_with_an_invalid_header_is_left_out_under_both
         edgar.write_filings(source, tmp_path / "out2", _header_settings(headers, 0.49), fetch_dir=fetch_dir)
 
 
-# --- the registered contract (December 6, 2026) ---------------------------------------------------------
+# --- the registered contract (December 6, 2026; withdrawn before any claim on December 7) ----------------
 
 REGISTERED = REPO / "config/earnings_announcement_trial_campaign.json"
 CAMPAIGN_ID = "earnings_announcement_trial_20261206"
+# A registered contract is immutable: the December 6 file and its record stay byte-identical after the withdrawal.
+REGISTERED_FILE_SHA256 = "cacf24d810b8f0e5054a3f1663e8024e8ed04e85746ed5f572fbf399320e9cd0"
+REGISTERED_RECORD_SHA256 = "4bcc7490f3cb982c04352fc8186e2a36bcb61836b024e3dde359aea6602112e1"
+REGISTERED_CONTRACT_HASH = "f8d9362ce095f9714b7af1c852cdbae23db2fefbeefa08a171e605508a042831"
 
 
 def _leaves(payload, prefix=""):
@@ -1480,7 +1484,7 @@ def test_the_registered_contract_is_the_draft_with_only_registration_fields_chan
     spec, draft_spec = trial.contract_spec(registered), trial.contract_spec(draft | {"campaign_id": CAMPAIGN_ID})
     assert spec == draft_spec
     reset = json.loads(POLICY.read_text())
-    assert CAMPAIGN_ID in reset["registered_trials"]
+    assert CAMPAIGN_ID not in reset["registered_trials"]  # withdrawn on 2026-12-07: it can no longer audit or fit
     entry = next(a for a in reset["amendments"] if a["campaign_id"] == CAMPAIGN_ID)
     assert entry["contract"] == "config/earnings_announcement_trial_campaign.json" and (REPO / entry["record"]).is_file()
     assert entry["ledger"] == f"artifacts/{CAMPAIGN_ID}/campaign_state.json" and entry["date"] == "2026-12-06"
@@ -1493,7 +1497,14 @@ def test_the_registered_contract_is_the_draft_with_only_registration_fields_chan
     assert result["status"] == "contract_valid" and result["registered"] is True and result["campaign_id"] == CAMPAIGN_ID
 
 
-# --- the draft re-dated contract (not registered) ---------------------------------------------------------
+def test_the_withdrawn_december_6_contract_and_record_are_unchanged():
+    assert hashlib.sha256(REGISTERED.read_bytes()).hexdigest() == REGISTERED_FILE_SHA256
+    assert hashlib.sha256((REPO / "docs/RESEARCH_RESET_AMENDMENT_20261206_EARNINGS.md").read_bytes()).hexdigest() == (
+        REGISTERED_RECORD_SHA256)
+    assert trial.contract_hash(json.loads(REGISTERED.read_text())) == REGISTERED_CONTRACT_HASH
+
+
+# --- the draft re-dated contract (registered on December 7 as earnings_announcement_trial_20261207) ------
 
 REDATING_DRAFT = REPO / "docs/drafts/EARNINGS_REDATING_CONTRACT_DRAFT.json"
 
@@ -1525,3 +1536,62 @@ def test_the_redating_draft_differs_from_the_registered_contract_only_in_the_dat
     assert spec.max_lag_share is None and spec.max_after_release_share == 0.01 and spec.max_own_release_in_window is None
     assert dataclasses.replace(spec, lag_rule=trial.LAG_RULE_ALWAYS, max_lag_share=0.10, max_own_release_in_window=0,
                                max_after_release_share=None) == registered_spec  # nothing else differs
+
+
+# --- the re-dated contract (registered December 7, 2026) ----------------------------------------------------
+
+REDATED = REPO / "config/earnings_announcement_trial_20261207_campaign.json"
+REDATED_ID = "earnings_announcement_trial_20261207"
+REDATED_RECORD = "docs/RESEARCH_RESET_AMENDMENT_20261207_EARNINGS_REDATING.md"
+
+
+def test_the_redated_contract_is_the_redating_draft_with_only_registration_fields_changed(tmp_path):
+    registered, draft = json.loads(REDATED.read_text()), json.loads(REDATING_DRAFT.read_text())
+    assert registered["status"] == "registered" and registered["campaign_id"] == REDATED_ID
+    assert "draft_notice" not in registered and REDATED_RECORD in registered["authorization"]
+    assert "Yes, do it" in registered["authorization"]
+    assert registered["promotion_authority"] is False and registered["runtime_authority"] is False
+    acceptance = registered["owner_decisions"]["registration_acceptance"]
+    assert acceptance["date"] == "2026-12-07" and acceptance["words"] == "Yes, do it"
+    assert [point.split(".")[0] for point in acceptance["accepted_points"]] == [str(k) for k in range(1, 12)]
+    assert "closes as blocked, with no further loosening" in acceptance["accepted_points"][10]
+    superseded = registered["supersedes"]
+    assert (superseded["campaign_id"], superseded["status"], superseded["withdrawn"]) == (
+        CAMPAIGN_ID, "withdrawn_before_any_claim", "2026-12-07")
+    assert superseded["contract_hash"] == REGISTERED_CONTRACT_HASH == trial.contract_hash(json.loads(REGISTERED.read_text()))
+    old, new = _leaves(draft), _leaves(registered)
+    changed = {path for path in set(old) | set(new) if old.get(path) != new.get(path)}
+    prefixes = ("supersedes.", "owner_decisions.registration_acceptance.")
+    assert {p for p in changed if not p.startswith(prefixes)} == {"campaign_id", "status", "draft_notice", "authorization"}
+    # No rule, parameter, threshold, cost or seed differs from the draft the owner was shown.
+    spec, draft_spec = trial.contract_spec(registered), trial.contract_spec(draft | {"campaign_id": REDATED_ID})
+    assert spec == draft_spec
+    assert (spec.lag_rule, spec.max_lag_share, spec.max_own_release_in_window, spec.max_after_release_share) == (
+        trial.LAG_RULE_WITHIN_DEADLINE, None, None, 0.01)
+    reset = json.loads(POLICY.read_text())
+    assert reset["enabled"] is True and REDATED_ID in reset["registered_trials"]
+    entry = next(a for a in reset["amendments"] if a["campaign_id"] == REDATED_ID)
+    assert entry["contract"] == "config/earnings_announcement_trial_20261207_campaign.json" and entry["record"] == REDATED_RECORD
+    assert (REPO / entry["record"]).is_file() and entry["date"] == "2026-12-07"
+    assert entry["ledger"] == f"artifacts/{REDATED_ID}/campaign_state.json"
+    assert [(w["campaign_id"], w["status"], w["trials_claimed"], w["budget_consumed"], w["superseded_by"])
+            for w in reset["withdrawn_trials"] if w["campaign_id"] == CAMPAIGN_ID] == [
+        (CAMPAIGN_ID, "withdrawn_before_any_claim", 0, False, REDATED_ID)]
+    trial.check_contract_holdout(registered, HOLDOUT)
+    _policy(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "config/registered.json").write_text(REDATED.read_text())
+    result = trial.run(tmp_path, mode="validate-contract", contract_path=Path("config/registered.json"),
+                       output_dir=tmp_path / "artifacts/out")
+    assert result["status"] == "contract_valid" and result["registered"] is True and result["campaign_id"] == REDATED_ID
+    assert result["contract_hash"] == trial.contract_hash(registered)
+
+
+def test_the_withdrawn_december_6_trial_can_no_longer_be_audited_under_the_repository_policy(tmp_path):
+    reset = json.loads(POLICY.read_text())
+    _policy(tmp_path, registered_trials=reset["registered_trials"])
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "config/withdrawn.json").write_text(REGISTERED.read_text())
+    with pytest.raises(ValueError, match="registered_trials"):  # refused before any ledger or data is read
+        trial.run(tmp_path, mode="support-audit", contract_path=Path("config/withdrawn.json"),
+                  output_dir=tmp_path / "artifacts/out", data_manifest=tmp_path / "missing_manifest.json")
