@@ -7,8 +7,9 @@ For [the draft record](EARNINGS_REDATING_RECORD_DRAFT.md) and
 seeing the scratch dry run (lag share 0.1138; 3 events with their own release in the
 ranking window), the owner accepted the recommendation for items (a) and (d)
 ("let's do it"). Those choices were made **after seeing the numbers they concern**.
-The draft contract now differs from the registered one in the dating rule and in
-those two thresholds only. Nothing is registered until the owner's word at
+On 2026-12-07 the choice for (d) was withdrawn and replaced by a ceiling chosen
+**before** its number was seen (item (d)). The draft contract now differs from the
+registered one in the dating rule and in those support gates only. Nothing is registered until the owner's word at
 re-registration. The options and their costs are kept below as the record of what
 was weighed.
 
@@ -128,18 +129,40 @@ threshold); it is part of acceptance point 9 at re-registration (record, section
 
 ## (d) The own-release-inside-ranking-window rule
 
-**Chosen: option 2, a counted tolerance of 1 in 10,000.** The count ceiling (0)
-becomes `null` and `maximum_share_events_with_own_release_in_ranking_window: 0.0001`
-replaces it: the audit blocks when flagged events / eligible events is greater than
-0.0001; flagged events stay in the score and are reported. The reason as recorded:
-on an EDGAR-only basis an announcement filed one to four business days later cannot
-be seen at entry; these trades are what the strategy would really have made;
-dropping them would be a hindsight filter. **Rejected:** 1 (the trial could not
-run), 3 (a hindsight filter), 4 (a different data source and hypothesis). With it,
-wider reported numbers (no threshold) count every entry on or after the release
-session that the filing did not yet show, split by how the release was dated, with
-the clean lower bound of entries strictly after the release session (decision C in
-the record).
+**Chosen (2026-12-07): option 2 in a different form, a 1% ceiling on the clean
+lower bound, set blind.** The count ceiling (0) becomes `null`: the ranking-window
+count is reported and never blocks. In its place,
+`maximum_share_events_release_session_before_entry_session_filing_not_visible: 0.01`
+limits every entry whose release session is strictly before the entry session while
+the filing was not yet visible (of which the ranking-window events are a subset).
+The audit blocks with `entries_after_release_share_above_maximum` when that count
+divided by eligible events is greater than 0.01; exactly 0.01 passes. Flagged events
+stay in the score and are reported; nothing in scoring changes.
+
+- **Withdrawn:** the first choice of 2026-12-06, a tolerance of 1 in 10,000
+  (`0.0001`) on the ranking-window count. Review showed it admits exactly the 3
+  events seen in the first dry run (3 of 36,134): it was the value that passes.
+- **Chosen blind:** the owner chose 0.01 on 2026-12-07 before anyone had seen the
+  number it applies to. The builder and the reviewer never computed it on the real
+  files; a second scratch dry run (2026-12-06/07, under the draft commit 55e86eef7)
+  had written an unsplit version to a scratch file that the orchestrating session
+  deliberately did not open before the decision. Known when choosing: the
+  ranking-window subset is 3 (so the number is at least 3 of 36,134) and the lag
+  share is 0.1138.
+- **Why 1%:** a judgment, not a derived value: a test remains a test of
+  pre-announcement trades if at most 1 trade in 100 was bought after the news.
+- **If the audit blocks on this ceiling, the trial closes as blocked;** no further
+  loosening will be proposed.
+
+The reason for keeping the trades in the score stands: on an EDGAR-only basis an
+announcement filed one to four business days later cannot be seen at entry; these
+trades are what the strategy would really have made; dropping them would be a
+hindsight filter. **Rejected:** 1 (the trial could not run), 3 (a hindsight filter),
+4 (a different data source and hypothesis). The other wider numbers stay reported
+only (no threshold): every entry on or after the release session that the filing
+did not yet show, split by how the release was dated (acceptance time or report
+date, and the parts on the entry session), next to the clean lower bound that the
+ceiling limits (decision C in the record).
 
 **Question:** what happens to
 `support_thresholds.maximum_events_with_own_release_in_ranking_window` (0)?
@@ -156,7 +179,8 @@ release at entry; the filing is dated R = D, which lies inside the new month's
 ranking window. The scratch dry run of the support audit under the draft contract
 (2026-12-06, dates only; record, section 5) counted **3** such events, against 131
 under the registered rule, and blocked on this check against the registered count
-ceiling of 0. This item was decided after seeing that number.
+ceiling of 0. The first choice on this item was made after seeing that number and
+was withdrawn; the final one limits a different number, which had not been seen.
 
 **Options:**
 

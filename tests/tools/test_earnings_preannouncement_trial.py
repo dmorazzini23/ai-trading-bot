@@ -1251,6 +1251,21 @@ def test_the_scale_dry_run_runs_the_fit_path_on_a_throwaway_ledger_only(tmp_path
                     "--dry-run-scale"])
 
 
+def test_the_scale_dry_run_loosens_the_after_release_ceiling_and_keeps_the_count_report_only(tmp_path):
+    gates = json.loads(EXAMPLE.read_text())  # the example contract with the draft's gates (count null, share 0.01)
+    gates["release_session_rule"]["acceptance_lag_rule"] = trial.LAG_RULE_WITHIN_DEADLINE
+    gates["support_thresholds"].update({"maximum_events_with_own_release_in_ranking_window": None,
+                                        trial.AFTER_RELEASE_SHARE_KEY: 0.01})
+    path = tmp_path / "gates.json"
+    path.write_text(json.dumps(gates))
+    result = trial.dry_run_scale(path, tmp_path / "out", securities=60, seed=1)
+    state = json.loads((Path(result["throwaway_root"]) / f"artifacts/{trial.DRY_RUN_CAMPAIGN}/campaign_state.json").read_text())
+    thresholds = state["contract"]["support_thresholds"]
+    assert thresholds[trial.AFTER_RELEASE_SHARE_KEY] == 1  # loosened like the other ceilings
+    assert thresholds["maximum_events_with_own_release_in_ranking_window"] is None  # still report only
+    assert result["status"] == "dry_run_complete"
+
+
 # --- late acceptances, the dated-existence master and the audit's coverage counts --------------------------
 
 def test_federal_business_days_follow_5_usc_6103_with_observed_days():
@@ -1563,23 +1578,38 @@ def test_the_registered_rule_reproduces_main_s_filing_counts_and_support_summary
 NEW_RULE = dict(release_session_rule__acceptance_lag_rule=trial.LAG_RULE_WITHIN_DEADLINE)
 
 
-def _share_spec(share, **changes):
-    payload = contract(**NEW_RULE, support_thresholds__maximum_events_with_own_release_in_ranking_window=None, **changes)
-    payload["support_thresholds"][trial.OWN_RELEASE_SHARE_KEY] = share
+DRAFT_CEILING = 0.01  # the owner's blind choice of 2026-12-07 for the clean lower bound
+
+
+def _ceiling_spec(share, count=None, **changes):
+    """A contract under the deadline-bounded rule with the after-release share ceiling (and, by default, the
+    ranking-window count reported only), as in the re-registration draft."""
+    payload = contract(**NEW_RULE, support_thresholds__maximum_events_with_own_release_in_ranking_window=count, **changes)
+    payload["support_thresholds"][trial.AFTER_RELEASE_SHARE_KEY] = share
     return trial.contract_spec(payload)
 
 
-def test_exactly_one_own_release_ceiling_is_stated():
-    assert _share_spec(0.0001).max_own_release_share == 0.0001 and _share_spec(0.0001).max_own_release_in_window is None
-    assert SPEC.max_own_release_in_window == 0 and SPEC.max_own_release_share is None  # a contract without the key
-    both = contract()
-    both["support_thresholds"][trial.OWN_RELEASE_SHARE_KEY] = 0.0001
-    with pytest.raises(ValueError, match="exactly one own-release ceiling"):
-        trial.contract_spec(both)
-    with pytest.raises(ValueError, match="exactly one own-release ceiling"):
+def test_a_contract_states_at_least_one_gate_on_entries_after_the_release():
+    assert trial.AFTER_RELEASE_SHARE_KEY == "maximum_share_events_release_session_before_entry_session_filing_not_visible"
+    assert SPEC.max_own_release_in_window == 0 and SPEC.max_after_release_share is None  # registered: count 0, no key
+    draft = _ceiling_spec(DRAFT_CEILING)  # the draft: count null (report only), share ceiling 0.01
+    assert draft.max_own_release_in_window is None and draft.max_after_release_share == DRAFT_CEILING
+    both = _ceiling_spec(DRAFT_CEILING, count=0)  # both gates may be stated
+    assert both.max_own_release_in_window == 0 and both.max_after_release_share == DRAFT_CEILING
+    assert _ceiling_spec(0).max_after_release_share == 0 and _ceiling_spec(1).max_after_release_share == 1
+    with pytest.raises(ValueError, match="at least one gate on entries after the release"):
+        trial.contract_spec(contract(**NEW_RULE, support_thresholds__maximum_events_with_own_release_in_ranking_window=None))
+    with pytest.raises(ValueError, match="at least one gate on entries after the release"):
         trial.contract_spec(contract(support_thresholds__maximum_events_with_own_release_in_ranking_window=None))
+    registered_rule = contract()  # the events the share limits are counted under the deadline-bounded rule only
+    registered_rule["support_thresholds"][trial.AFTER_RELEASE_SHARE_KEY] = DRAFT_CEILING
+    with pytest.raises(ValueError, match="needs release_session_rule.acceptance_lag_rule"):
+        trial.contract_spec(registered_rule)
+    for bad in (1.5, -0.01, "0.01", True):
+        with pytest.raises((ValueError, TypeError)):
+            _ceiling_spec(bad)
     with pytest.raises(ValueError):
-        _share_spec(1.5)
+        _ceiling_spec(DRAFT_CEILING, count=-1)
 
 
 def test_a_null_lag_ceiling_reports_the_share_and_never_blocks(tmp_path):
@@ -1652,32 +1682,66 @@ def test_entries_after_the_release_but_before_the_filing_are_counted_under_the_n
     assert not any(key.startswith(("events_entered_after_release", "events_release_session_before")) for key in old)
 
 
-def test_the_own_release_share_ceiling_blocks_only_above_the_share(tmp_path):
+def _events_with_lower_bound(tmp_path, eligible_wanted, flagged):
+    """Synthetic events cut to ``eligible_wanted`` eligible events (weight 0 for the rest), all ordinary except
+    ``flagged`` of them released mid-month two sessions before entry and filed the session after entry."""
+    events, panel, universe = schedule(inputs(), contract(**NEW_RULE), tmp_path=tmp_path)
+    events = events.copy()
+    eligible = list(events.index[(events.status == trial.ENTERED) & (events.weight > 0)])
+    assert len(eligible) > eligible_wanted
+    events.loc[eligible[eligible_wanted:], "weight"] = 0.0
+    eligible = eligible[:eligible_wanted]
+    entry = events.loc[eligible, "entry_index"].astype(int)
+    events.loc[eligible, "next_release_index"] = entry + 3
+    events.loc[eligible, "next_release_visible_index"] = entry + 3
+    starts = trial.month_starts(CAL)
+    mid = [i for i in eligible if int(events.at[i, "entry_index"]) - starts[str(events.at[i, "entry_session"])[:7]] >= 5]
+    for position in mid[:flagged]:
+        e = int(events.at[position, "entry_index"])
+        events.loc[position, ["next_release_index", "next_release_visible_index"]] = [e - 2, e + 1]
+    return events, panel, universe
+
+
+@pytest.mark.parametrize(("flagged", "blocks"), [(4, False), (5, True)])
+def test_the_after_release_share_ceiling_passes_at_one_percent_and_blocks_just_above(tmp_path, flagged, blocks):
+    events, panel, universe = _events_with_lower_bound(tmp_path, 400, flagged)
+    spec = _ceiling_spec(DRAFT_CEILING, support_thresholds__eligible_event_definition="entered_with_positive_weight")
+    summary = trial.support_summary(panel, universe, events, spec)  # eligible as in the draft: positive weight
+    assert summary["eligible_events"] == 400
+    assert summary["events_release_session_before_entry_session_filing_not_visible"] == flagged
+    assert summary["events_release_session_before_entry_session_filing_not_visible_share"] == flagged / 400
+    assert summary["minimum_required"][trial.AFTER_RELEASE_SHARE_KEY] == DRAFT_CEILING
+    assert ("entries_after_release_share_above_maximum" in summary["blocking_reasons"]) is blocks  # 4/400 = 0.01 passes
+
+
+def test_under_the_draft_the_ranking_window_count_is_reported_and_does_not_block(tmp_path):
     events, panel, universe, eligible = _events_with_cases(tmp_path)
-    flagged = 1 / eligible  # the month-boundary case
-    at = trial.support_summary(panel, universe, events, _share_spec(flagged))
-    assert at["events_with_own_release_in_ranking_window_share"] == flagged
-    assert at["minimum_required"][trial.OWN_RELEASE_SHARE_KEY] == flagged
-    assert "own_release_inside_ranking_window" not in at["blocking_reasons"]  # at the share: allowed, kept, reported
-    above = trial.support_summary(panel, universe, events, _share_spec(flagged * (1 - 1e-9)))
-    assert "own_release_inside_ranking_window" in above["blocking_reasons"]  # just above the share: blocks
-    count = trial.support_summary(panel, universe, events, SPEC)  # the registered count ceiling of 0
+    draft = trial.support_summary(panel, universe, events, _ceiling_spec(DRAFT_CEILING))
+    assert draft["events_with_own_release_in_ranking_window"] == 1  # the month-boundary case, reported
+    assert draft["minimum_required"]["maximum_events_with_own_release_in_ranking_window"] is None
+    assert draft["events_release_session_before_entry_session_filing_not_visible_share"] == 2 / eligible <= DRAFT_CEILING
+    assert "own_release_inside_ranking_window" not in draft["blocking_reasons"]
+    assert "entries_after_release_share_above_maximum" not in draft["blocking_reasons"]
+    count = trial.support_summary(panel, universe, events, _ceiling_spec(DRAFT_CEILING, count=0))  # both gates stated
     assert "own_release_inside_ranking_window" in count["blocking_reasons"]
-    assert "events_with_own_release_in_ranking_window_share" not in count
+    registered = trial.support_summary(panel, universe, events, SPEC)  # the registered count ceiling of 0
+    assert "own_release_inside_ranking_window" in registered["blocking_reasons"]
+    assert trial.AFTER_RELEASE_SHARE_KEY not in registered["minimum_required"]
+    assert "entries_after_release_share_above_maximum" not in registered["blocking_reasons"]
 
 
-
-def test_a_support_audit_runs_end_to_end_on_a_contract_with_the_share_ceiling(tmp_path):
+def test_a_support_audit_runs_end_to_end_on_a_contract_with_the_after_release_ceiling(tmp_path):
     payload = contract(**NEW_RULE, support_thresholds__maximum_events_with_own_release_in_ranking_window=None,
                        support_thresholds__maximum_acceptance_lag_share=None)
-    payload["support_thresholds"][trial.OWN_RELEASE_SHARE_KEY] = 0.0001
+    payload["support_thresholds"][trial.AFTER_RELEASE_SHARE_KEY] = DRAFT_CEILING
     state_path, manifest = _register(tmp_path, payload)
     audit = _run(tmp_path, "support-audit", manifest)
-    assert audit["minimum_required"][trial.OWN_RELEASE_SHARE_KEY] == 0.0001
+    assert audit["minimum_required"][trial.AFTER_RELEASE_SHARE_KEY] == DRAFT_CEILING
     assert audit["minimum_required"]["maximum_events_with_own_release_in_ranking_window"] is None
     assert audit["minimum_required"]["maximum_acceptance_lag_share"] is None
-    assert "events_with_own_release_in_ranking_window_share" in audit and audit["acceptance_lag_rule"] == trial.LAG_RULE_WITHIN_DEADLINE
-    assert "events_release_session_before_entry_session_filing_not_visible" in audit
+    assert "events_with_own_release_in_ranking_window" in audit and audit["acceptance_lag_rule"] == trial.LAG_RULE_WITHIN_DEADLINE
+    assert "events_release_session_before_entry_session_filing_not_visible_share" in audit
+    assert "own_release_inside_ranking_window" not in audit["blocking_reasons"]
     assert "acceptance_lag_share_above_maximum" not in audit["blocking_reasons"]
     assert json.loads((tmp_path / "artifacts/out/support_audit.json").read_text())["status"] == audit["status"]
     assert json.loads(state_path.read_text())["trials"] == []

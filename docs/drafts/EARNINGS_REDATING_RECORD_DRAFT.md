@@ -188,17 +188,22 @@ of this branch; the runner code is identical in both draft commits):
   universe member-months never parsed or not found at fetch 0; filings beyond the
   deadline 0.0187 (1,887; 1,446 with a month-end period of report; reported only).
 
-**The owner decided (a) and (d) on 2026-12-06 knowing these two numbers (0.1138
-and 3), that is, after seeing them (section 6).** The re-registration record must
-say so. No other threshold is changed.
+**The owner decided (a) on 2026-12-06 knowing these two numbers (0.1138 and 3),
+that is, after seeing them (section 6, decision A).** The first choice for (d), a
+0.0001 share ceiling on the ranking-window count, was also made after seeing them;
+it was withdrawn and replaced on 2026-12-07 by a ceiling chosen before its number
+was seen (section 6, decision B). The re-registration record must say so. No other
+threshold is changed.
 
-## 6. Owner decisions of 2026-12-06, made after seeing 0.1138 and 3
+## 6. Owner decisions of 2026-12-06 (after seeing 0.1138 and 3) and 2026-12-07 (blind)
 
 The owner accepted the orchestrating session's recommendation ("let's do it") on
 2026-12-06, after seeing the scratch dry run's lag share (0.1138) and its count of
-events with their own release in the ranking window (3). Both decisions are
-therefore made after seeing the numbers they concern, and the re-registration record
-must say so. No other threshold, rule, cost or seed changes.
+events with their own release in the ranking window (3). Decision A and the
+withdrawn first form of decision B were therefore made after seeing the numbers they
+concern. Decision B in its final form was made on 2026-12-07 before its number was
+seen. The re-registration record must say both. No other threshold, rule, cost or
+seed changes.
 
 **A. Acceptance-lag ceiling: report only.**
 `support_thresholds.maximum_acceptance_lag_share: null` (instead of 0.10), in the
@@ -219,21 +224,50 @@ sets use the release session R of a filing that was not yet visible at entry. Th
 is fine for gates and reports, which look back on the whole record; none of them
 feeds a trading decision.
 
-**B. Own release inside the ranking window: a share of 1 in 10,000.**
-The count ceiling `support_thresholds.maximum_events_with_own_release_in_ranking_window`
-(0) becomes `null`, and the new
-`support_thresholds.maximum_share_events_with_own_release_in_ranking_window: 0.0001`
-takes its place. The check blocks when the flagged events divided by the eligible
-events (entered with positive weight, A22) is **greater than** 0.0001; at exactly
-0.0001 it passes. Flagged events stay in the score and are reported (count and
-share). A contract states exactly one of the two ceilings; the registered contract
-keeps its count ceiling of 0 and behaves exactly as before. Reasons: on an
-EDGAR-only basis an announcement filed one to four business days later cannot be
-seen at entry; these trades are what the strategy would really have made; dropping
-them would be a hindsight filter.
+**B. Entries after the release: a ceiling of 1% on the clean lower bound, set
+blind (2026-12-07; replaces the 0.0001 proposal of 2026-12-06).**
+`support_thresholds.maximum_share_events_release_session_before_entry_session_filing_not_visible: 0.01`.
+The audit blocks with the reason `entries_after_release_share_above_maximum` when
+`events_release_session_before_entry_session_filing_not_visible` (decision C: R
+strictly before the entry session, filing not yet visible) divided by the eligible
+events (entered with positive weight, A22) is **greater than** 0.01; at exactly 0.01
+it passes. The count ceiling
+`support_thresholds.maximum_events_with_own_release_in_ranking_window` (0) becomes
+`null`: the ranking-window count is still computed and reported, and it never
+blocks under this contract (it is a subset of the lower bound, so the 1% ceiling
+covers it). Flagged events stay in the score; nothing in scoring changes. A contract
+states at least one of the two gates; the new ceiling is accepted only with the
+deadline-bounded dating rule, under which the events it limits are counted. The
+registered contract (count 0, no new key) behaves exactly as before.
 
-**C. New reported numbers (no threshold).** Under the corrected dating rule only,
-the support audit reports, over eligible events (entered with positive weight):
+- *Withdrawn first proposal.* On 2026-12-06 the owner had accepted a share ceiling
+  of 0.0001 on the ranking-window count. Review showed that 0.0001 of 36,134
+  eligible events admits exactly the 3 events seen in the first dry run (3 / 36,134
+  = 0.000083): it was the value that passes. It was withdrawn, and its key and code
+  were removed from the draft and the runner.
+- *Chosen blind.* The owner chose the 0.01 ceiling on 2026-12-07 ("Continue with
+  your recommendations") **before anyone had seen the number it applies to.** The
+  lower bound had never been computed on the real files by the builder or the
+  reviewer. A second scratch dry run (2026-12-06/07, under the draft commit
+  55e86eef7) had written an unsplit version of the decision C numbers to a scratch
+  file, which the orchestrating session deliberately did not open before the
+  decision.
+- *What was known when choosing:* the ranking-window subset is 3, so the lower
+  bound is at least 3 of 36,134; and the lag share is 0.1138.
+- *Why 1%:* a judgment, not a derived value. A test remains a test of
+  pre-announcement trades if at most 1 trade in 100 was bought after the news.
+- *If the audit blocks on this ceiling, the trial closes as blocked; no further
+  loosening will be proposed.*
+
+The reasons for keeping the flagged trades in the score stand: on an EDGAR-only
+basis an announcement filed one to four business days later cannot be seen at
+entry; these trades are what the strategy would really have made; dropping them
+would be a hindsight filter.
+
+**C. New reported numbers.** Under the corrected dating rule only, the support
+audit reports, over eligible events (entered with positive weight), the numbers
+below. Only the lower-bound share has a threshold (decision B); the rest are
+reported only:
 
 - `events_entered_after_release_before_filing_visible` (count) and `..._share`:
   events whose recorded release session R is **on or before** the entry session
@@ -259,7 +293,9 @@ the support audit reports, over eligible events (entered with positive weight):
   subset of the lower bound, so the numbers reconcile.
 
 These numbers catch every such trade, not only the month-boundary ones the
-ranking-window check sees. They have not been computed on the real files yet.
+ranking-window check sees. Nobody has seen them on the real files: the builder and
+the reviewer never computed them there, and the unsplit version written by the
+second scratch dry run was not opened before decision B.
 
 **Acceptance points for re-registration.** The eight points accepted on 2026-12-06
 stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
@@ -270,13 +306,19 @@ stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
    EDGAR accepts it, so an entry can fall after a release that was already public.
 10. The acceptance-lag share is reported only (decision A), decided after seeing
     0.1138.
-11. Events whose own release is inside the ranking window may be at most 0.0001 of
-    eligible events and stay in the score (decision B), decided after seeing 3; the
-    wider counts of entries after the release (decision C) are reported only.
+11. Entries whose release session is strictly before the entry session while the
+    filing was not yet visible may be at most 0.01 of eligible events (exactly 0.01
+    passes) and stay in the score (decision B). The ceiling was chosen on 2026-12-07
+    before the number was seen, as a judgment; the earlier 0.0001 proposal was
+    withdrawn because it admitted exactly the 3 events already seen. If the audit
+    blocks on it, the trial closes as blocked, with no further loosening. The
+    ranking-window count and the other decision C numbers are reported only.
 
-**Second scratch dry run under the final draft:**
-`[TO BE ADDED: the second scratch dry run (number C and the final statuses), its
-date, what it read and what it did not read]`
+**Final scratch dry run under the final draft** (run by the orchestrating session
+on this draft's final commit):
+`[TO BE ADDED: the final scratch dry run (the decision C numbers, the lower-bound
+share against 0.01 and the final statuses), its date, what it read and what it did
+not read]`
 
 ## 7. After the owner's word (not before)
 

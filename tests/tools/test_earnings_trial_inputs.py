@@ -1507,19 +1507,21 @@ def test_the_redating_draft_differs_from_the_registered_contract_only_in_the_dat
     changed = {path for path in set(old) | set(new) if old.get(path) != new.get(path)}
     rules = {"release_session_rule.acceptance_lag_rule", "support_thresholds.maximum_acceptance_lag_share",
              "support_thresholds.maximum_events_with_own_release_in_ranking_window",
-             f"support_thresholds.{trial.OWN_RELEASE_SHARE_KEY}"}
+             f"support_thresholds.{trial.AFTER_RELEASE_SHARE_KEY}"}
     bookkeeping = {"campaign_id", "status", "draft_notice", "authorization"}
     prefixes = ("supersedes.", "owner_decisions.registration_acceptance.")
     assert {p for p in changed if not p.startswith(prefixes)} == rules | bookkeeping  # exactly these, every one changed
     assert (old["support_thresholds.maximum_acceptance_lag_share"], new["support_thresholds.maximum_acceptance_lag_share"]) == (0.1, None)
     assert old["support_thresholds.maximum_events_with_own_release_in_ranking_window"] == 0
     assert new["support_thresholds.maximum_events_with_own_release_in_ranking_window"] is None
-    assert new[f"support_thresholds.{trial.OWN_RELEASE_SHARE_KEY}"] == 0.0001
+    assert trial.AFTER_RELEASE_SHARE_KEY not in json.loads(REGISTERED.read_text())["support_thresholds"]
+    assert new[f"support_thresholds.{trial.AFTER_RELEASE_SHARE_KEY}"] == 0.01
+    assert not any("maximum_share_events_with_own_release" in path for path in new)  # the withdrawn 0.0001 key is gone
     with pytest.raises(trial.ContractFieldMissing, match="campaign_id"):  # the draft cannot be audited as it is
         trial.contract_spec(draft)
     spec = trial.contract_spec(draft | {"campaign_id": "earnings_announcement_trial_redating_test"})
     registered_spec = trial.contract_spec(registered)
     assert spec.lag_rule == trial.LAG_RULE_WITHIN_DEADLINE and registered_spec.lag_rule == trial.LAG_RULE_ALWAYS
-    assert spec.max_lag_share is None and spec.max_own_release_share == 0.0001 and spec.max_own_release_in_window is None
+    assert spec.max_lag_share is None and spec.max_after_release_share == 0.01 and spec.max_own_release_in_window is None
     assert dataclasses.replace(spec, lag_rule=trial.LAG_RULE_ALWAYS, max_lag_share=0.10, max_own_release_in_window=0,
-                               max_own_release_share=None) == registered_spec  # nothing else differs
+                               max_after_release_share=None) == registered_spec  # nothing else differs
