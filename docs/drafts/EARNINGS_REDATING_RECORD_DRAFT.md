@@ -338,11 +338,41 @@ stand, except that point 6's lag ceiling of 0.10 is replaced by point 10. Added:
     blocks on it, the trial closes as blocked, with no further loosening. The
     ranking-window count and the other decision C numbers are reported only.
 
-**Final scratch dry run under the final draft** (run by the orchestrating session
-on this draft's final commit):
-`[TO BE ADDED: the final scratch dry run (the decision C numbers, the lower-bound
-share against 0.01 and the final statuses), its date, what it read and what it did
-not read]`
+**Final scratch dry run under the final draft** (2026-12-07, about 06:25–06:38
+UTC, run by the orchestrating session with the runner at f43fc35e6):
+
+- *How:* the same method as the first scratch dry run (section 5). The draft
+  contract was copied outside every checkout with campaign_id
+  `earnings_announcement_trial_scratch_never_used`; the four parsers were re-run
+  under that contract's hash; `load_dates_panel`, `build_universe`,
+  `schedule_events` and `support_summary` were called directly. No ledger was
+  created, no campaign was registered, and nothing was written to any `artifacts/`
+  folder.
+- *Read:* filing dates and times, the securities master, and as-traded close and
+  volume. *Not read:* any adjusted price; no return or outcome statistic was
+  computed.
+- *Order:* this was the first time anyone read the after-release numbers. The 0.01
+  ceiling (309d79e95) and the stated limits of the lower bound (f43fc35e6) were
+  committed before it. The unsplit scratch file from the second scratch dry run
+  remains unread.
+- *Result:* status `support_possible_not_strategy_eligible`, no blocking reasons.
+  - `events_release_session_before_entry_session_filing_not_visible`: 54 of 36,134
+    eligible events = 0.00149, against the ceiling of 0.01: passes.
+  - `events_entered_after_release_before_filing_visible`: 97 (0.00268). Of these,
+    43 were on the entry session (1 dated from acceptance, 42 from the report
+    date). By dating source: 1 from acceptance, 96 from the report date. 3 were in
+    the ranking window.
+  - Reported only: `acceptance_lag_share` 0.1138;
+    `events_with_own_release_in_ranking_window` 3;
+    `acceptance_beyond_filing_deadline_share` 0.0187.
+  - Unchanged from the first scratch dry run: supported years 20; eligible events
+    36,134 (entered 36,161); capture-band share 0.906; within-one-session share
+    0.590; median universe 500; resolved-CIK share 0.9963; expected-window hour
+    share 0.4295; implausible-window hour share 0.0394.
+
+This scratch result is not the official support audit. After registration, the
+official dates-only support audit must still be run under the registered contract
+(section 7, step 3).
 
 ## 7. After the owner's word (not before)
 

@@ -182,6 +182,21 @@ deduplicated-away filing.
 - A second Item 2.02 filing removed by the dedupe rule in the same gap is never
   counted (a rare undercount).
 
+**Final scratch dry run** (2026-12-07, about 06:25–06:38 UTC, runner at f43fc35e6,
+dates only; details in the record, section 6). This was the first time anyone read
+the after-release numbers; the ceiling and the limits above were committed before
+it, and the second dry run's unsplit scratch file remains unread.
+- Status `support_possible_not_strategy_eligible`, no blocking reasons.
+- Lower bound: 54 of 36,134 eligible events = 0.00149, against the ceiling of 0.01:
+  passes.
+- Wider count: 97 (0.00268). Of these, 43 were on the entry session (1 dated from
+  acceptance, 42 from the report date); by dating source, 1 from acceptance and 96
+  from the report date; 3 were in the ranking window.
+- Reported only: lag share 0.1138; ranking-window count 3.
+
+It is not the official support audit, which must still be run under the registered
+contract after registration.
+
 **Question:** what happens to
 `support_thresholds.maximum_events_with_own_release_in_ranking_window` (0)?
 
