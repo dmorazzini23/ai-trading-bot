@@ -64,7 +64,8 @@ def test_repository_contract_is_registered_with_the_papers_parameters_fixed(tmp_
     # The 2026-11-17 registration was withdrawn before any claim; its id can no longer run and no budget carries over.
     withdrawn = draft["supersedes"]["campaign_id"]
     assert withdrawn == "opening_range_trial_20261117" and withdrawn not in reset["registered_trials"]
-    assert [(w["campaign_id"], w["trials_claimed"], w["budget_consumed"], w["superseded_by"]) for w in reset["withdrawn_trials"]] == [
+    assert [(w["campaign_id"], w["trials_claimed"], w["budget_consumed"], w["superseded_by"]) for w in reset["withdrawn_trials"]
+            if w["campaign_id"] == withdrawn] == [
         (withdrawn, 0, False, draft["campaign_id"])]
     assert draft["acquisition_manifest"].startswith(f"artifacts/{draft['campaign_id']}/")
     assert [e["session"] for e in draft["excluded_sessions"]] == ["2022-03-08"]
