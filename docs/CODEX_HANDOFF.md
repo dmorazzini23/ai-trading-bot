@@ -9,19 +9,26 @@
   as evidence (`config/research_reset.json` `withdrawn_trials`).
 - **Registered:** `earnings_announcement_trial_20261207`
   (`config/earnings_announcement_trial_20261207_campaign.json`, record
-  `docs/RESEARCH_RESET_AMENDMENT_20261207_EARNINGS_REDATING.md`), on branch
-  `claude/earnings-trial-redating`, not yet merged at the time of writing.
+  `docs/RESEARCH_RESET_AMENDMENT_20261207_EARNINGS_REDATING.md`), merged to
+  `main` at `60cbec1e6`. Contract hash `b4c34705…`.
   Changes from December 6: release dating bounded by the Form 8-K deadline;
   acceptance-lag share and ranking-window count reported only; at most 0.01
   of eligible entries strictly after their recorded release session (chosen
   blind; a block on it closes the trial, no further loosening).
-- **Not yet done at the time of writing:** the ledger
-  (`artifacts/earnings_announcement_trial_20261207/campaign_state.json` in the
-  main checkout, after merge), the parsers and manifest under the new hash
-  (inputs under `/home/aiuser/earnings-inputs/earnings_announcement_trial_20261207/`),
-  and the official dates-only support audit under the new hash. Scratch dry
-  runs passed (lower bound 54 of 36,134 = 0.00149) but are not the official
-  audit.
+- **Ledger:** `artifacts/earnings_announcement_trial_20261207/campaign_state.json`
+  in the main checkout (git-ignored; never delete that folder), registered
+  17:28 UTC December 7, no trial claimed. Inputs re-parsed under the new hash
+  into `/home/aiuser/earnings-inputs/earnings_announcement_trial_20261207/`.
+- **Official dates-only support audit (17:41-17:46 UTC December 7):** status
+  `support_possible_not_strategy_eligible`, no blocking reasons. Entries
+  strictly after the recorded release: 54 of 36,134 eligible (0.00149 against
+  the 0.01 ceiling). Supported years 20; capture-band share 0.906. Reported
+  only: acceptance-lag share 0.1138, ranking-window count 3. Result in
+  `artifacts/earnings_announcement_trial_20261207/support_audit/support_audit.json`.
+  No return has been computed.
+- **Tests:** targeted tests and market-hours validation only on the
+  registration commits; the full suite last passed on `f43fc35e6` (7,705
+  passed, 2 skipped) and is to be rerun after the December 7 close.
 - **Claim and `--fit`** need the owner's separate word; no return may be
   computed before it.
 
