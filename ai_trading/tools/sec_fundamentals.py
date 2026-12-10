@@ -58,7 +58,7 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   of its filings were compared, at least ``ACCEPTANCE_CONFIRM_SHARE`` of them agree with the New York reading and at most
   ``MAX_EARLIER_SHARE`` were earlier; ``refuted`` when it has enough comparisons but fails either share; ``unchecked``
   with fewer comparisons. The store is ``refuted`` if any quarter is, ``confirmed`` if every quarter is, else
-  ``unchecked``. The reader refuses a refuted store, and an unchecked one unless asked.
+  ``unchecked``. The reader refuses a refuted store, and an unchecked quarter unless the caller names it.
 * Public instant: the later of the earnings calendar's rule, imported (``earnings_calendar.public_instant``: the
   acceptance, except that a filing accepted at or after 17:30:00 New York time or on a day that is not a federal
   business day is public at 06:00 New York time on the next federal business day) and 06:00 New York time on the SEC's
@@ -78,16 +78,25 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   (name, SIC, addresses, former names, fiscal-year end), which can describe the company as of the file's build. Only
   the columns in ``SUB_FIELDS_READ`` are read.
 * Quarantine (append-only ``<root>/quarantine.jsonl``, which survives a deleted manifest): a company with a compared
-  filing whose real acceptance was later than the stored reading, or an accession whose two zip listings disagree on
-  anything but the acceptance, is quarantined from the public instant of the evidence (``effective_from_utc``). Before
-  that instant the company is read like any other, because a trial at that cut could not know of the quarantine; from
-  it on, the reader reports it ``quarantined`` and returns none of its facts. So the quarantine never acts on a cut
-  before its own evidence was public, and it is never a look-ahead universe filter.
+  filing whose real acceptance was later than the stored reading is quarantined from that filing's corrected public
+  instant; the companies of an accession whose two zip listings disagree on anything but the acceptance are quarantined
+  from the later of the filing's public instant and the later zip's posting (``zip_public_instant``: 06:00 New York,
+  ``FSDS_POSTING_LAG_DAYS`` after its quarter ends; the SEC states no posting date, so this is a conservative upper
+  bound). Before that instant (``effective_from_utc``) the company is read like any other, because a trial at that cut
+  could not know of the quarantine; from it on, the reader reports it ``quarantined`` and returns none of its facts.
+  So the quarantine never acts on a cut before its own evidence was public, and it is never a look-ahead universe
+  filter. Only a full (not format-check) build whose acceptance check is not refuted writes the log; any other build
+  lists what it would have written under ``quarantine_not_recorded`` (a refuted reading makes the evidence itself
+  unreliable). Residual risk of this choice: before the evidence instant, a quarantined company's uncompared filings
+  are read at the stored FSDS reading, which for this company was shown wrong once; every compared filing is
+  corrected, and the per-quarter cap of ``MAX_EARLIER_SHARE`` early readings bounds how often that reading is wrong.
 
 Reading: ``FundamentalsReader(root, ciks=..., tags=...)`` checks the manifest against the running code (schema,
-definition with ``rule_fingerprint``, the hash of this file) and reads each needed stored file once, hashed from the same
-bytes it parses, keeping only the requested companies' buckets, the requested tags and the columns it uses (memory is
-proportional to the facts returned, not to the store). ``.as_of(t)`` (or ``load_fundamentals(t, ...)`` for one cut)
+definition with ``rule_fingerprint``, the hash of this file) and reads, once each and hashed from the same bytes it
+parses, the submissions and the requested companies' buckets of every built quarter (the same files whatever the
+companies' filings), keeping only the requested tags and the columns it uses (memory is proportional to the facts kept,
+not to the store). Only ``as_of`` results are point in time: the reader's private state holds the whole window, and its
+public attributes are cut-independent. ``.as_of(t)`` (or ``load_fundamentals(t, ...)`` for one cut)
 returns, for each (cik, taxonomy, tag, ddate, qtrs, uom), the latest value and the first-reported value among the
 filings public at or before ``t`` (exact ``Decimal`` and float), each with the fields of the one filing that gave it,
 never anything later. Coverage is decided only from filings public at the cut: a requested company with no such filing
@@ -97,9 +106,12 @@ window's start (values filed before the window are missing there) is refused; th
 ``allow_incomplete_history``. Pin ``store_sha256``: a rebuild of the same inputs by the same rules keeps it.
 
 Pinning: the manifest pins this file's hash and, by behaviour, the rules imported from elsewhere (``rule_fingerprint``:
-``public_instant`` on a 15-minute grid with the 17:30 and 06:00 edges from 2013-12-01 to 2026-01-31, ``as_of_instant``
-on every date and the federal holidays of 2013-2026). An unrelated edit to another module does not block reading; an edit
-that changes a rule does, until ``build`` is rerun, which needs the raw zips: keep them.
+``public_instant`` at every minute of the special days, every holiday and the day after, daylight-saving change days
+and the first of each month, and every 15 minutes plus the 06:00 and 17:30 edge seconds of every other day, from
+2013-12-01 to 2026-01-31; ``as_of_instant`` on every date; the federal holidays of 2013-2026; about 6 s once per
+process). Outside the pin: a change confined to an off-grid minute of an ordinary day, and inputs outside that range.
+An unrelated edit to another module does not block reading; an edit that changes a rule does, until ``build`` is rerun,
+which needs the raw zips: keep them.
 
 Seams left for later work, not done here: mapping CIKs to the licensed price file's securities; discrete quarters
 derived from year-to-date values; ratios; any special handling of IFRS filers (their facts are stored as filed, under
@@ -165,6 +177,8 @@ RULE_GRID = (date(2013, 12, 1), date(2026, 1, 31))
 RULE_GRID_EDGES = (clock_time(5, 59, 59), clock_time(17, 29, 59), clock_time(17, 30, 0), clock_time(17, 30, 1),
                    clock_time(23, 59, 59))
 FILED_DAY_OPEN = clock_time(6, 0)
+# A quarterly zip is treated as public this many days after its quarter ends, at 06:00 New York (see zip_public_instant).
+FSDS_POSTING_LAG_DAYS = 60
 
 SEC_HOST = "www.sec.gov"
 FSDS_URL = "https://www.sec.gov/files/dera/data/financial-statement-data-sets/{quarter}.zip"
@@ -326,23 +340,49 @@ def history_complete_from(first_quarter: str) -> datetime:
     return _new_york_midnight(date(start.year + months // 12, months % 12 + 1, 1))
 
 
-@functools.lru_cache(maxsize=1)
-def rule_fingerprint() -> str:
-    """The behaviour of the imported rules on a fixed grid: ``public_instant`` every 15 minutes of every New York day
-    of ``RULE_GRID`` plus the 06:00 and 17:30 edges, ``as_of_instant`` on every date, and the federal holidays. Computed
-    once per process (about a second)."""
-    hasher = hashlib.sha256()
-    clocks = sorted({clock_time(m // 60, m % 60) for m in range(0, 1440, 15)} | set(RULE_GRID_EDGES))
+def _fine_days() -> set[date]:
+    """The days of ``RULE_GRID`` on which the rules behave specially: every federal holiday and the day after it, every
+    day whose New York UTC offset changes, and the first of every month."""
+    days: set[date] = set()
+    for year in range(RULE_GRID[0].year, RULE_GRID[1].year + 1):
+        for holiday in trial.federal_holidays(year):
+            days |= {holiday, holiday + timedelta(days=1)}
+        days |= {date(year, month, 1) for month in range(1, 13)}
     day = RULE_GRID[0]
     while day <= RULE_GRID[1]:
-        hasher.update(f"{day}|{as_of_instant(day).isoformat()}\n".encode())
-        for clock in clocks:
-            instant = datetime.combine(day, clock, NEW_YORK).astimezone(UTC)
-            hasher.update(f"{instant.isoformat()}>{public_instant(instant).isoformat()}\n".encode())
+        if datetime.combine(day, clock_time(0), NEW_YORK).utcoffset() != datetime.combine(
+                day + timedelta(days=1), clock_time(0), NEW_YORK).utcoffset():
+            days.add(day)
+        day += timedelta(days=1)
+    return {d for d in days if RULE_GRID[0] <= d <= RULE_GRID[1]}
+
+
+@functools.lru_cache(maxsize=1)
+def rule_fingerprint() -> str:
+    """The behaviour of the imported rules on a fixed grid, computed once per process (a few seconds):
+    ``public_instant`` at every minute of the special days (``_fine_days``) and every 15 minutes plus the 06:00 and
+    17:30 edge seconds (``RULE_GRID_EDGES``) of every other New York day of ``RULE_GRID``; ``as_of_instant`` on every
+    date and on fixed aware datetimes; the federal holidays of every year. Outside the pin: a change confined to an
+    off-grid minute of an ordinary day, and inputs before or after ``RULE_GRID`` (a filing accepted before 2013-12 or
+    after 2026-01 cannot be kept). A full minute grid was measured at about 40 s per process and not adopted."""
+    hasher = hashlib.sha256()
+    fine_days = _fine_days()
+    day = RULE_GRID[0]
+    while day <= RULE_GRID[1]:
+        midnight = datetime.combine(day, clock_time(0), NEW_YORK).astimezone(UTC)
+        length = int((datetime.combine(day + timedelta(days=1), clock_time(0), NEW_YORK).astimezone(UTC)
+                      - midnight).total_seconds() // 60)  # 1,380, 1,440 or 1,500 minutes
+        step = 1 if day in fine_days else 15
+        instants = [midnight + timedelta(minutes=m) for m in range(0, length, step)]
+        instants += [datetime.combine(day, edge, NEW_YORK).astimezone(UTC) for edge in RULE_GRID_EDGES]
+        hasher.update(f"{day}|{as_of_instant(day).timestamp():.0f}|".encode())
+        hasher.update(",".join(f"{public_instant(i).timestamp():.0f}" for i in instants).encode())
         day += timedelta(days=1)
     for year in range(RULE_GRID[0].year, RULE_GRID[1].year + 1):
         hasher.update(",".join(sorted(d.isoformat() for d in trial.federal_holidays(year))).encode())
-    hasher.update(as_of_instant(datetime(2020, 3, 9, 1, 30, tzinfo=UTC)).isoformat().encode())
+    for sample in (datetime(2020, 3, 9, 1, 30, tzinfo=UTC), datetime(2021, 11, 7, 1, 30, tzinfo=NEW_YORK),
+                   datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC)):
+        hasher.update(as_of_instant(sample).isoformat().encode())
     return hasher.hexdigest()
 
 
@@ -360,7 +400,10 @@ def definition(bound: str, first_quarter: str) -> dict[str, Any]:
                 taxonomy="version_prefix_or_custom_when_version_is_an_accession", sub_fields_read=list(SUB_FIELDS_READ),
                 acceptance_check=dict(per="source_quarter", minimum=MIN_COMPARISONS_PER_QUARTER,
                                       confirm_share=ACCEPTANCE_CONFIRM_SHARE, max_earlier_share=MAX_EARLIER_SHARE),
-                quarantine="from_public_instant_of_evidence_no_facts_from_then_on", buckets=FACT_BUCKETS,
+                quarantine="from_public_instant_of_evidence_no_facts_from_then_on_listing_conflicts_no_earlier_than_"
+                           f"later_zip_posting_quarter_end_plus_{FSDS_POSTING_LAG_DAYS}d_0600_new_york_"
+                           "recorded_only_by_full_non_refuted_builds",
+                buckets=FACT_BUCKETS,
                 warm_up_months=WARM_UP_MONTHS, reader_key=FACT_KEY)
 
 
@@ -782,6 +825,15 @@ def accepted_instant(wall: datetime) -> datetime:
     ``ACCEPTED_SLACK_SECONDS``."""
     readings = [wall.replace(tzinfo=NEW_YORK, fold=fold).astimezone(UTC) for fold in (0, 1)]
     return max(readings) + timedelta(seconds=ACCEPTED_SLACK_SECONDS)
+
+
+def zip_public_instant(quarter: str) -> datetime:
+    """When a quarterly zip is treated as public: 06:00 New York, ``FSDS_POSTING_LAG_DAYS`` after its quarter ends.
+    The SEC documents no posting date (filings after a quarter's last business day go to the next posting); quarterly
+    zips appear some weeks after quarter end (not verified here), so 60 days is a conservative upper bound. Evidence
+    that exists only in a zip is never used before this instant."""
+    day = quarter_last_day(*parse_quarter(quarter)) + timedelta(days=FSDS_POSTING_LAG_DAYS)
+    return datetime.combine(day, FILED_DAY_OPEN, NEW_YORK).astimezone(UTC)
 
 
 def filing_public_instant(accepted: datetime, filed: date) -> datetime:
@@ -1249,8 +1301,8 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             if "accepted" in fields and listing.accepted_utc > first.accepted_utc:
                 first.accepted_utc = listing.accepted_utc
                 basis[first.adsh] = "later_listing"
-            if set(fields) - {"accepted"}:
-                when = max(first.public_utc, listing.public_utc)
+            if set(fields) - {"accepted"}:  # the evidence is the later zip: never used before it was posted
+                when = max(first.public_utc, listing.public_utc, zip_public_instant(listing.quarter))
                 for company in {first.cik, listing.cik}:
                     _note(evidence, str(company), f"accession {listing.adsh} is listed differently in {first.quarter} and "
                                               f"{listing.quarter} ({', '.join(fields)})", when)
@@ -1281,10 +1333,12 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                       listing.public_utc)
             readable.append(listing)
         active = read_quarantine(root)
-        for cik, (reason, when) in sorted(evidence.items(), key=lambda item: int(item[0])):
-            stamp = when.strftime(STAMP)
-            if cik not in active or stamp < active[cik]["effective_from_utc"]:
-                append_quarantine(root, dict(action="add", cik=cik, reason=reason, effective_from_utc=stamp))
+        candidates = {cik: dict(reason=reason, effective_from_utc=when.strftime(STAMP))
+                      for cik, (reason, when) in sorted(evidence.items(), key=lambda item: int(item[0]))}
+        record = not format_check and check["status"] != "refuted"
+        for cik, entry in candidates.items() if record else ():
+            if cik not in active or entry["effective_from_utc"] < active[cik]["effective_from_utc"]:
+                append_quarantine(root, dict(action="add", cik=cik, **entry))
         quarantined = read_quarantine(root)
         if quarantined:
             LOGGER.warning("SEC_FUNDAMENTALS_QUARANTINED", extra=dict(companies=len(quarantined)))
@@ -1316,7 +1370,8 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             bucket_rows=bucket_rows, sources={s["file"]: s["sha256"] for s in sources}, source_details=sources,
             sources_changed=changed, accept_changed_sources=accept_changed_sources, headers_seen=headers,
             outputs=outputs, store_sha256=store_hash(definition_sha, outputs, quarantined, check, format_check),
-            quarantined=quarantined, conflicts=conflicts, acceptance_check=check,
+            quarantined=quarantined, quarantine_not_recorded={} if record else candidates, conflicts=conflicts,
+            acceptance_check=check,
             accepted_basis=dict(Counter(basis[r.adsh] for r in readable)), companies=len({r.cik for r in readable}),
             counts=per_zip, totals=dict(sorted(totals.items())))
         write_json(out / MANIFEST_FILE, manifest)
@@ -1378,6 +1433,7 @@ class FundamentalsRead:
     manifest_sha256: str
     definition_sha256: str
     acceptance_check: str
+    unchecked_quarters_accepted: tuple[str, ...]
     files_read: dict[str, str]
 
 
@@ -1401,15 +1457,22 @@ def _side(frame: pd.DataFrame, edge: str, prefix: str) -> pd.DataFrame:
 
 
 class FundamentalsReader:
-    """The store read once for some companies and tags: the manifest checked, each needed file read once and checked
-    against it, only the requested companies' CIK buckets, tags and the used columns kept. ``as_of`` then answers any
-    number of cuts from memory without reading again; memory is proportional to the facts kept.
+    """The store read once for some companies and tags: the manifest checked, then the requested companies' CIK
+    buckets of every built quarter read once each (whatever the companies' filings: which files are read reveals
+    nothing about when a company files) and checked against the manifest, keeping only the requested tags and the used
+    columns. ``as_of`` then answers any number of cuts from memory; memory is proportional to the facts kept.
 
-    Custom (company-defined) tags are left out unless ``include_custom``. An unchecked acceptance reading is refused
-    unless ``allow_unchecked_acceptance``; a refuted one always."""
+    Only ``as_of`` results are point in time. The object's private attributes hold the whole window, filings and
+    quarantines after any cut included; its public attributes (``ciks``, ``tags``, ``files_read`` and the hashes, bound
+    and definition) do not depend on any cut.
+
+    Custom (company-defined) tags are left out unless ``include_custom``. A refuted acceptance reading in any quarter is
+    always refused; a quarter whose reading was not checked (too few comparisons) is refused unless the caller names it
+    in ``accept_unchecked_quarters`` (the result says which were accepted). The decision is taken here, once, for the
+    whole window, so it never depends on the cut."""
 
     def __init__(self, root: Path, *, ciks: Iterable[str | int], tags: Iterable[str], include_custom: bool = False,
-                 allow_unchecked_acceptance: bool = False, expected_store_sha256: str | None = None):
+                 accept_unchecked_quarters: Iterable[str] = (), expected_store_sha256: str | None = None):
         self.ciks = sorted({str(int(str(c))) for c in ciks}, key=int)
         self.tags = sorted({str(t) for t in tags})
         if not self.ciks or not self.tags:
@@ -1417,59 +1480,75 @@ class FundamentalsReader:
         manifest, self.manifest_sha256 = read_manifest(root)
         if expected_store_sha256 is not None and manifest["store_sha256"] != expected_store_sha256:
             raise ValueError(f"the store is not the pinned one ({manifest['store_sha256']} != {expected_store_sha256})")
-        self.acceptance = str(manifest["acceptance_check"]["status"])
-        if self.acceptance == "refuted" or (self.acceptance != "confirmed" and not allow_unchecked_acceptance):
-            raise ValueError(f"the acceptance-time reading of this store is {self.acceptance}: compare it with reference "
-                             "submissions stores at build (--time-reference); a refuted reading is never read")
-        self.manifest = manifest
+        self.store_sha256 = str(manifest["store_sha256"])
+        self.definition_sha256 = str(manifest["definition_sha256"])
+        self.definition: dict[str, Any] = json.loads(json.dumps(manifest["definition"]))
+        self.upper_bound, self.first_quarter = str(manifest["upper_bound"]), str(manifest["first_quarter"])
+        quarters = {q: str(entry["status"]) for q, entry in manifest["acceptance_check"]["quarters"].items()}
+        refuted = sorted(q for q, status in quarters.items() if status == "refuted")
+        if refuted:
+            raise ValueError(f"the acceptance-time reading of this store is refuted in {refuted}; it is never read")
+        accepted = {str(q) for q in accept_unchecked_quarters}
+        unchecked = sorted(q for q, status in quarters.items() if status == "unchecked")
+        if sorted(set(unchecked) - accepted):
+            raise ValueError(f"the acceptance-time reading of quarters {sorted(set(unchecked) - accepted)} was not "
+                             "checked (too few comparisons with --time-reference stores); name them in "
+                             "accept_unchecked_quarters to read them anyway")
+        self.unchecked_quarters_accepted = tuple(unchecked)
+        self._acceptance = str(manifest["acceptance_check"]["status"])
+        self._quarantined: dict[str, dict[str, Any]] = dict(manifest.get("quarantined") or {})
         numbers = [int(c) for c in self.ciks]
-        self.files_read = {SUBMISSIONS_FILE: manifest["outputs"][SUBMISSIONS_FILE]["sha256"]}
+        files_read = {SUBMISSIONS_FILE: manifest["outputs"][SUBMISSIONS_FILE]["sha256"]}
         submissions = pq.read_table(pa.BufferReader(_verified(root, manifest, SUBMISSIONS_FILE)),
                                     filters=[("cik", "in", numbers)]).to_pandas()
-        self.submissions = submissions.assign(cik=submissions.cik.astype(str))
+        self._submissions = submissions.assign(cik=submissions.cik.astype(str))
         filters = [("cik", "in", numbers), ("tag", "in", self.tags)]
         if not include_custom:
             filters.append(("taxonomy", "!=", CUSTOM_TAXONOMY))
         tables = []
         buckets = sorted({n % FACT_BUCKETS for n in numbers})
-        for source in sorted(set(self.submissions.source_file)):
+        for quarter in manifest["quarters_built"]:
             for bucket in buckets:
-                name = bucket_name(source.removesuffix(".zip"), bucket)
+                name = bucket_name(quarter, bucket)
                 table = pq.read_table(pa.BufferReader(_verified(root, manifest, name)), columns=READ_COLUMNS,
                                       filters=filters)
-                self.files_read[name] = manifest["outputs"][name]["sha256"]
+                files_read[name] = manifest["outputs"][name]["sha256"]
                 tables.append(table.set_column(table.schema.get_field_index("value"), "value_text",
                                                table.column("value").cast(pa.string())))
+        self._files_read = files_read
         schema = pa.schema([f if f.name != "value" else pa.field("value_text", pa.string())
                             for f in FACT_SCHEMA if f.name in READ_COLUMNS])
         facts = pa.concat_tables(tables) if tables else schema.empty_table()
         frame = facts.to_pandas()
         frame = frame.assign(cik=frame.cik.astype(str)).merge(
-            self.submissions[["cik"] + FILING_FIELDS], on=["cik", "adsh"], how="inner")
-        self.facts = frame.sort_values(FACT_KEY + ["accepted_utc", "adsh"], kind="stable").reset_index(drop=True)
+            self._submissions[["cik"] + FILING_FIELDS], on=["cik", "adsh"], how="inner")
+        self._facts = frame.sort_values(FACT_KEY + ["accepted_utc", "adsh"], kind="stable").reset_index(drop=True)
+
+    @property
+    def files_read(self) -> dict[str, str]:
+        """Every stored file read and its hash: the submissions and the requested buckets of every built quarter."""
+        return dict(self._files_read)
 
     def as_of(self, as_of: date | datetime, *, allow_uncovered: bool = False,
               allow_incomplete_history: bool = False) -> FundamentalsRead:
         """The facts known at the cut (a date is midnight New York at its start; a datetime must carry its time zone):
         per (cik, taxonomy, tag, ddate, qtrs, uom), the latest and the first-reported value among the filings public at
         or before it, with the fields of the filing that gave each and how many filings had reported the key."""
-        manifest = self.manifest
         cutoff = as_of_instant(as_of)
-        complete = history_complete_from(manifest["first_quarter"])
-        if cutoff > bound_end(manifest["upper_bound"]):
-            raise ValueError(f"as of {cutoff.isoformat()} is after the store's upper bound {manifest['upper_bound']}; "
+        complete = history_complete_from(self.first_quarter)
+        if cutoff > bound_end(self.upper_bound):
+            raise ValueError(f"as of {cutoff.isoformat()} is after the store's upper bound {self.upper_bound}; "
                              "filings after it were never kept, so the answer would be incomplete")
-        if cutoff < window_start(manifest["first_quarter"]):
-            raise ValueError(f"as of {cutoff.isoformat()} is before the store's first quarter {manifest['first_quarter']}")
+        if cutoff < window_start(self.first_quarter):
+            raise ValueError(f"as of {cutoff.isoformat()} is before the store's first quarter {self.first_quarter}")
         if cutoff < complete and not allow_incomplete_history:
             raise ValueError(f"as of {cutoff.isoformat()} is within {WARM_UP_MONTHS} months of the window's start "
                              f"(complete from {complete.isoformat()}): values filed before the window are missing; pass "
                              "allow_incomplete_history=True to read anyway")
         stamp = pd.Timestamp(cutoff)
-        visible = self.submissions[self.submissions.public_utc <= stamp]
+        visible = self._submissions[self._submissions.public_utc <= stamp]
         counts = visible.groupby("cik").size()
-        held = {c for c, e in (manifest.get("quarantined") or {}).items()
-                if pd.Timestamp(e["effective_from_utc"]) <= stamp}
+        held = {c for c, e in self._quarantined.items() if pd.Timestamp(e["effective_from_utc"]) <= stamp}
         statuses = ["quarantined" if c in held else "visible" if counts.get(c, 0) else "no_filing_visible"
                     for c in self.ciks]
         coverage = pd.DataFrame(dict(cik=self.ciks, status=statuses,
@@ -1482,7 +1561,7 @@ class FundamentalsReader:
                              f"{len(quarantined)} are quarantined by then (e.g. {quarantined[:3]}); no fact would look "
                              "like no data. Pass allow_uncovered=True to get them listed in coverage instead")
         readable = set(coverage.cik[coverage.status == "visible"])
-        facts = self.facts[(self.facts.public_utc <= stamp) & self.facts.cik.isin(readable)]
+        facts = self._facts[(self._facts.public_utc <= stamp) & self._facts.cik.isin(readable)]
         if len(facts):
             reported = facts.groupby(FACT_KEY, sort=False).adsh.nunique().rename("filings_reporting")
             result = _side(facts, "last", "latest").join(_side(facts, "first", "first")).join(reported)
@@ -1490,18 +1569,19 @@ class FundamentalsReader:
         else:
             result = pd.DataFrame(columns=FACT_KEY)
         return FundamentalsRead(facts=result, coverage=coverage, as_of_utc=cutoff, history_complete_from_utc=complete,
-                                store_sha256=manifest["store_sha256"], manifest_sha256=self.manifest_sha256,
-                                definition_sha256=manifest["definition_sha256"], acceptance_check=self.acceptance,
-                                files_read=dict(self.files_read))
+                                store_sha256=self.store_sha256, manifest_sha256=self.manifest_sha256,
+                                definition_sha256=self.definition_sha256, acceptance_check=self._acceptance,
+                                unchecked_quarters_accepted=self.unchecked_quarters_accepted,
+                                files_read=self.files_read)
 
 
 def load_fundamentals(as_of: date | datetime, *, root: Path, ciks: Iterable[str | int], tags: Iterable[str],
                       include_custom: bool = False, allow_uncovered: bool = False,
-                      allow_unchecked_acceptance: bool = False, allow_incomplete_history: bool = False,
+                      accept_unchecked_quarters: Iterable[str] = (), allow_incomplete_history: bool = False,
                       expected_store_sha256: str | None = None) -> FundamentalsRead:
     """One cut: ``FundamentalsReader(...).as_of(as_of)``. For many cuts, keep one ``FundamentalsReader``."""
     reader = FundamentalsReader(root, ciks=ciks, tags=tags, include_custom=include_custom,
-                                allow_unchecked_acceptance=allow_unchecked_acceptance,
+                                accept_unchecked_quarters=accept_unchecked_quarters,
                                 expected_store_sha256=expected_store_sha256)
     return reader.as_of(as_of, allow_uncovered=allow_uncovered, allow_incomplete_history=allow_incomplete_history)
 

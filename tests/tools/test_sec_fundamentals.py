@@ -17,6 +17,7 @@ import zipfile
 from collections import Counter
 from contextlib import nullcontext
 from datetime import UTC, date, datetime
+from datetime import time as clock
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -42,6 +43,7 @@ A4, A5, A6, A7 = "0000001001-25-000004", "0000001001-25-000005", "0000001001-25-
 B1, B2 = "0000001002-25-000001", "0000001002-25-000002"
 C1, C2 = "0000001003-25-000001", "0000001003-25-000002"
 TAGS = {"Revenues", "Liabilities", "MyMetric", "Assets"}
+BOTH = ("2025q3", "2025q4")  # the test window's quarters, named when their reading is unchecked
 
 
 @pytest.fixture(autouse=True)
@@ -671,7 +673,7 @@ def test_a_partial_window_builds_only_as_a_format_check_that_no_trial_can_read(t
     assert manifest["format_check"] is True and manifest["quarters_built"] == ["2025q3"]
     assert manifest["quarters_missing"] == ["2025q4"]
     with pytest.raises(ValueError, match="format-check"):
-        _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True)
+        _load(root, date(2025, 12, 1), accept_unchecked_quarters=BOTH)
     _put(root, "full-index/2025/QTR3/xbrl.idx", _xbrl_index([("1001", "10-Q", "2025-08-05", A1)]))
     assert sf.audit(root)["format_check"] is True
 
@@ -774,35 +776,37 @@ def test_a_utc_clock_in_the_field_refutes_the_reading_and_the_reader_refuses(tmp
     manifest = sf.read_manifest(root)[0]
     assert manifest["acceptance_check"]["status"] == "refuted"
     with pytest.raises(ValueError, match="refuted"):
-        _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True)
+        _load(root, date(2025, 12, 1), accept_unchecked_quarters=BOTH)
 
 
 def test_a_later_reference_instant_is_stored_and_its_company_quarantined_from_then(tmp_path, monkeypatch):
     late = {"1001": [(A1, "2025-08-05T21:00:00.000Z")] + AGREEING["1001"][1:], "1002": AGREEING["1002"]}
     refuted = _build(tmp_path / "refuted", monkeypatch, refs=late)  # one early filing in three refutes its quarter
-    assert sf.read_manifest(refuted)[0]["acceptance_check"]["quarters"]["2025q3"]["status"] == "refuted"
+    manifest = sf.read_manifest(refuted)[0]
+    assert manifest["acceptance_check"]["quarters"]["2025q3"]["status"] == "refuted"
+    assert sf.read_quarantine(refuted) == {} and set(manifest["quarantine_not_recorded"]) == {"1001"}
     root = _build(tmp_path, monkeypatch, refs=late, minimum=1000)  # too few comparisons: unchecked, readable if asked
     subs = pq.read_table(root / "store" / "submissions.parquet").to_pandas().set_index("adsh")
     assert subs.accepted_utc[A1] == pd.Timestamp("2025-08-05T21:00:00Z") and subs.accepted_basis[A1] == "reference"
     quarantine = sf.read_manifest(root)[0]["quarantined"]
     assert quarantine["1001"]["effective_from_utc"] == "2025-08-05T21:00:00+00:00"  # 17:00 New York: public then
-    options = dict(allow_unchecked_acceptance=True, allow_uncovered=True)
+    options = dict(accept_unchecked_quarters=BOTH, allow_uncovered=True)
     before = _load(root, _ny(2025, 8, 5, 16, 59), ciks=("1001", "1002"), **options)  # before the evidence: normal
     assert before.coverage.set_index("cik").status["1001"] == "no_filing_visible"
     after = _load(root, date(2025, 12, 1), ciks=("1001", "1002"), **options)
     assert after.coverage.set_index("cik").status.to_dict() == {"1001": "quarantined", "1002": "visible"}
     assert set(after.facts.cik) == {"1002"}
     with pytest.raises(ValueError, match="quarantined"):
-        _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True)
+        _load(root, date(2025, 12, 1), accept_unchecked_quarters=BOTH)
 
 
 def test_the_quarantine_survives_a_deleted_manifest_and_lifts_only_when_recorded(tmp_path, monkeypatch):
     late = {"1001": [(A1, "2025-08-05T21:00:00.000Z")] + AGREEING["1001"][1:], "1002": AGREEING["1002"]}
-    root = _build(tmp_path, monkeypatch, refs=late)
+    root = _build(tmp_path, monkeypatch, refs=late, minimum=1000)  # unchecked, not refuted: the evidence is recorded
     (root / "store" / "manifest.json").unlink()
     manifest = sf.build(root, bound=BOUND, first_quarter=FIRST)  # no reference, no manifest: still quarantined
     assert "1001" in manifest["quarantined"]
-    read = _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True, allow_uncovered=True)
+    read = _load(root, date(2025, 12, 1), accept_unchecked_quarters=BOTH, allow_uncovered=True)
     assert read.coverage.status.tolist() == ["quarantined"]
     assert sf.main(["--root", str(root), "lift-quarantine", "--cik", "1001", "--reason", "checked by hand"]) == 0
     assert "1001" not in sf.build(root, bound=BOUND, first_quarter=FIRST)["quarantined"]
@@ -836,6 +840,11 @@ def test_an_accession_listed_differently_in_two_zips_is_compared_and_its_compani
     manifest = sf.read_manifest(root)[0]
     assert manifest["conflicts"] == [dict(adsh=A2, quarters=["2025q3", "2025q4"], fields=["cik", "form", "accepted"])]
     assert set(manifest["quarantined"]) == {"1001", "1002"}
+    posted = sf.zip_public_instant("2025q4").strftime(sf.STAMP)  # the evidence did not exist before the zip
+    assert posted == "2026-03-01T11:00:00+00:00"
+    assert {e["effective_from_utc"] for e in manifest["quarantined"].values()} == {posted}
+    read = _load(root, date(2025, 9, 1), ciks=("1001",), allow_uncovered=True)
+    assert read.coverage.status.tolist() == ["visible"]
     later = [s if s["adsh"] != A2 else dict(s, accepted="2025-08-20 19:00:00.0") for s in Q4_SUBS]
     root2 = _build(tmp_path / "later", monkeypatch, q4=_zip_bytes(later, Q4_NUMS))
     manifest2 = sf.read_manifest(root2)[0]
@@ -942,9 +951,22 @@ def test_one_reader_answers_many_cuts_without_reading_again(confirmed, monkeypat
 def test_an_unchecked_reading_is_refused_unless_asked(tmp_path):
     root = _zips(tmp_path / "root")
     sf.build(root, bound=BOUND, first_quarter=FIRST)
-    with pytest.raises(ValueError, match="unchecked"):
+    with pytest.raises(ValueError, match="2025q3"):
         _load(root, date(2025, 12, 1))
-    assert _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True).acceptance_check == "unchecked"
+    with pytest.raises(ValueError, match="'2025q4'"):
+        _load(root, date(2025, 12, 1), accept_unchecked_quarters=["2025q3"])  # naming one opens only that one
+    read = _load(root, date(2025, 12, 1), accept_unchecked_quarters=BOTH)
+    assert read.acceptance_check == "unchecked" and read.unchecked_quarters_accepted == BOTH
+
+
+def test_a_partly_checked_store_needs_only_its_unchecked_quarters_named(tmp_path, monkeypatch):
+    monkeypatch.setattr(sf, "MIN_COMPARISONS_PER_QUARTER", 2)  # 2025q3 has 3 comparisons, 2025q4 one
+    root = _zips(tmp_path / "root")
+    sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=[_reference(tmp_path / "ref", AGREEING)])
+    with pytest.raises(ValueError, match="2025q4"):
+        _load(root, date(2025, 12, 1))
+    assert _load(root, date(2025, 12, 1), accept_unchecked_quarters=["2025q4"]).unchecked_quarters_accepted == (
+        "2025q4",)
 
 
 def test_the_reader_verifies_every_file_the_manifest_and_the_rules(confirmed, monkeypatch):
@@ -1005,7 +1027,7 @@ base = kilobytes("VmRSS")
 if mode == "build":
     sf.build(root, bound="2025-12-31", first_quarter="2025q3", bucket_rows=2000)
 else:
-    reader = sf.FundamentalsReader(root, ciks=["1000"], tags=["Tag1"], allow_unchecked_acceptance=True)
+    reader = sf.FundamentalsReader(root, ciks=["1000"], tags=["Tag1"], accept_unchecked_quarters=["2025q3", "2025q4"])
     reader.as_of(date(2025, 12, 1), allow_incomplete_history=True)
 out.write_text(json.dumps((kilobytes("VmHWM") - base) / 1024))
 """
@@ -1135,3 +1157,112 @@ def test_build_through_the_command_line_reads_references_from_the_config(tmp_pat
     assert sf.read_manifest(root)[0]["acceptance_check"]["status"] == "confirmed"
     with pytest.raises(ValueError, match="not on disk"):
         sf.main(["--config", str(config), "--first-quarter", FIRST, "audit"])
+
+
+# --- the re-check's constructs: nothing returned depends on filings after the cut ---------------------------------
+
+def test_files_read_do_not_depend_on_when_a_company_files(confirmed):
+    """1003 files only in 2025q4 and 1019 never; both are in bucket 11. At 2025-09-01 every output is the same."""
+    later = _load(confirmed, date(2025, 9, 1), ciks=("1003",), allow_uncovered=True)
+    never = _load(confirmed, date(2025, 9, 1), ciks=("1019",), allow_uncovered=True)
+    assert later.coverage.drop(columns="cik").equals(never.coverage.drop(columns="cik"))
+    assert later.files_read == never.files_read == {
+        "submissions.parquet": later.files_read["submissions.parquet"],
+        "facts/2025q3/b11.parquet": later.files_read["facts/2025q3/b11.parquet"],
+        "facts/2025q4/b11.parquet": later.files_read["facts/2025q4/b11.parquet"]}
+    assert later.facts.empty and never.facts.empty
+    for ciks in (("1003",), ("1019",)):
+        with pytest.raises(ValueError) as error:
+            _load(confirmed, date(2025, 9, 1), ciks=ciks)
+        assert str(error.value).replace("1003", "N").replace("1019", "N") == (
+            "1 requested company(ies) have no filing public by the cut (e.g. ['N']) and 0 are quarantined by then "
+            "(e.g. []); no fact would look like no data. Pass allow_uncovered=True to get them listed in coverage instead")
+
+
+def test_the_reader_exposes_only_cut_independent_attributes(confirmed):
+    reader = sf.FundamentalsReader(confirmed, ciks=["1001", "1003"], tags=["Assets", "Revenues"])
+    public = {name for name in vars(reader) if not name.startswith("_")}
+    assert public == {"ciks", "tags", "manifest_sha256", "store_sha256", "definition_sha256", "definition",
+                      "upper_bound", "first_quarter", "unchecked_quarters_accepted"}
+    assert not any(isinstance(getattr(reader, name), pd.DataFrame) for name in public)
+    assert "quarantined" not in reader.definition and set(reader.files_read) >= {"facts/2025q4/b09.parquet"}
+
+
+def test_a_listing_conflict_quarantine_starts_no_earlier_than_the_later_zip(tmp_path, monkeypatch):
+    subs = [s if s["adsh"] != A2 else dict(s, form="10-K/A") for s in Q4_SUBS]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(subs, Q4_NUMS))
+    assert sf.read_quarantine(root)["1001"]["effective_from_utc"] >= sf.zip_public_instant("2025q4").strftime(sf.STAMP)
+    assert _load(root, date(2025, 9, 1), ciks=("1001",)).coverage.status.tolist() == ["visible"]
+
+
+def test_a_format_check_build_writes_no_lasting_quarantine(tmp_path, monkeypatch):
+    monkeypatch.setattr(sf, "MIN_COMPARISONS_PER_QUARTER", 1)
+    root = tmp_path / "root"
+    _put(root, "fsds/2025q3.zip", _zip_bytes(Q3_SUBS, Q3_NUMS))
+    late = {"1001": [(A1, "2025-08-05T20:07:00.000Z")], "1002": AGREEING["1002"]}
+    manifest = sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True,
+                        time_references=[_reference(tmp_path / "ref", late)])
+    assert sf.read_quarantine(root) == {} and not (root / sf.QUARANTINE_FILE).exists()
+    assert set(manifest["quarantine_not_recorded"]) == {"1001"}
+
+
+def test_a_refuted_build_writes_no_lasting_quarantine(tmp_path, monkeypatch):
+    """A clock reading wrong for everything (the field two hours early) refutes the store; nothing is quarantined."""
+    early = {"1001": [(A1, "2025-08-05T22:05:00.000Z"), (A2, "2025-08-21T00:00:30.000Z")],
+             "1002": [(B1, "2025-08-08T15:00:00.000Z")]}
+    root = _build(tmp_path, monkeypatch, refs=early)
+    manifest = sf.read_manifest(root)[0]
+    assert manifest["acceptance_check"]["status"] == "refuted" and sf.read_quarantine(root) == {}
+    assert set(manifest["quarantine_not_recorded"]) == {"1001", "1002"}
+
+
+def test_before_its_evidence_a_quarantined_company_is_read_at_the_fsds_time(tmp_path, monkeypatch):
+    """The stated residual of the quarantine rule: A3 (2025q4) was early, so 1001 is quarantined from A3's corrected
+    public instant; at 2025-10-01 its uncompared A1 is still read at the stored reading."""
+    monkeypatch.setattr(sf, "MAX_EARLIER_SHARE", 1.0)
+    monkeypatch.setattr(sf, "ACCEPTANCE_CONFIRM_SHARE", 0.0)
+    refs = {"1001": [(A3, "2025-11-04T21:05:00.000Z")], "1002": AGREEING["1002"]}
+    root = _build(tmp_path, monkeypatch, refs=refs)
+    assert sf.read_quarantine(root)["1001"]["effective_from_utc"] == "2025-11-04T21:05:00+00:00"
+    before = _load(root, date(2025, 10, 1))
+    assert before.coverage.status.tolist() == ["visible"] and _fact(before, "Revenues", "2025-06-30").first_adsh == A1
+    after = _load(root, date(2025, 11, 5), allow_uncovered=True)
+    assert after.coverage.status.tolist() == ["quarantined"] and after.facts.empty
+
+
+def _fingerprint_with(monkeypatch, changed_day, minute):
+    original = sf.public_instant
+
+    def changed(accepted):
+        local = accepted.astimezone(NEW_YORK)
+        if local.date() == changed_day and (local.hour, local.minute) == divmod(minute, 60):
+            return accepted + pd.Timedelta(days=1)
+        return original(accepted)
+
+    base = sf.rule_fingerprint()
+    sf.rule_fingerprint.cache_clear()
+    monkeypatch.setattr(sf, "public_instant", changed)
+    try:
+        return base, sf.rule_fingerprint()
+    finally:
+        sf.rule_fingerprint.cache_clear()
+        monkeypatch.setattr(sf, "public_instant", original)
+
+
+def test_the_behaviour_pin_sees_every_minute_of_special_days_but_not_of_ordinary_ones(monkeypatch):
+    base, holiday = _fingerprint_with(monkeypatch, date(2020, 7, 3), 12 * 60 + 7)  # observed Independence Day
+    assert holiday != base
+    base, ordinary = _fingerprint_with(monkeypatch, date(2020, 3, 10), 12 * 60 + 7)  # the stated residual
+    assert ordinary == base
+    _, on_grid = _fingerprint_with(monkeypatch, date(2020, 3, 10), 12 * 60 + 15)
+    assert on_grid != base
+
+
+def test_the_behaviour_pin_catches_a_cutoff_change(monkeypatch):
+    base = sf.rule_fingerprint()
+    sf.rule_fingerprint.cache_clear()
+    monkeypatch.setattr(sf.trial, "DISSEMINATION_CUTOFF", clock(17, 31))
+    try:
+        assert sf.rule_fingerprint() != base
+    finally:
+        sf.rule_fingerprint.cache_clear()
