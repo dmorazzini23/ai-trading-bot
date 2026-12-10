@@ -4,87 +4,121 @@ One research input: every numeric fact the SEC extracted from XBRL financial sta
 their amendments), per filing, as filed, keyed by the SEC company number (CIK) and the filing's accession number, with
 the instant the filing was accepted by EDGAR and the instant it is treated as public. A restatement is a new row under
 the later filing; nothing is overwritten. Source: the quarterly zips ``{YYYY}q{N}.zip`` (``sub.txt``, ``num.txt``,
-``tag.txt``, ``pre.txt``) at ``FSDS_URL``, and the EDGAR quarterly full-index files ``xbrl.idx`` and ``form.idx`` as
-the coverage denominator.
+``tag.txt``, ``pre.txt``) at ``FSDS_URL``, and the EDGAR quarterly full-index ``xbrl.idx`` as the coverage denominator
+(FSDS can only hold XBRL filings, and ``xbrl.idx`` lists exactly those). ``form.idx`` is optional and off by default
+(``--form-index-quarter``, repeatable): it adds only non-XBRL filings and costs tens of MB per quarter.
 
 Stages (``python -m ai_trading.tools.sec_fundamentals [--config FILE] [--root DIR] <stage>``; the root, outside every
 checkout, holds everything; the private config file may name ``root`` and ``time_references``):
 
-* ``plan`` (the default; no network): the exact files a fetch would request (``planned_files``: one FSDS zip, one
-  ``xbrl.idx`` and one ``form.idx`` per quarter from ``--first-quarter``, default ``DEFAULT_FIRST_QUARTER``, to the
-  last quarter that ends on or before the upper bound), their URLs (all on ``SEC_HOST``), which are already on disk with
-  a matching receipt, and the size figures of the scoping report, into ``<root>/plan/plan.json``.
+* ``plan`` (the default; no network): the exact files a fetch would request (``planned_files``: one FSDS zip and one
+  ``xbrl.idx`` per quarter from ``--first-quarter``, default ``DEFAULT_FIRST_QUARTER``, to the last quarter that ends
+  on or before the upper bound, plus ``form.idx`` for the quarters asked), their URLs (all on ``SEC_HOST``), which are
+  already on disk with a matching receipt, and the size figures of the scoping report, into ``<root>/plan/plan.json``.
 * ``fetch`` (network; run only on the owner's word): the planned files not yet on disk, one process (a lock), paced
   (default ``DEFAULT_REQUESTS_PER_SECOND``), resumable. Each body is streamed to ``raw/tmp/``, checked (a zip with the
-  four tables; an index that is not an HTML page), its receipt (URL, SHA-256, size, Last-Modified, ETag, bound) is
-  appended and synced to ``raw/received.jsonl``, and only then is it moved into place. Redirects are refused, proxies
-  are bypassed, every URL is checked against the two allowed shapes on ``SEC_HOST`` and the bound before it is asked
-  (``check_url``: a 2026 file is impossible), and any reply from another URL stops the run. A 403 or a 429 stops the run
-  at once; 500/502/503/504 and broken connections are retried a few times with backoff. A 404 is recorded and the run
-  ends with exit 1. The User-Agent is read from ``--user-agent-file`` inside the fetch process into the request header
-  only: it is never logged, written, or put into an error message.
-* ``build`` (no network): every planned zip into ``<root>/store/``. Streaming: each zip is opened once, hashed through
-  that same descriptor and checked against its receipt, and its tables are read as streams of the archive; ``num.txt``
-  is read row by row and written in batches of ``DEFAULT_BATCH_ROWS`` rows, so memory is bounded by the batch and by
-  one quarter's ``sub.txt`` (a few thousand filings), never by the size of ``num.txt`` (about 150 MB of Python objects
-  at the default batch, whatever the file size). Every table's header must hold exactly the documented columns and
-  every row exactly that many fields; anything else stops the build, naming the file and line.
-* ``audit`` (no network): coverage of the stored filings against ``xbrl.idx`` and ``form.idx`` by quarter and form,
-  the size and filing counts of every quarter against its neighbours (the 2025q2 and 2025q4 files the scoping report
-  calls undersized are named), duplicate facts within a filing, restatements across filings, and unit and scale
-  anomalies for ``AUDIT_TAGS``, into ``<root>/audit/audit.json`` (private: it names companies).
+  four tables; an index that is not an HTML page and ends in a newline), its receipt (URL, SHA-256, size,
+  Last-Modified, ETag, bound) is appended and synced to ``raw/received.jsonl``, and only then is it moved into place.
+  Redirects are refused, proxies are bypassed, every URL is checked against the allowed shapes on ``SEC_HOST`` and the
+  bound before it is asked (``check_url``: a 2026 file is impossible), and any reply from another URL stops the run. A
+  403 or a 429 stops the run at once; 500/502/503/504 and broken connections are retried a few times with backoff. A
+  404 is recorded and the run ends with exit 1; ``MAX_CONSECUTIVE_NOT_FOUND`` 404s in a row stop it (a wrong URL
+  shape). The User-Agent is read from ``--user-agent-file`` inside the fetch process into the request header only: it
+  is never logged, written, or put into an error message. To fetch two quarters for a format check, run fetch twice
+  with narrow windows (``--first-quarter 2014q1 --upper-bound 2014-03-31`` and ``--first-quarter 2025q4``); receipts
+  are kept by file name, so a later full fetch keeps them.
+* ``build`` (no network): the planned zips into ``<root>/store/``. Every quarter of the window must be on disk, unless
+  ``--format-check``: then the quarters on disk are built, the manifest says ``format_check`` and lists the quarters
+  missing, and the reader refuses the store (only ``audit`` reads it). Streaming: each zip is opened once, hashed
+  through that same descriptor and checked against its receipt and against the last build's hash, and its tables are
+  read as streams of the archive. ``sub.txt`` (a few thousand filings) is read whole; ``num.txt`` is read row by row
+  into ``FACT_BUCKETS`` CIK buckets, each flushed to its own Parquet file every ``DEFAULT_BUCKET_ROWS`` rows, so at most
+  ``FACT_BUCKETS * DEFAULT_BUCKET_ROWS`` rows are buffered whatever the size of ``num.txt``. The four headers must each
+  hold exactly the documented columns (recorded in the manifest as seen); every row of ``sub.txt`` and ``num.txt`` must
+  hold exactly that many fields (``tag.txt`` and ``pre.txt`` are not read past their header). Anything else stops the
+  build, naming the file and line.
+* ``audit`` (no network): coverage of the stored filings against ``xbrl.idx`` (and ``form.idx`` where on disk) by
+  quarter and form, the size and filing counts of every quarter against its neighbours (the 2025q2 and 2025q4 files
+  the scoping report calls undersized are named), duplicate facts within a filing, restatements across filings, and
+  unit and scale anomalies for ``AUDIT_TAGS``, into ``<root>/audit/audit.json`` (private: it names companies).
+* ``lift-quarantine --cik N --reason TEXT``: the only way to lift a quarantine; it is appended to the log.
 
 The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
 
 * Acceptance instant: ``sub.accepted`` (``2014-01-02 16:31:00`` or with ``.0``; its time zone is not documented) is
   read as New York wall time, the EDGAR clock, which is the safe side: if the field were UTC this reading is 4 or 5
   hours late, never early. Of the two readings a daylight-saving change allows, the later is taken, and
-  ``ACCEPTED_SLACK_SECONDS`` are added in case the field is truncated to the minute. The reading is checked on real
-  data at build: every filing that also appears in a submissions JSON store of the earnings work (``--time-reference``;
-  their ``acceptanceDateTime`` is UTC, confirmed by filing headers there) is compared; ``acceptance_check`` records the
-  classes, a company with any filing whose instant here would be earlier than the JSON's is quarantined (its facts are
-  withheld by the reader, the quarantine is kept on later builds), and the check is ``confirmed`` only when at least
-  ``MIN_ACCEPTANCE_COMPARISONS`` filings were compared and at least ``ACCEPTANCE_CONFIRM_SHARE`` of them agree with the
-  New York reading. The reader refuses a store whose check is ``refuted``, and one that is ``unchecked`` unless asked.
-* Public instant: the earnings calendar's rule, imported (``earnings_calendar.public_instant``): the acceptance, except
-  that a filing accepted at or after 17:30:00 New York time or on a day that is not a federal business day is treated
-  as public at 06:00 New York time on the next federal business day.
+  ``ACCEPTED_SLACK_SECONDS`` are added in case the field is truncated to the minute. An accession listed in two zips
+  keeps the later of its two readings.
+* Acceptance check, per source quarter: every filing that also appears in a submissions JSON store of the earnings work
+  (``--time-reference``; its ``acceptanceDateTime`` is UTC, confirmed by filing headers there; rows at or after the end
+  of the bound are dropped before matching, and two references that disagree give the later instant) is classed
+  (``ACCEPTANCE_CLASSES``). A compared filing whose reference instant is later than the stored one takes the reference
+  instant (``accepted_basis`` ``reference``). A quarter is ``confirmed`` when at least ``MIN_COMPARISONS_PER_QUARTER``
+  of its filings were compared, at least ``ACCEPTANCE_CONFIRM_SHARE`` of them agree with the New York reading and at most
+  ``MAX_EARLIER_SHARE`` were earlier; ``refuted`` when it has enough comparisons but fails either share; ``unchecked``
+  with fewer comparisons. The store is ``refuted`` if any quarter is, ``confirmed`` if every quarter is, else
+  ``unchecked``. The reader refuses a refuted store, and an unchecked one unless asked.
+* Public instant: the later of the earnings calendar's rule, imported (``earnings_calendar.public_instant``: the
+  acceptance, except that a filing accepted at or after 17:30:00 New York time or on a day that is not a federal
+  business day is public at 06:00 New York time on the next federal business day) and 06:00 New York time on the SEC's
+  own filing date (``filed``), so a filing accepted on a day the SEC closed by executive order is never public before its
+  filing date.
 * Kept filings: a filing whose public instant falls on or before the end of the upper bound's day in New York and whose
-  filing date is on or before the bound; any other is dropped and only counted. A filing listed in two zips is kept
-  from the earlier zip.
+  filing date is on or before the bound; any other is dropped and only counted. An accession listed in two zips is kept
+  from the earlier zip; its two listings are compared field by field (``conflicts`` in the manifest).
 * Kept facts: ``num.txt`` rows with empty ``segments`` (no dimensions) and empty ``coreg`` (the consolidated entity)
-  and a nonempty value; the others are counted per zip. Kept per fact: CIK, accession, form, acceptance instant, fiscal
-  year and period (``fy``, ``fp``) and the balance-sheet date (``period``), tag, version, ``custom`` (the version is the
-  accession: a company's own tag), ``ddate`` (period end, rounded to a month end by the SEC), ``qtrs`` (duration in
-  quarters, 0 for an instant), unit, value (exact, four decimals), and the source zip, its SHA-256 and the line.
+  and a nonempty value; the others are counted per zip. Kept per fact: CIK, accession, taxonomy (the version's prefix,
+  such as ``us-gaap`` or ``ifrs``, or ``custom`` when the version is an accession: a company's own tag), tag, version,
+  ``ddate`` (period end, rounded to a month end by the SEC), ``qtrs`` (duration in quarters, 0 for an instant), unit,
+  value (exact, four decimals) and the line in ``num.txt``. The filing's fields (form, acceptance and public instants,
+  ``fy``, ``fp``, ``period``) are in ``submissions.parquet``, joined by accession; the source zip and its SHA-256 are
+  recorded per stored file in the manifest and per filing in ``submissions.parquet``.
 * Never read: ``prevrpt`` (set when a filing is later amended) and the EDGAR-derived company fields of ``sub.txt``
-  (name, SIC, addresses, former names), which describe the company as of the file's build, not the filing. Only the
-  columns in ``SUB_FIELDS_READ`` are read.
+  (name, SIC, addresses, former names, fiscal-year end), which can describe the company as of the file's build. Only
+  the columns in ``SUB_FIELDS_READ`` are read.
+* Quarantine (append-only ``<root>/quarantine.jsonl``, which survives a deleted manifest): a company with a compared
+  filing whose real acceptance was later than the stored reading, or an accession whose two zip listings disagree on
+  anything but the acceptance, is quarantined from the public instant of the evidence (``effective_from_utc``). Before
+  that instant the company is read like any other, because a trial at that cut could not know of the quarantine; from
+  it on, the reader reports it ``quarantined`` and returns none of its facts. So the quarantine never acts on a cut
+  before its own evidence was public, and it is never a look-ahead universe filter.
 
-Reading: ``load_fundamentals(as_of, root=..., ciks=..., tags=...)`` checks the manifest against the running code (schema,
-definition, code hashes of ``CODE_FILES``) and every file it reads against the manifest (each read once and hashed from
-the same bytes), refuses an ``as_of`` after the end of the bound's day or before the window starts, and returns for
-each (company, tag, own-tag flag, period end, duration, unit) the latest value and the first-reported value among the
-filings public at or before ``as_of``, never anything later, with explicit coverage of every requested company (one
-with no filing in the store, or quarantined, is refused unless ``allow_uncovered``) and the hashes a trial pins
-(``store_sha256``: a rebuild of the same inputs by the same code keeps it). Facts known only before the first quarter
-of the window are not in the store: early in the window "latest known" can miss a value filed before it.
+Reading: ``FundamentalsReader(root, ciks=..., tags=...)`` checks the manifest against the running code (schema,
+definition with ``rule_fingerprint``, the hash of this file) and reads each needed stored file once, hashed from the same
+bytes it parses, keeping only the requested companies' buckets, the requested tags and the columns it uses (memory is
+proportional to the facts returned, not to the store). ``.as_of(t)`` (or ``load_fundamentals(t, ...)`` for one cut)
+returns, for each (cik, taxonomy, tag, ddate, qtrs, uom), the latest value and the first-reported value among the
+filings public at or before ``t`` (exact ``Decimal`` and float), each with the fields of the one filing that gave it,
+never anything later. Coverage is decided only from filings public at the cut: a requested company with no such filing
+(``no_filing_visible``; whether it files later is not revealed) or quarantined by then is refused unless
+``allow_uncovered``. A cut after the end of the bound's day, before the window, or within ``WARM_UP_MONTHS`` of the
+window's start (values filed before the window are missing there) is refused; the last unless
+``allow_incomplete_history``. Pin ``store_sha256``: a rebuild of the same inputs by the same rules keeps it.
 
-Any edit to a file in ``CODE_FILES`` blocks reading until ``build`` is rerun, which needs the raw zips: keep them.
+Pinning: the manifest pins this file's hash and, by behaviour, the rules imported from elsewhere (``rule_fingerprint``:
+``public_instant`` on a 15-minute grid with the 17:30 and 06:00 edges from 2013-12-01 to 2026-01-31, ``as_of_instant``
+on every date and the federal holidays of 2013-2026). An unrelated edit to another module does not block reading; an edit
+that changes a rule does, until ``build`` is rerun, which needs the raw zips: keep them.
 
 Seams left for later work, not done here: mapping CIKs to the licensed price file's securities; discrete quarters
-derived from year-to-date values; ratios; any special handling of IFRS filers (their facts are stored as filed).
+derived from year-to-date values; ratios; any special handling of IFRS filers (their facts are stored as filed, under
+their own taxonomy).
 
 FORMAT ASSUMPTIONS, NOT VERIFIED ON A REAL FILE (the scoping work could not download one); each fails loudly if wrong:
-``FSDS_MEMBERS`` and ``FSDS_OPTIONAL_MEMBERS``, ``SUB_COLUMNS``, ``NUM_COLUMNS``, ``TAG_COLUMNS``, ``PRE_COLUMNS``,
-tab-separated UTF-8 without quoting and with a header row, ``ACCEPTED_TEXT``, ``YYYYMMDD`` dates, ``FY_TEXT``,
-``FP_TEXT``, ``VALUE_TEXT``, ``QTRS_TEXT``, every ``num.txt`` accession present in the same zip's ``sub.txt``, and the
-index layouts (``XBRL_INDEX_HEADER``, ``FORM_INDEX_HEADER``, ``INDEX_FILENAME``).
+``FSDS_MEMBERS`` and ``FSDS_OPTIONAL_MEMBERS``, ``SUB_COLUMNS``, ``NUM_COLUMNS`` (with ``segments``: older eras may lack
+it), ``TAG_COLUMNS``, ``PRE_COLUMNS``, tab-separated UTF-8 without quoting and with a header row, ``ACCEPTED_TEXT``,
+``YYYYMMDD`` dates, ``FY_TEXT``, ``FP_TEXT``, ``VALUE_TEXT``, ``QTRS_TEXT``, ``VERSION_TEXT``, every ``num.txt``
+accession present in the same zip's ``sub.txt``, and the index layouts (``XBRL_INDEX_HEADER``, ``FORM_INDEX_HEADER``,
+``INDEX_FILENAME``). A blank line is skipped and counted.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import fcntl
+import functools
 import hashlib
 import io
 import json
@@ -100,6 +134,8 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from datetime import time as clock_time
+from decimal import Decimal
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import urlsplit
@@ -111,27 +147,24 @@ import pyarrow.parquet as pq
 
 from ai_trading.logging import get_logger
 from ai_trading.tools import earnings_preannouncement_trial as trial
-from ai_trading.tools import earnings_trial_edgar as edgar
-from ai_trading.tools.earnings_calendar import (
-    _exclusive,
-    append_receipt,
-    as_of_instant,
-    public_instant,
-    read_receipts,
-)
+from ai_trading.tools.earnings_calendar import append_receipt, as_of_instant, public_instant, read_receipts
 from ai_trading.tools.earnings_trial_edgar_fetch import CONNECTION_ERRORS, FetchRefused, RefuseRedirects
 from ai_trading.tools.registered_strategy_trial import digest, write_json
 from ai_trading.tools.research_feasibility import HOLDOUT_YEAR_START, NEW_YORK
 
 LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-PARSER_VERSION = "sec_fundamentals_v1"
-MANIFEST_SCHEMA = "sec_fundamentals_manifest_v1"
+PARSER_VERSION = "sec_fundamentals_v2"
+MANIFEST_SCHEMA = "sec_fundamentals_manifest_v2"
 DEFAULT_FIRST_QUARTER = "2014q1"
 FIRST_FSDS_YEAR = 2009
 DEFAULT_UPPER_BOUND = "2025-12-31"
-# Every file whose code decides a stored value or what the reader returns; the manifest records their hashes.
-CODE_FILES = ("tools/sec_fundamentals.py", "tools/earnings_calendar.py", "tools/earnings_preannouncement_trial.py")
+# The files whose code decides a stored value or what the reader returns; imported rules are pinned by behaviour.
+CODE_FILES = ("tools/sec_fundamentals.py",)
+RULE_GRID = (date(2013, 12, 1), date(2026, 1, 31))
+RULE_GRID_EDGES = (clock_time(5, 59, 59), clock_time(17, 29, 59), clock_time(17, 30, 0), clock_time(17, 30, 1),
+                   clock_time(23, 59, 59))
+FILED_DAY_OPEN = clock_time(6, 0)
 
 SEC_HOST = "www.sec.gov"
 FSDS_URL = "https://www.sec.gov/files/dera/data/financial-statement-data-sets/{quarter}.zip"
@@ -145,6 +178,7 @@ STOP_STATUSES = (403, 429)
 RETRY_STATUSES = (500, 502, 503, 504)
 MAX_ATTEMPTS = 4
 BACKOFF_SECONDS = 30.0
+MAX_CONSECUTIVE_NOT_FOUND = 3
 REQUEST_TIMEOUT_SECONDS = 120.0
 CHUNK_BYTES = 1 << 20
 MAX_BYTES = {"fsds": 600 << 20, "xbrl_index": 300 << 20, "form_index": 300 << 20}
@@ -167,16 +201,24 @@ PRE_COLUMNS = ("adsh", "report", "line", "stmt", "inpth", "rfile", "tag", "versi
 ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
 CIK_TEXT = re.compile(r"\d{1,10}")
 ACCEPTED_TEXT = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.0{1,6})?")
+REFERENCE_TEXT = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,6})?Z")
+REFERENCE_FILE = re.compile(r"CIK\d{10}(?:-submissions-\d{3})?\.json")
 YYYYMMDD = re.compile(r"\d{8}")
 FY_TEXT = re.compile(r"(?:\d{4})?")
 FP_TEXT = re.compile(r"[A-Za-z0-9]{0,8}")
 QTRS_TEXT = re.compile(r"\d{1,3}")
 VALUE_TEXT = re.compile(r"-?\d{1,30}(?:\.\d{1,4})?")
+VERSION_TEXT = re.compile(r"([A-Za-z][A-Za-z0-9._-]*)/[A-Za-z0-9._-]+")
+CUSTOM_TAXONOMY = "custom"
 ACCEPTED_SLACK_SECONDS = 60
-DEFAULT_BATCH_ROWS = 100_000
-MIN_ACCEPTANCE_COMPARISONS = 500
+FACT_BUCKETS = 16
+DEFAULT_BUCKET_ROWS = 20_000
+WARM_UP_MONTHS = 15
+MIN_COMPARISONS_PER_QUARTER = 100
 ACCEPTANCE_CONFIRM_SHARE = 0.99
+MAX_EARLIER_SHARE = 0.001
 ACCEPTANCE_CLASSES = ("new_york_wall_time", "reads_utc", "later_other", "earlier")
+ACCEPTED_BASES = ("fsds_unchecked", "fsds_checked", "reference", "later_listing")
 XBRL_INDEX_HEADER = "CIK|Company Name|Form Type|Date Filed|Filename"
 FORM_INDEX_HEADER = re.compile(r"Form Type +Company Name +CIK +Date Filed +File Name")
 INDEX_FILENAME = re.compile(r"edgar/data/(\d{1,10})/(\d{10}-\d{2}-\d{6})\.txt")
@@ -189,28 +231,28 @@ AUDIT_TAGS = {"Assets": "USD", "Liabilities": "USD", "StockholdersEquity": "USD"
               "EarningsPerShareBasic": "USD/shares", "EarningsPerShareDiluted": "USD/shares",
               "WeightedAverageNumberOfSharesOutstandingBasic": "shares", "CommonStockSharesOutstanding": "shares"}
 SCALE_JUMP = 900.0
-DEFAULT_AUDIT_SHARDS = 4
 AUDIT_EXAMPLES = 20
 
 RAW_DIR, PLAN_DIR, STORE_DIR, AUDIT_DIR, TMP_DIR = "raw", "plan", "store", "audit", "tmp"
 RECEIVED_FILE, FETCH_LOCK, LOCK_FILE, MANIFEST_FILE = "received.jsonl", "fetch.lock", "fundamentals.lock", "manifest.json"
-SUBMISSIONS_FILE, FACTS_DIR = "submissions.parquet", "facts"
+SUBMISSIONS_FILE, FACTS_DIR, QUARANTINE_FILE = "submissions.parquet", "facts", "quarantine.jsonl"
 CONFIG_KEYS = {"root", "time_references"}
-COVERAGE_STATUSES = ("visible", "none_visible_yet", "quarantined", "not_in_store")
+COVERAGE_STATUSES = ("visible", "no_filing_visible", "quarantined")
 STAMP = "%Y-%m-%dT%H:%M:%S+00:00"
 TIMESTAMP = pa.timestamp("s", tz="UTC")
 VALUE_TYPE = pa.decimal128(38, 4)
 SUBMISSION_SCHEMA = pa.schema([
     ("cik", pa.int64()), ("adsh", pa.string()), ("form", pa.string()), ("accepted_text", pa.string()),
-    ("accepted_utc", TIMESTAMP), ("public_utc", TIMESTAMP), ("filed", pa.date32()), ("period", pa.date32()),
-    ("fy", pa.int32()), ("fp", pa.string()), ("source_file", pa.string()), ("source_sha256", pa.string()),
-    ("source_line", pa.int64())])
+    ("accepted_utc", TIMESTAMP), ("accepted_basis", pa.string()), ("public_utc", TIMESTAMP), ("filed", pa.date32()),
+    ("period", pa.date32()), ("fy", pa.int32()), ("fp", pa.string()), ("source_file", pa.string()),
+    ("source_sha256", pa.string()), ("source_line", pa.int64())])
 FACT_SCHEMA = pa.schema([
-    ("cik", pa.int64()), ("adsh", pa.string()), ("form", pa.string()), ("accepted_utc", TIMESTAMP),
-    ("fy", pa.int32()), ("fp", pa.string()), ("period", pa.date32()), ("tag", pa.string()), ("version", pa.string()),
-    ("custom", pa.bool_()), ("ddate", pa.date32()), ("qtrs", pa.int32()), ("uom", pa.string()), ("value", VALUE_TYPE),
-    ("source_file", pa.string()), ("source_sha256", pa.string()), ("source_line", pa.int64())])
-FACT_KEY = ["cik", "tag", "custom", "ddate", "qtrs", "uom"]
+    ("cik", pa.int64()), ("adsh", pa.string()), ("taxonomy", pa.string()), ("tag", pa.string()),
+    ("version", pa.string()), ("custom", pa.bool_()), ("ddate", pa.date32()), ("qtrs", pa.int32()),
+    ("uom", pa.string()), ("value", VALUE_TYPE), ("source_line", pa.int64())])
+FACT_KEY = ["cik", "taxonomy", "tag", "ddate", "qtrs", "uom"]
+READ_COLUMNS = ["cik", "adsh", "taxonomy", "tag", "version", "ddate", "qtrs", "uom", "value"]
+FILING_FIELDS = ["adsh", "form", "accepted_utc", "public_utc", "accepted_basis", "fy", "fp", "period"]
 
 
 # --- window ---------------------------------------------------------------------------------------------------------
@@ -263,29 +305,63 @@ def window_quarters(first_quarter: str, bound: str) -> list[str]:
     return found
 
 
+def _new_york_midnight(day: date) -> datetime:
+    return datetime.combine(day, clock_time(0), NEW_YORK).astimezone(UTC)
+
+
 def bound_end(bound: str) -> datetime:
     """The end of the bound's day in New York, as a UTC instant."""
-    return datetime.combine(date.fromisoformat(bound) + timedelta(days=1), datetime.min.time(), NEW_YORK).astimezone(UTC)
+    return _new_york_midnight(date.fromisoformat(bound) + timedelta(days=1))
 
 
 def window_start(first_quarter: str) -> datetime:
-    return datetime.combine(quarter_first_day(*parse_quarter(first_quarter)), datetime.min.time(),
-                            NEW_YORK).astimezone(UTC)
+    return _new_york_midnight(quarter_first_day(*parse_quarter(first_quarter)))
+
+
+def history_complete_from(first_quarter: str) -> datetime:
+    """``WARM_UP_MONTHS`` after the window starts: from here on a value filed before the window is superseded by a
+    filing inside it for any company filing on time (an annual report is due within about three months of a year end)."""
+    start = quarter_first_day(*parse_quarter(first_quarter))
+    months = start.month - 1 + WARM_UP_MONTHS
+    return _new_york_midnight(date(start.year + months // 12, months % 12 + 1, 1))
+
+
+@functools.lru_cache(maxsize=1)
+def rule_fingerprint() -> str:
+    """The behaviour of the imported rules on a fixed grid: ``public_instant`` every 15 minutes of every New York day
+    of ``RULE_GRID`` plus the 06:00 and 17:30 edges, ``as_of_instant`` on every date, and the federal holidays. Computed
+    once per process (about a second)."""
+    hasher = hashlib.sha256()
+    clocks = sorted({clock_time(m // 60, m % 60) for m in range(0, 1440, 15)} | set(RULE_GRID_EDGES))
+    day = RULE_GRID[0]
+    while day <= RULE_GRID[1]:
+        hasher.update(f"{day}|{as_of_instant(day).isoformat()}\n".encode())
+        for clock in clocks:
+            instant = datetime.combine(day, clock, NEW_YORK).astimezone(UTC)
+            hasher.update(f"{instant.isoformat()}>{public_instant(instant).isoformat()}\n".encode())
+        day += timedelta(days=1)
+    for year in range(RULE_GRID[0].year, RULE_GRID[1].year + 1):
+        hasher.update(",".join(sorted(d.isoformat() for d in trial.federal_holidays(year))).encode())
+    hasher.update(as_of_instant(datetime(2020, 3, 9, 1, 30, tzinfo=UTC)).isoformat().encode())
+    return hasher.hexdigest()
 
 
 def definition(bound: str, first_quarter: str) -> dict[str, Any]:
     """What a store built under this window means; its hash identifies the rules."""
     return dict(parser_version=PARSER_VERSION, source="sec_financial_statement_data_sets",
                 first_quarter=first_quarter, upper_bound=bound, quarters=window_quarters(first_quarter, bound),
-                accepted=f"sub_accepted_as_new_york_wall_time_later_of_two_dst_readings_plus_{ACCEPTED_SLACK_SECONDS}s",
-                public="earnings_calendar_public_instant_at_or_after_17_30_00_or_not_federal_business_day_"
-                       "next_federal_business_day_06_00",
+                accepted=f"sub_accepted_as_new_york_wall_time_later_of_two_dst_readings_plus_{ACCEPTED_SLACK_SECONDS}s_"
+                         "later_of_two_zip_listings_later_reference_instant_when_compared",
+                public="later_of_earnings_calendar_public_instant_and_06_00_new_york_on_filed_date",
+                rule_fingerprint=rule_fingerprint(),
                 kept_filings="public_instant_on_or_before_end_of_bound_day_new_york_and_filed_on_or_before_bound_"
                              "first_zip_wins",
                 kept_facts="segments_empty_and_coreg_empty_and_value_nonempty",
-                custom="version_equals_adsh", sub_fields_read=list(SUB_FIELDS_READ),
-                acceptance_check=dict(minimum=MIN_ACCEPTANCE_COMPARISONS, confirm_share=ACCEPTANCE_CONFIRM_SHARE),
-                reader_key=FACT_KEY)
+                taxonomy="version_prefix_or_custom_when_version_is_an_accession", sub_fields_read=list(SUB_FIELDS_READ),
+                acceptance_check=dict(per="source_quarter", minimum=MIN_COMPARISONS_PER_QUARTER,
+                                      confirm_share=ACCEPTANCE_CONFIRM_SHARE, max_earlier_share=MAX_EARLIER_SHARE),
+                quarantine="from_public_instant_of_evidence_no_facts_from_then_on", buckets=FACT_BUCKETS,
+                warm_up_months=WARM_UP_MONTHS, reader_key=FACT_KEY)
 
 
 def definition_hash(bound: str, first_quarter: str) -> str:
@@ -294,6 +370,21 @@ def definition_hash(bound: str, first_quarter: str) -> str:
 
 def code_hashes() -> dict[str, str]:
     return {name: digest(REPOSITORY_ROOT / "ai_trading" / name) for name in CODE_FILES}
+
+
+@contextmanager
+def _lock(path: Path, label: str) -> Iterator[None]:
+    """A non-blocking exclusive ``flock`` on ``path`` (created if absent) for the block; refused when held."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"another {label} holds {path}") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 # --- plan -----------------------------------------------------------------------------------------------------------
@@ -306,13 +397,20 @@ class PlannedFile:
     name: str  # the path under raw/, also the receipt's key
 
 
-def planned_files(first_quarter: str, bound: str) -> list[PlannedFile]:
-    """One FSDS zip, one ``xbrl.idx`` and one ``form.idx`` per quarter of the window, every URL checked."""
+def planned_files(first_quarter: str, bound: str, form_index_quarters: Iterable[str] = ()) -> list[PlannedFile]:
+    """One FSDS zip and one ``xbrl.idx`` per quarter of the window, and ``form.idx`` for the quarters asked (each must
+    be in the window); every URL checked."""
+    quarters = window_quarters(first_quarter, bound)
+    with_form = set(form_index_quarters)
+    outside = sorted(with_form - set(quarters))
+    if outside:
+        raise ValueError(f"form.idx asked for quarters outside the window: {outside}")
     files = []
-    for quarter in window_quarters(first_quarter, bound):
+    for quarter in quarters:
         year, number = parse_quarter(quarter)
         files.append(PlannedFile("fsds", quarter, FSDS_URL.format(quarter=quarter), f"fsds/{quarter}.zip"))
-        for kind, name in (("xbrl_index", "xbrl.idx"), ("form_index", "form.idx")):
+        kinds = [("xbrl_index", "xbrl.idx")] + ([("form_index", "form.idx")] if quarter in with_form else [])
+        for kind, name in kinds:
             files.append(PlannedFile(kind, quarter, INDEX_URL.format(year=year, number=number, name=name),
                                      f"full-index/{year}/QTR{number}/{name}"))
     for planned in files:
@@ -321,8 +419,8 @@ def planned_files(first_quarter: str, bound: str) -> list[PlannedFile]:
 
 
 def check_url(url: str, bound: str) -> None:
-    """Only the two planned URL shapes on ``SEC_HOST`` over https, for a quarter that ends on or before ``bound`` and
-    lies before 2026, whatever the bound says."""
+    """Only the planned URL shapes on ``SEC_HOST`` over https, for a quarter that ends on or before ``bound`` and lies
+    before 2026, whatever the bound says."""
     match = FSDS_URL_SHAPE.fullmatch(url) or INDEX_URL_SHAPE.fullmatch(url)
     if match is None:
         raise ValueError(f"not a planned SEC file URL: {url}")
@@ -349,28 +447,28 @@ def disk_status(raw: Path, planned: PlannedFile, receipts: dict[str, dict[str, A
 
 
 def plan(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = DEFAULT_FIRST_QUARTER,
-         rate: float = DEFAULT_REQUESTS_PER_SECOND) -> dict[str, Any]:
-    """Write ``plan/plan.json``; nothing is requested."""
+         form_index_quarters: Iterable[str] = (), rate: float = DEFAULT_REQUESTS_PER_SECOND) -> dict[str, Any]:
+    """Write ``plan/plan.json`` (with the full file list); nothing is requested."""
     bound = check_upper_bound(bound, first_quarter)
     if not 0 < rate <= MAX_REQUESTS_PER_SECOND:
         raise ValueError(f"requests per second must be in (0, {MAX_REQUESTS_PER_SECOND:g}]")
     raw = _raw(root)
     receipts = read_receipts(raw / RECEIVED_FILE)
-    files = planned_files(first_quarter, bound)
+    files = planned_files(first_quarter, bound, form_index_quarters)
     rows = [dict(kind=f.kind, quarter=f.quarter, url=f.url, name=f.name, status=disk_status(raw, f, receipts))
             for f in files]
-    statuses = Counter(row["status"] for row in rows)
     missing = sum(1 for row in rows if row["status"] == "missing")
     result: dict[str, Any] = dict(
         upper_bound=bound, first_quarter=first_quarter, network_used=False,
-        quarters=window_quarters(first_quarter, bound), files=len(rows),
-        files_by_kind=dict(sorted(Counter(f.kind for f in files).items())),
-        hosts=sorted({urlsplit(f.url).hostname or "" for f in files}), statuses=dict(sorted(statuses.items())),
+        quarters=window_quarters(first_quarter, bound), form_index_quarters=sorted(set(form_index_quarters)),
+        files=len(rows), files_by_kind=dict(sorted(Counter(f.kind for f in files).items())),
+        hosts=sorted({urlsplit(f.url).hostname or "" for f in files}),
+        statuses=dict(sorted(Counter(row["status"] for row in rows).items())),
         requests_to_fetch=missing, requests_per_second=rate, minimum_seconds_of_pacing=round(missing / rate, 1),
         latest_quarter=files[-1].quarter if files else None,
         size_figures_from_scoping_report_mb=SCOPING_SIZES_MB,
-        size_note="FSDS sizes as listed by the SEC on 2026-12-10 per the scoping report; the index files' sizes were "
-                  "not measured (form.idx lists every EDGAR filing of a quarter and may be tens of MB each)",
+        size_note="FSDS sizes as listed by the SEC on 2026-12-10 per the scoping report; xbrl.idx sizes were not "
+                  "measured (estimated at a few MB each); form.idx, when asked, is tens of MB each",
         planned=rows)
     write_json(trial.outside_every_checkout(root) / PLAN_DIR / "plan.json", result)
     return result
@@ -525,7 +623,7 @@ class Fetcher:
 
 def check_body(kind: str, path: Path) -> None:
     """The structure only, so that a file the build will refuse can still be inspected: a zip that holds the four
-    tables, or an index that is text, not an HTML page."""
+    tables, or an index that is text (not an HTML page) ending in a newline (not cut short)."""
     if kind == "fsds":
         try:
             with zipfile.ZipFile(path) as archive:
@@ -535,8 +633,14 @@ def check_body(kind: str, path: Path) -> None:
         return
     with path.open("rb") as stream:
         start = stream.read(512).lstrip()
+        stream.seek(0, os.SEEK_END)
+        end = stream.tell()
+        stream.seek(max(0, end - 1))
+        last = stream.read(1)
     if not start or start[:1] == b"<":
         raise ValueError("the index body is empty or an HTML page")
+    if last != b"\n":
+        raise ValueError("the index body does not end in a newline: it was cut short")
 
 
 def check_members(names: list[str], label: str) -> None:
@@ -558,17 +662,26 @@ def _verify_receipt(path: Path, receipt: dict[str, Any] | None, label: str) -> s
     return sha
 
 
-def fetch(root: Path, fetcher: Fetcher, *, bound: str = DEFAULT_UPPER_BOUND,
-          first_quarter: str = DEFAULT_FIRST_QUARTER) -> dict[str, Any]:
+def _sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def fetch(root: Path, fetcher: Fetcher, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = DEFAULT_FIRST_QUARTER,
+          form_index_quarters: Iterable[str] = ()) -> dict[str, Any]:
     """Fetch every planned file not yet on disk into ``<root>/raw/`` (see the module docstring). Resumable: a file on
     disk is checked against its receipt and never asked again."""
     bound = check_upper_bound(bound, first_quarter)
-    files = planned_files(first_quarter, bound)
+    files = planned_files(first_quarter, bound, form_index_quarters)
     raw = _raw(root)
     raw.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     not_found: list[str] = []
-    with _exclusive(raw / FETCH_LOCK, "fetch or build"):
+    in_a_row = 0
+    with _lock(raw / FETCH_LOCK, "fetch or build"):
         receipts = read_receipts(raw / RECEIVED_FILE)
         for planned in files:
             check_url(planned.url, bound)
@@ -582,8 +695,13 @@ def fetch(root: Path, fetcher: Fetcher, *, bound: str = DEFAULT_UPPER_BOUND,
             if result is None:
                 counts["not_found"] += 1
                 not_found.append(planned.name)
+                in_a_row += 1
                 LOGGER.warning("SEC_FUNDAMENTALS_FETCH_NOT_FOUND", extra=dict(file=planned.name))
+                if in_a_row >= MAX_CONSECUTIVE_NOT_FOUND:
+                    raise FetchRefused(f"{in_a_row} files in a row were not found (last {planned.name}); the URL shape "
+                                       "is probably wrong: the run stops")
                 continue
+            in_a_row = 0
             try:
                 check_body(planned.kind, partial)
             except ValueError as error:
@@ -596,11 +714,7 @@ def fetch(root: Path, fetcher: Fetcher, *, bound: str = DEFAULT_UPPER_BOUND,
             receipts[planned.name] = entry
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(partial, target)
-            directory = os.open(target.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _sync_directory(target.parent)
             counts["fetched"] += 1
             counts["bytes_fetched"] += result.size
             LOGGER.info("SEC_FUNDAMENTALS_FETCHED_FILE", extra=dict(file=planned.name, bytes=result.size))
@@ -608,6 +722,56 @@ def fetch(root: Path, fetcher: Fetcher, *, bound: str = DEFAULT_UPPER_BOUND,
                                        planned=len(files), upper_bound=bound)
         write_json(raw / "fetch_summary.json", summary)
     return summary
+
+
+# --- quarantine log -------------------------------------------------------------------------------------------------
+
+def read_quarantine(root: Path) -> dict[str, dict[str, Any]]:
+    """The companies quarantined now: every ``add`` entry of the append-only log, folded per CIK to the earliest
+    ``effective_from_utc``, less those a later ``lift`` entry removed. A torn last line is refused."""
+    path = trial.outside_every_checkout(root) / QUARANTINE_FILE
+    if not path.is_file():
+        return {}
+    text = path.read_bytes().decode("utf-8")
+    if text and not text.endswith("\n"):
+        raise ValueError(f"{path} ends in a partial line; repair it by hand (never delete it: it holds quarantines)")
+    active: dict[str, dict[str, Any]] = {}
+    for line in text.splitlines():
+        entry = json.loads(line)
+        cik = str(int(entry["cik"]))
+        if entry["action"] == "lift":
+            active.pop(cik, None)
+        elif entry["action"] == "add":
+            if cik not in active or entry["effective_from_utc"] < active[cik]["effective_from_utc"]:
+                active[cik] = dict(reason=entry["reason"], effective_from_utc=entry["effective_from_utc"])
+        else:
+            raise ValueError(f"{path}: unknown action {entry['action']!r}")
+    return active
+
+
+def append_quarantine(root: Path, entry: dict[str, Any]) -> None:
+    """One line appended with a single write on an append-only descriptor, then synced."""
+    path = trial.outside_every_checkout(root) / QUARANTINE_FILE
+    read_quarantine(root)
+    line = (json.dumps(dict(entry, recorded_at_utc=datetime.now(UTC).strftime(STAMP)), sort_keys=True) + "\n").encode()
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        if os.write(descriptor, line) != len(line):
+            raise OSError(f"short write to {path}")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def lift_quarantine(root: Path, cik: str, reason: str) -> None:
+    """Lift a company's quarantine, recorded with the reason; the next build reads it."""
+    cik = str(int(cik))
+    if not reason.strip():
+        raise ValueError("give the reason for lifting the quarantine")
+    with _lock(trial.outside_every_checkout(root) / LOCK_FILE, "build or audit"):
+        if cik not in read_quarantine(root):
+            raise ValueError(f"CIK {cik} is not quarantined")
+        append_quarantine(root, dict(action="lift", cik=cik, reason=reason))
 
 
 # --- build ----------------------------------------------------------------------------------------------------------
@@ -620,6 +784,11 @@ def accepted_instant(wall: datetime) -> datetime:
     return max(readings) + timedelta(seconds=ACCEPTED_SLACK_SECONDS)
 
 
+def filing_public_instant(accepted: datetime, filed: date) -> datetime:
+    """The later of the earnings calendar's public instant and 06:00 New York on the SEC's filing date."""
+    return max(public_instant(accepted), datetime.combine(filed, FILED_DAY_OPEN, NEW_YORK).astimezone(UTC))
+
+
 def _day(text: str, label: str) -> date:
     if not YYYYMMDD.fullmatch(text):
         raise ValueError(f"{label}: not a YYYYMMDD date: {text!r}")
@@ -629,31 +798,79 @@ def _day(text: str, label: str) -> date:
         raise ValueError(f"{label}: not a valid date: {text!r}") from None
 
 
-def _table(archive: zipfile.ZipFile, member: str, columns: tuple[str, ...], label: str) -> tuple[Iterator[list[str]], dict[str, int], IO[bytes]]:
-    """A member's rows as a stream, after its header was checked to hold exactly ``columns`` (in any order, once
-    each). Tab-separated UTF-8 without quoting."""
+def _table(archive: zipfile.ZipFile, member: str, columns: tuple[str, ...], label: str) -> tuple[Any, dict[str, int], IO[bytes], list[str]]:
+    """A member's csv reader, after its header was checked to hold exactly ``columns`` (in any order, once each), with
+    the column positions and the header as found. Tab-separated UTF-8 without quoting."""
     raw = archive.open(member)
     text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
     reader = csv.reader(text, delimiter="\t", quoting=csv.QUOTE_NONE, strict=True)
-    header = next(reader, None)
+    try:
+        header = next(reader, None)
+    except UnicodeDecodeError as error:
+        raw.close()
+        raise ValueError(f"{label}/{member} is not valid UTF-8 ({error})") from None
+    except csv.Error as error:
+        raw.close()
+        raise ValueError(f"{label}/{member} header: {error}") from None
     if header is None or len(header) != len(set(header)) or set(header) != set(columns):
         raw.close()
-        found = None if header is None else sorted(header)
-        raise ValueError(f"{label}/{member}: the header must hold exactly {sorted(columns)}; found {found}")
-    return reader, {name: i for i, name in enumerate(header)}, raw
+        raise ValueError(f"{label}/{member}: the header must hold exactly {sorted(columns)}; found {header}")
+    return reader, {name: i for i, name in enumerate(header)}, raw, header
 
 
-def read_submissions(archive: zipfile.ZipFile, label: str, sha: str, bound: str, seen: dict[str, str],
-                     counts: Counter[str]) -> tuple[pa.Table, dict[str, str]]:
-    """The zip's ``sub.txt``: kept filings as a table in ``SUBMISSION_SCHEMA`` order, and the accessions dropped with
-    their reason (``after_bound`` or ``in_earlier_file``). Only ``SUB_FIELDS_READ`` are read."""
-    reader, index, raw = _table(archive, "sub.txt", SUB_COLUMNS, label)
+def _rows(reader: Any, where: str, counts: Counter[str]) -> Iterator[tuple[int, list[str]]]:
+    """The rows with their line numbers; a csv error names the line, a decoding error the file (text is decoded in
+    blocks, so its line is not known); a blank line is skipped and counted."""
+    iterator = iter(reader)
+    while True:
+        try:
+            row = next(iterator)
+        except StopIteration:
+            return
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{where} is not valid UTF-8 ({error})") from None
+        except csv.Error as error:
+            raise ValueError(f"{where} line {reader.line_num + 1}: {error}") from None
+        if not row:
+            counts["blank_lines"] += 1
+            continue
+        yield reader.line_num, row
+
+
+@dataclass
+class Listing:
+    """A filing's fields as one zip lists them."""
+
+    adsh: str
+    cik: int
+    form: str
+    accepted_text: str
+    accepted_utc: datetime
+    public_utc: datetime
+    filed: date
+    period: date | None
+    fy: int | None
+    fp: str
+    quarter: str
+    line: int
+
+    def compared(self) -> tuple[Any, ...]:
+        return (self.cik, self.form, self.filed, self.period, self.fy, self.fp)
+
+
+def read_submissions(archive: zipfile.ZipFile, label: str, quarter: str, bound: str, seen: set[str],
+                     counts: Counter[str]) -> tuple[list[Listing], list[Listing], dict[str, str], list[str]]:
+    """The zip's ``sub.txt``: kept listings, listings of accessions an earlier zip kept (compared later), the accessions
+    dropped with their reason (``after_bound`` or ``in_earlier_file``), and the header. Only ``SUB_FIELDS_READ`` are
+    read."""
+    reader, index, raw, header = _table(archive, "sub.txt", SUB_COLUMNS, label)
     width, end = len(SUB_COLUMNS), bound_end(bound)
-    columns: dict[str, list[Any]] = {name: [] for name in SUBMISSION_SCHEMA.names}
+    kept: list[Listing] = []
+    relisted: list[Listing] = []
     dropped: dict[str, str] = {}
     listed: set[str] = set()
     with raw:
-        for line, row in enumerate(reader, start=2):
+        for line, row in _rows(reader, f"{label}/sub.txt", counts):
             where = f"{label}/sub.txt line {line}"
             if len(row) != width:
                 raise ValueError(f"{where}: {len(row)} fields, the header has {width}")
@@ -664,75 +881,91 @@ def read_submissions(archive: zipfile.ZipFile, label: str, sha: str, bound: str,
                 raise ValueError(f"{where}: accession {adsh} is listed twice in sub.txt")
             listed.add(adsh)
             counts["submissions_read"] += 1
-            if adsh in seen:
-                dropped[adsh] = "in_earlier_file"
-                counts["submissions_in_earlier_file"] += 1
-                continue
             accepted_text = row[index["accepted"]]
             match = ACCEPTED_TEXT.fullmatch(accepted_text)
             if match is None:
                 raise ValueError(f"{where}: accepted {accepted_text!r} is not like 2014-01-02 16:31:00[.0]")
             accepted = accepted_instant(datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S"))
             filed = _day(row[index["filed"]], f"{where} filed")
-            public = public_instant(accepted)
-            if public > end or filed.isoformat() > bound:
-                dropped[adsh] = "after_bound"
-                counts["submissions_after_bound"] += 1
-                continue
             fy, fp, period = row[index["fy"]], row[index["fp"]], row[index["period"]]
             if not FY_TEXT.fullmatch(fy) or not FP_TEXT.fullmatch(fp):
                 raise ValueError(f"{where}: fy {fy!r} or fp {fp!r} is malformed")
-            for name, value in (("cik", int(cik)), ("adsh", adsh), ("form", form), ("accepted_text", accepted_text),
-                                ("accepted_utc", accepted), ("public_utc", public), ("filed", filed),
-                                ("period", _day(period, f"{where} period") if period else None),
-                                ("fy", int(fy) if fy else None), ("fp", fp), ("source_file", label),
-                                ("source_sha256", sha), ("source_line", line)):
-                columns[name].append(value)
+            listing = Listing(adsh, int(cik), form, accepted_text, accepted, filing_public_instant(accepted, filed),
+                              filed, _day(period, f"{where} period") if period else None, int(fy) if fy else None, fp,
+                              quarter, line)
+            if adsh in seen:
+                dropped[adsh] = "in_earlier_file"
+                counts["submissions_in_earlier_file"] += 1
+                relisted.append(listing)
+                continue
+            if listing.public_utc > end or filed.isoformat() > bound:
+                dropped[adsh] = "after_bound"
+                counts["submissions_after_bound"] += 1
+                continue
+            if listing.public_utc > public_instant(accepted):
+                counts["submissions_public_set_by_filed_date"] += 1
+            kept.append(listing)
             counts["submissions_kept"] += 1
-    table = pa.table(columns, schema=SUBMISSION_SCHEMA)
-    return table, dropped
+    return kept, relisted, dropped, header
 
 
-def _fact_batch(submissions: pa.Table, rows: dict[str, list[Any]], label: str, sha: str) -> pa.RecordBatch:
-    """A batch of kept ``num.txt`` rows joined to their filing's fields by position."""
-    picked = submissions.take(pa.array(rows["sub"], pa.int64()))
-    adsh = picked.column("adsh").combine_chunks()
-    version = pa.array(rows["version"], pa.string())
-    count = len(rows["sub"])
-    arrays = [picked.column("cik").combine_chunks(), adsh, picked.column("form").combine_chunks(),
-              picked.column("accepted_utc").combine_chunks(), picked.column("fy").combine_chunks(),
-              picked.column("fp").combine_chunks(), picked.column("period").combine_chunks(),
-              pa.array(rows["tag"], pa.string()), version, pc.equal(version, adsh),
-              pa.array(rows["ddate"], pa.date32()), pa.array(rows["qtrs"], pa.int32()),
-              pa.array(rows["uom"], pa.string()), pa.array(rows["value"], pa.string()).cast(VALUE_TYPE),
-              pa.array([label] * count, pa.string()), pa.array([sha] * count, pa.string()),
-              pa.array(rows["line"], pa.int64())]
+def _taxonomy(version: str, adsh: str, taxonomies: dict[str, str], counts: Counter[str], where: str) -> str:
+    """``custom`` for a version that is an accession (this filing's, or another's: an amendment reusing an extension);
+    otherwise the version's prefix (``us-gaap/2024`` gives ``us-gaap``)."""
+    if version == adsh:
+        return CUSTOM_TAXONOMY
+    known = taxonomies.get(version)
+    if known is not None:
+        return known
+    if ACCESSION.fullmatch(version):
+        counts["facts_version_other_accession"] += 1
+        return CUSTOM_TAXONOMY
+    match = VERSION_TEXT.fullmatch(version)
+    if match is None:
+        raise ValueError(f"{where}: version {version!r} is neither an accession nor like us-gaap/2024")
+    taxonomies[version] = match.group(1)
+    return match.group(1)
+
+
+def _fact_batch(rows: dict[str, list[Any]]) -> pa.RecordBatch:
+    taxonomy = pa.array(rows["taxonomy"], pa.string())
+    arrays = [pa.array(rows["cik"], pa.int64()), pa.array(rows["adsh"], pa.string()), taxonomy,
+              pa.array(rows["tag"], pa.string()), pa.array(rows["version"], pa.string()),
+              pc.equal(taxonomy, CUSTOM_TAXONOMY), pa.array(rows["ddate"], pa.date32()),
+              pa.array(rows["qtrs"], pa.int32()), pa.array(rows["uom"], pa.string()),
+              pa.array(rows["value"], pa.string()).cast(VALUE_TYPE), pa.array(rows["line"], pa.int64())]
     return pa.RecordBatch.from_arrays(arrays, schema=FACT_SCHEMA)
 
 
-def write_facts(archive: zipfile.ZipFile, label: str, sha: str, submissions: pa.Table, dropped: dict[str, str],
-                target: Path, counts: Counter[str], batch_rows: int) -> int:
-    """Stream ``num.txt`` into the facts partition ``target`` (written to a partial file, then moved), ``batch_rows``
-    rows at a time. Returns the number of facts kept."""
-    position = {adsh: i for i, adsh in enumerate(submissions.column("adsh").to_pylist())}
-    reader, index, raw = _table(archive, "num.txt", NUM_COLUMNS, label)
+def bucket_name(quarter: str, bucket: int) -> str:
+    return f"{FACTS_DIR}/{quarter}/b{bucket:02d}.parquet"
+
+
+def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[str, int], dropped: dict[str, str],
+                out: Path, counts: Counter[str], bucket_rows: int) -> tuple[dict[int, int], list[str]]:
+    """Stream ``num.txt`` into ``FACT_BUCKETS`` files by CIK (each written to a partial file, then moved), flushing a
+    bucket every ``bucket_rows`` rows. Returns the rows per bucket and the header."""
+    reader, index, raw, header = _table(archive, "num.txt", NUM_COLUMNS, label)
     width = len(NUM_COLUMNS)
     i_adsh, i_tag, i_version, i_ddate, i_qtrs, i_uom, i_segments, i_coreg, i_value = (
         index[name] for name in ("adsh", "tag", "version", "ddate", "qtrs", "uom", "segments", "coreg", "value"))
     days: dict[str, date] = {}
-    names = ("sub", "tag", "version", "ddate", "qtrs", "uom", "value", "line")
-    rows: dict[str, list[Any]] = {name: [] for name in names}
-    partial = target.with_name(f".{target.name}.partial")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    kept = 0
-    with raw, pq.ParquetWriter(partial, FACT_SCHEMA, compression="zstd") as writer:
-        for line, row in enumerate(reader, start=2):
+    taxonomies: dict[str, str] = {}
+    names = ("cik", "adsh", "taxonomy", "tag", "version", "ddate", "qtrs", "uom", "value", "line")
+    buffers: list[dict[str, list[Any]]] = [{name: [] for name in names} for _ in range(FACT_BUCKETS)]
+    written = dict.fromkeys(range(FACT_BUCKETS), 0)
+    targets = [out / bucket_name(quarter, b) for b in range(FACT_BUCKETS)]
+    partials = [t.with_name(f".{t.name}.partial") for t in targets]
+    targets[0].parent.mkdir(parents=True, exist_ok=True)
+    with raw, contextlib.ExitStack() as stack:
+        writers = [stack.enter_context(pq.ParquetWriter(p, FACT_SCHEMA, compression="zstd")) for p in partials]
+        for line, row in _rows(reader, f"{label}/num.txt", counts):
             if len(row) != width:
                 raise ValueError(f"{label}/num.txt line {line}: {len(row)} fields, the header has {width}")
             counts["num_rows"] += 1
             adsh = row[i_adsh]
-            sub = position.get(adsh)
-            if sub is None:
+            cik = kept.get(adsh)
+            if cik is None:
                 reason = dropped.get(adsh)
                 if reason is None:
                     raise ValueError(f"{label}/num.txt line {line}: accession {adsh!r} is not in the zip's sub.txt")
@@ -752,26 +985,40 @@ def write_facts(archive: zipfile.ZipFile, label: str, sha: str, submissions: pa.
             if not VALUE_TEXT.fullmatch(value) or not QTRS_TEXT.fullmatch(qtrs) or not tag or not version or not uom:
                 raise ValueError(f"{label}/num.txt line {line}: value {value!r}, qtrs {qtrs!r}, tag, version or unit "
                                  "is malformed")
+            taxonomy = _taxonomy(version, adsh, taxonomies, counts, f"{label}/num.txt line {line}")
             day = days.get(ddate)
             if day is None:
                 day = days[ddate] = _day(ddate, f"{label}/num.txt line {line} ddate")
-            for name, item in zip(names, (sub, tag, version, day, int(qtrs), uom, value, line)):
-                rows[name].append(item)
-            if len(rows["sub"]) >= batch_rows:
-                writer.write_batch(_fact_batch(submissions, rows, label, sha))
-                kept += len(rows["sub"])
-                rows = {name: [] for name in names}
-        if rows["sub"]:
-            writer.write_batch(_fact_batch(submissions, rows, label, sha))
-            kept += len(rows["sub"])
-    os.replace(partial, target)
-    counts["facts_kept"] += kept
-    return kept
+            bucket = cik % FACT_BUCKETS
+            buffer = buffers[bucket]
+            for name, item in zip(names, (cik, adsh, taxonomy, tag, version, day, int(qtrs), uom, value, line)):
+                buffer[name].append(item)
+            if len(buffer["cik"]) >= bucket_rows:
+                writers[bucket].write_batch(_fact_batch(buffer))
+                written[bucket] += len(buffer["cik"])
+                buffers[bucket] = {name: [] for name in names}
+        for bucket, buffer in enumerate(buffers):
+            if buffer["cik"]:
+                writers[bucket].write_batch(_fact_batch(buffer))
+                written[bucket] += len(buffer["cik"])
+    for partial, target in zip(partials, targets):
+        os.replace(partial, target)
+    counts["facts_kept"] += sum(written.values())
+    return written, header
 
 
-def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: str, seen: dict[str, str],
-             facts_target: Path, batch_rows: int, *, previous_sha: str | None = None,
-             accept_changed: bool = False) -> tuple[pa.Table, Counter[str], str, int]:
+@dataclass
+class ZipRead:
+    kept: list[Listing]
+    relisted: list[Listing]
+    counts: Counter[str]
+    sha256: str
+    rows: dict[int, int]
+    headers: dict[str, list[str]]
+
+
+def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: str, seen: set[str], out: Path,
+             bucket_rows: int, *, previous_sha: str | None = None, accept_changed: bool = False) -> ZipRead:
     """One zip: opened once, hashed through that descriptor and checked against its receipt and against the hash the
     last build read (before anything is written), then read from the same descriptor (what is hashed is parsed)."""
     label = f"{quarter}.zip"
@@ -793,208 +1040,320 @@ def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: st
             raise ValueError(f"{label} is not a zip archive: {error}") from None
         with archive:
             check_members(archive.namelist(), label)
+            headers = {}
             for member, columns in (("tag.txt", TAG_COLUMNS), ("pre.txt", PRE_COLUMNS)):
-                _table(archive, member, columns, label)[2].close()
-            submissions, dropped = read_submissions(archive, label, sha, bound, seen, counts)
-            kept = write_facts(archive, label, sha, submissions, dropped, facts_target, counts, batch_rows)
-    return submissions, counts, sha, kept
+                _, _, raw, header = _table(archive, member, columns, label)
+                raw.close()
+                headers[member] = header
+            kept, relisted, dropped, headers["sub.txt"] = read_submissions(archive, label, quarter, bound, seen, counts)
+            rows, headers["num.txt"] = write_facts(archive, label, quarter, {k.adsh: k.cik for k in kept}, dropped,
+                                                   out, counts, bucket_rows)
+    return ZipRead(kept, relisted, counts, sha, rows, headers)
 
 
-def reference_times(references: list[Path], wanted: set[str]) -> tuple[dict[str, str], Counter[str]]:
-    """``acceptanceDateTime`` (UTC text) of every wanted accession found in submissions JSON stores (each a directory
-    holding ``submissions/``, the earnings fetch layout). The first store that lists an accession wins."""
-    found: dict[str, str] = {}
-    counts: Counter[str] = Counter()
+def _reference_rows(path: Path) -> tuple[list[Any], list[Any]]:
+    """Accession numbers and acceptance times from one submissions JSON file: a main file nests the arrays under
+    ``filings.recent``, an overflow page holds them at the top level."""
+    payload = json.loads(path.read_bytes())
+    if isinstance(payload, dict) and isinstance(payload.get("filings"), dict):
+        payload = payload["filings"].get("recent")
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path.name} holds no filing arrays")
+    accessions, stamps = payload.get("accessionNumber"), payload.get("acceptanceDateTime")
+    if not isinstance(accessions, list) or not isinstance(stamps, list) or len(accessions) != len(stamps):
+        raise ValueError(f"{path.name}: accessionNumber and acceptanceDateTime must be lists of one length")
+    return accessions, stamps
+
+
+def reference_times(references: list[Path], wanted: set[str], end: datetime) -> tuple[dict[str, datetime], dict[str, Any]]:
+    """The acceptance instant (UTC) of every wanted accession found in submissions JSON stores (each a directory holding
+    ``submissions/``, the earnings fetch layout). Rows at or after ``end`` are dropped before matching (no later
+    instant is ever kept); two stores that disagree give the later instant, and are counted."""
+    found: dict[str, datetime] = {}
+    summary: dict[str, Any] = dict(references=[], reference_disagreements=0, reference_times_malformed=0)
     for reference in references:
         directory = reference.resolve() / "submissions"
         if not directory.is_dir():
             raise ValueError(f"time reference {reference} holds no submissions/ directory")
-        mains, pages = edgar.submission_files(directory)
-        files = [(cik, path) for cik, path in mains.items()]
-        files += [(str(int(match.group(1))), path) for name, path in pages.items()
-                  if (match := edgar.OVERFLOW_PAGE.fullmatch(name)) is not None]
-        for cik, path in sorted(files, key=lambda item: item[1].name):
-            columns = edgar.submission_columns(json.loads(path.read_bytes()), cik)
-            counts["reference_files_read"] += 1
-            for accession, stamp in zip(columns["accessionNumber"], columns["acceptanceDateTime"]):
-                if accession in wanted and accession not in found:
-                    if not edgar.ACCEPTANCE_TEXT.fullmatch(str(stamp)):
-                        counts["reference_times_malformed"] += 1
-                        continue
-                    found[str(accession)] = str(stamp)
-    return found, counts
+        files = sorted(directory.iterdir())
+        strange = [p.name for p in files if not p.is_file() or not REFERENCE_FILE.fullmatch(p.name)]
+        if strange:
+            raise ValueError(f"unexpected entry in {directory}: {strange[0]}")
+        later_rows = False
+        for path in files:
+            accessions, stamps = _reference_rows(path)
+            for accession, stamp in zip(accessions, stamps):
+                match = REFERENCE_TEXT.fullmatch(str(stamp))
+                if match is None:
+                    if accession in wanted:
+                        summary["reference_times_malformed"] += 1
+                    continue
+                instant = datetime.fromisoformat(match.group(1)).replace(tzinfo=UTC)
+                if instant >= end:
+                    later_rows = True
+                    continue
+                if accession in wanted:
+                    known = found.get(accession)
+                    if known is not None and known != instant:
+                        summary["reference_disagreements"] += 1
+                    found[accession] = instant if known is None else max(known, instant)
+        summary["references"].append(dict(path=str(reference), files=len(files), bounded=not later_rows))
+    return found, summary
 
 
-def classify_acceptance(accepted_text: str, reference_utc_text: str) -> str:
-    """How the stored reading of ``sub.accepted`` compares with the JSON's UTC acceptance: ``new_york_wall_time``
-    (the reading holds: the JSON instant lies between the New York reading and that reading plus the slack),
+def classify_acceptance(accepted_text: str, reference: datetime) -> str:
+    """How the stored reading of ``sub.accepted`` compares with the reference's UTC acceptance: ``new_york_wall_time``
+    (the reading holds: the reference lies between the New York reading and that reading plus the slack),
     ``reads_utc`` (the field is the UTC clock), ``later_other`` (safe, unexplained) or ``earlier`` (the stored instant
     would precede the real acceptance: unsafe)."""
     match = ACCEPTED_TEXT.fullmatch(accepted_text)
     if match is None:
         raise ValueError(f"malformed accepted text: {accepted_text!r}")
     wall = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
-    truth = datetime.fromisoformat(reference_utc_text[:19]).replace(tzinfo=UTC)
     stored = accepted_instant(wall)
     earliest = min(wall.replace(tzinfo=NEW_YORK, fold=fold).astimezone(UTC) for fold in (0, 1))
-    if truth > stored:
+    if reference > stored:
         return "earlier"
-    if earliest <= truth:
+    if earliest <= reference:
         return "new_york_wall_time"
-    if abs((wall.replace(tzinfo=UTC) - truth).total_seconds()) < ACCEPTED_SLACK_SECONDS:
+    if abs((wall.replace(tzinfo=UTC) - reference).total_seconds()) < ACCEPTED_SLACK_SECONDS:
         return "reads_utc"
     return "later_other"
 
 
-def acceptance_check(submissions: pd.DataFrame, references: list[Path]) -> tuple[dict[str, Any], dict[str, str]]:
-    """The stored acceptance reading compared with the reference stores; the companies to quarantine (an ``earlier``
-    filing) with the reason."""
-    wanted = dict(zip(submissions.adsh, submissions.accepted_text))
-    ciks = dict(zip(submissions.adsh, submissions.cik.astype(str)))
-    found, counts = reference_times(references, set(wanted))
-    classes: Counter[str] = Counter()
-    quarantine: dict[str, str] = {}
-    for accession in sorted(found):
-        kind = classify_acceptance(wanted[accession], found[accession])
-        classes[kind] += 1
-        if kind == "earlier":
-            quarantine.setdefault(ciks[accession], f"accession {accession}: accepted {wanted[accession]!r} read as New "
-                                                    f"York time precedes the JSON acceptance {found[accession]}")
+def quarter_status(classes: Counter[str]) -> str:
     compared = sum(classes.values())
-    share = classes["new_york_wall_time"] / compared if compared else 0.0
-    status = ("unchecked" if compared < MIN_ACCEPTANCE_COMPARISONS
-              else "confirmed" if share >= ACCEPTANCE_CONFIRM_SHARE else "refuted")
-    summary = dict(status=status, compared=compared, new_york_share=round(share, 6),
-                   classes={k: classes[k] for k in ACCEPTANCE_CLASSES}, references=[str(r) for r in references],
-                   **dict(sorted(counts.items())))
-    return summary, quarantine
+    if compared < MIN_COMPARISONS_PER_QUARTER:
+        return "unchecked"
+    if (classes["new_york_wall_time"] / compared < ACCEPTANCE_CONFIRM_SHARE
+            or classes["earlier"] / compared > MAX_EARLIER_SHARE):
+        return "refuted"
+    return "confirmed"
+
+
+def acceptance_check(frame: pd.DataFrame, found: dict[str, datetime]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Per source quarter, the classes of the compared filings and the quarter's status, and the store's status; with
+    the class of every compared accession. ``frame`` holds ``adsh``, ``accepted_text`` and ``source_file``."""
+    per: dict[str, Counter[str]] = {q: Counter() for q in sorted(set(frame.source_file.str.removesuffix(".zip")))}
+    classes: dict[str, str] = {}
+    for adsh, text, source in zip(frame.adsh, frame.accepted_text, frame.source_file):
+        reference = found.get(adsh)
+        if reference is None:
+            continue
+        kind = classify_acceptance(text, reference)
+        classes[adsh] = kind
+        per[source.removesuffix(".zip")][kind] += 1
+    quarters = {q: dict(status=quarter_status(c), compared=sum(c.values()),
+                        classes={k: c[k] for k in ACCEPTANCE_CLASSES}) for q, c in per.items()}
+    statuses = {entry["status"] for entry in quarters.values()}
+    status = ("refuted" if "refuted" in statuses else "confirmed" if statuses == {"confirmed"} else "unchecked")
+    return dict(status=status, quarters=quarters, compared=sum(q["compared"] for q in quarters.values())), classes
 
 
 def store_hash(definition_sha: str, outputs: dict[str, dict[str, Any]], quarantined: dict[str, Any],
-               check: dict[str, Any]) -> str:
-    """What a trial pins: the rules, every stored file's hash, the quarantined companies and the acceptance check's
-    result (not build times, code hashes or paths, so a rebuild of the same inputs by the same rules keeps it)."""
+               check: dict[str, Any], format_check: bool) -> str:
+    """What a trial pins: the rules, every stored file's hash, the quarantine, the acceptance check's result and whether
+    this is a format-check build (not build times, code hashes or paths, so a rebuild of the same inputs by the same
+    rules keeps it)."""
     payload = dict(definition=definition_sha, files={k: v["sha256"] for k, v in sorted(outputs.items())},
-                   quarantined=sorted(quarantined, key=int),
-                   acceptance=dict(status=check.get("status"), compared=check.get("compared"),
-                                   classes=check.get("classes")))
+                   quarantined={k: quarantined[k] for k in sorted(quarantined, key=int)},
+                   acceptance=dict(status=check.get("status"), quarters=check.get("quarters")),
+                   format_check=format_check)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _store(root: Path) -> Path:
-    return trial.outside_every_checkout(root) / STORE_DIR
+def _previous_manifest(out: Path) -> dict[str, Any]:
+    """The last build's manifest, refused when its own ``store_sha256`` does not verify (it was edited)."""
+    path = out / MANIFEST_FILE
+    if not path.is_file():
+        return {}
+    manifest: dict[str, Any] = json.loads(path.read_text())
+    if manifest.get("schema") == MANIFEST_SCHEMA and manifest.get("store_sha256") != store_hash(
+            manifest["definition_sha256"], manifest["outputs"], manifest.get("quarantined") or {},
+            manifest["acceptance_check"], bool(manifest.get("format_check"))):
+        raise ValueError(f"{path} was edited (its store_sha256 does not verify); move it aside to rebuild, which loses "
+                         "the changed-source check against it")
+    return manifest
+
+
+def _differs(first: Listing, second: Listing) -> list[str]:
+    names = ("cik", "form", "filed", "period", "fy", "fp")
+    return [n for n, a, b in zip(names, first.compared(), second.compared()) if a != b] + (
+        ["accepted"] if first.accepted_text != second.accepted_text else [])
 
 
 def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = DEFAULT_FIRST_QUARTER,
-          time_references: list[Path] | None = None, accept_changed_sources: bool = False,
-          batch_rows: int = DEFAULT_BATCH_ROWS) -> dict[str, Any]:
-    """Build ``store/`` from every planned zip; no network. Holds the store lock and the raw store's fetch lock. Every
-    quarter of the window must be on disk with its receipt (the store never holds part of the window). A zip whose hash
-    differs from the one the last build read stops the build unless ``accept_changed_sources`` (recorded)."""
+          time_references: list[Path] | None = None, accept_changed_sources: bool = False, format_check: bool = False,
+          bucket_rows: int = DEFAULT_BUCKET_ROWS) -> dict[str, Any]:
+    """Build ``store/`` from the planned zips on disk; no network. Holds the store lock and the raw store's fetch lock.
+    Every quarter of the window must be on disk with its receipt unless ``format_check`` (the store is then marked
+    and never read by a trial). A zip whose hash differs from the one the last build read stops the build before
+    anything is written, unless ``accept_changed_sources`` (recorded)."""
     bound = check_upper_bound(bound, first_quarter)
-    if batch_rows < 1:
-        raise ValueError("batch_rows must be positive")
+    if bucket_rows < 1:
+        raise ValueError("bucket_rows must be positive")
     references = list(time_references or [])
     root = trial.outside_every_checkout(root)
     raw, out = root / RAW_DIR, root / STORE_DIR
     quarters = window_quarters(first_quarter, bound)
-    with _exclusive(root / LOCK_FILE, "build or audit"), _exclusive(raw / FETCH_LOCK, "fetch or build"):
+    end = bound_end(bound)
+    with _lock(root / LOCK_FILE, "build or audit"), _lock(raw / FETCH_LOCK, "fetch or build"):
         receipts = read_receipts(raw / RECEIVED_FILE)
-        absent = [q for q in quarters if not (raw / "fsds" / f"{q}.zip").is_file()]
-        if absent:
-            raise ValueError(f"{len(absent)} quarter zip(s) of the window are not on disk (e.g. {absent[0]}); run fetch "
-                             "first: the store never holds part of the window")
+        present = [q for q in quarters if (raw / "fsds" / f"{q}.zip").is_file()]
+        missing = [q for q in quarters if q not in present]
+        if missing and not format_check:
+            raise ValueError(f"{len(missing)} quarter zip(s) of the window are not on disk (e.g. {missing[0]}); run fetch "
+                             "first, or build with --format-check (never readable by a trial)")
+        if not present:
+            raise ValueError("no quarter zip of the window is on disk")
         previous = _previous_manifest(out)
-        seen: dict[str, str] = {}
-        tables, per_zip, sources, outputs = [], {}, [], {}
-        for quarter in quarters:
+        seen: set[str] = set()
+        kept: list[Listing] = []
+        relisted: list[Listing] = []
+        per_zip: dict[str, dict[str, int]] = {}
+        sources: list[dict[str, Any]] = []
+        outputs: dict[str, dict[str, Any]] = {}
+        headers: dict[str, dict[str, list[str]]] = {}
+        for quarter in present:
             name = f"fsds/{quarter}.zip"
-            target = out / FACTS_DIR / f"{quarter}.parquet"
-            table, counts, sha, kept = read_zip(raw / name, receipts.get(name), quarter, bound, seen, target,
-                                                batch_rows, previous_sha=previous.get("sources", {}).get(name),
-                                                accept_changed=accept_changed_sources)
-            for adsh in table.column("adsh").to_pylist():
-                seen[adsh] = quarter
-            tables.append(table)
-            per_zip[quarter] = dict(sorted(counts.items()))
-            sources.append(dict(file=name, sha256=sha, bytes=int(receipts[name]["bytes"]),
+            result = read_zip(raw / name, receipts.get(name), quarter, bound, seen, out, bucket_rows,
+                              previous_sha=(previous.get("sources") or {}).get(name),
+                              accept_changed=accept_changed_sources)
+            seen.update(k.adsh for k in result.kept)
+            kept.extend(result.kept)
+            relisted.extend(result.relisted)
+            per_zip[quarter] = dict(sorted(result.counts.items()))
+            headers[quarter] = result.headers
+            sources.append(dict(file=name, sha256=result.sha256, bytes=int(receipts[name]["bytes"]),
                                 last_modified=receipts[name].get("last_modified", ""),
                                 received_at_utc=receipts[name].get("received_at_utc", "")))
-            publics = table.column("public_utc")
-            outputs[f"{FACTS_DIR}/{quarter}.parquet"] = dict(
-                sha256=digest(target), rows=kept,
-                first_public_utc=_stamp(pc.min(publics).as_py()), last_public_utc=_stamp(pc.max(publics).as_py()))
-            LOGGER.info("SEC_FUNDAMENTALS_BUILT_QUARTER", extra=dict(quarter=quarter, facts=kept,
-                                                                      filings=table.num_rows))
-        changed = [s["file"] for s in sources if previous.get("sources", {}).get(s["file"], s["sha256"]) != s["sha256"]]
-        submissions = pa.concat_tables(tables).sort_by([("accepted_utc", "ascending"), ("adsh", "ascending")])
-        _write_parquet(out / SUBMISSIONS_FILE, submissions)
-        outputs[SUBMISSIONS_FILE] = dict(sha256=digest(out / SUBMISSIONS_FILE), rows=submissions.num_rows)
-        frame = submissions.select(["adsh", "cik", "accepted_text"]).to_pandas()
-        check, found = acceptance_check(frame, references)
-        built = datetime.now(UTC).strftime(STAMP)
-        quarantined: dict[str, Any] = {cik: dict(reason=reason, since=built) for cik, reason in found.items()}
-        for cik, entry in (previous.get("quarantined") or {}).items():
-            if cik in quarantined:
-                quarantined[cik]["since"] = entry["since"]
-            else:  # sticky: a later build without the evidence does not lift it
-                quarantined[cik] = dict(entry, carried_from_earlier_build=True)
+            for bucket, rows in result.rows.items():
+                target = bucket_name(quarter, bucket)
+                outputs[target] = dict(sha256=digest(out / target), rows=rows, source_file=f"{quarter}.zip",
+                                       source_sha256=result.sha256)
+            LOGGER.info("SEC_FUNDAMENTALS_BUILT_QUARTER", extra=dict(quarter=quarter, facts=sum(result.rows.values()),
+                                                                      filings=len(result.kept)))
+        changed = [s["file"] for s in sources if (previous.get("sources") or {}).get(s["file"], s["sha256"]) != s["sha256"]]
+        by_adsh = {k.adsh: k for k in kept}
+        basis = dict.fromkeys(by_adsh, "fsds_unchecked")
+        evidence: dict[str, tuple[str, datetime]] = {}
+        conflicts = []
+        for listing in relisted:
+            first = by_adsh.get(listing.adsh)
+            if first is None:
+                continue
+            fields = _differs(first, listing)
+            if not fields:
+                continue
+            conflicts.append(dict(adsh=listing.adsh, quarters=[first.quarter, listing.quarter], fields=fields))
+            if "accepted" in fields and listing.accepted_utc > first.accepted_utc:
+                first.accepted_utc = listing.accepted_utc
+                basis[first.adsh] = "later_listing"
+            if set(fields) - {"accepted"}:
+                when = max(first.public_utc, listing.public_utc)
+                for company in {first.cik, listing.cik}:
+                    _note(evidence, str(company), f"accession {listing.adsh} is listed differently in {first.quarter} and "
+                                              f"{listing.quarter} ({', '.join(fields)})", when)
+        if conflicts:
+            LOGGER.warning("SEC_FUNDAMENTALS_LISTING_CONFLICTS", extra=dict(conflicts=len(conflicts)))
+        frame = pd.DataFrame(dict(adsh=[k.adsh for k in kept], accepted_text=[k.accepted_text for k in kept],
+                                  source_file=[f"{k.quarter}.zip" for k in kept]))
+        found, reference_summary = reference_times(references, set(by_adsh), end)
+        check, classes = acceptance_check(frame, found)
+        check.update(reference_summary)
+        for adsh, kind in classes.items():
+            listing = by_adsh[adsh]
+            if found[adsh] > listing.accepted_utc:
+                listing.accepted_utc = found[adsh]
+                basis[adsh] = "reference"
+            elif basis[adsh] == "fsds_unchecked":
+                basis[adsh] = "fsds_checked"
+        counts: Counter[str] = Counter()
+        readable: list[Listing] = []
+        for listing in kept:
+            listing.public_utc = filing_public_instant(listing.accepted_utc, listing.filed)
+            if listing.public_utc > end:
+                counts["submissions_after_bound_after_correction"] += 1
+                continue
+            if classes.get(listing.adsh) == "earlier":
+                _note(evidence, str(listing.cik), f"accession {listing.adsh}: accepted {listing.accepted_text!r} read "
+                                                  "as New York time precedes the reference acceptance",
+                      listing.public_utc)
+            readable.append(listing)
+        active = read_quarantine(root)
+        for cik, (reason, when) in sorted(evidence.items(), key=lambda item: int(item[0])):
+            stamp = when.strftime(STAMP)
+            if cik not in active or stamp < active[cik]["effective_from_utc"]:
+                append_quarantine(root, dict(action="add", cik=cik, reason=reason, effective_from_utc=stamp))
+        quarantined = read_quarantine(root)
         if quarantined:
             LOGGER.warning("SEC_FUNDAMENTALS_QUARANTINED", extra=dict(companies=len(quarantined)))
         if check["status"] != "confirmed":
             LOGGER.warning("SEC_FUNDAMENTALS_ACCEPTANCE_NOT_CONFIRMED", extra=dict(status=check["status"],
                                                                                    compared=check["compared"]))
+        zip_sha = {s["file"].removeprefix("fsds/").removesuffix(".zip"): s["sha256"] for s in sources}
+        table = pa.table(dict(
+            cik=[r.cik for r in readable], adsh=[r.adsh for r in readable], form=[r.form for r in readable],
+            accepted_text=[r.accepted_text for r in readable], accepted_utc=[r.accepted_utc for r in readable],
+            accepted_basis=[basis[r.adsh] for r in readable], public_utc=[r.public_utc for r in readable],
+            filed=[r.filed for r in readable], period=[r.period for r in readable], fy=[r.fy for r in readable],
+            fp=[r.fp for r in readable], source_file=[f"{r.quarter}.zip" for r in readable],
+            source_sha256=[zip_sha[r.quarter] for r in readable],
+            source_line=[r.line for r in readable]), schema=SUBMISSION_SCHEMA)
+        table = table.sort_by([("accepted_utc", "ascending"), ("adsh", "ascending")])
+        out.mkdir(parents=True, exist_ok=True)
+        partial = out / f".{SUBMISSIONS_FILE}.partial"
+        pq.write_table(table, partial, compression="zstd")
+        os.replace(partial, out / SUBMISSIONS_FILE)
+        outputs[SUBMISSIONS_FILE] = dict(sha256=digest(out / SUBMISSIONS_FILE), rows=table.num_rows)
         definition_sha = definition_hash(bound, first_quarter)
+        totals = sum((Counter(c) for c in per_zip.values()), Counter()) + counts
         manifest = dict(
             schema=MANIFEST_SCHEMA, parser_version=PARSER_VERSION, definition=definition(bound, first_quarter),
             definition_sha256=definition_sha, upper_bound=bound, first_quarter=first_quarter, network_used=False,
-            built_at_utc=built, code_sha256=code_hashes(), batch_rows=batch_rows,
-            sources={s["file"]: s["sha256"] for s in sources}, source_details=sources,
-            sources_changed=changed, accept_changed_sources=accept_changed_sources, outputs=outputs,
-            store_sha256=store_hash(definition_sha, outputs, quarantined, check), quarantined=quarantined,
-            acceptance_check=check, companies=len(set(frame.cik)), counts=per_zip,
-            totals=dict(sorted(sum((Counter(c) for c in per_zip.values()), Counter()).items())))
+            format_check=format_check, quarters_built=present, quarters_missing=missing,
+            built_at_utc=datetime.now(UTC).strftime(STAMP), code_sha256=code_hashes(), pyarrow_version=pa.__version__,
+            bucket_rows=bucket_rows, sources={s["file"]: s["sha256"] for s in sources}, source_details=sources,
+            sources_changed=changed, accept_changed_sources=accept_changed_sources, headers_seen=headers,
+            outputs=outputs, store_sha256=store_hash(definition_sha, outputs, quarantined, check, format_check),
+            quarantined=quarantined, conflicts=conflicts, acceptance_check=check,
+            accepted_basis=dict(Counter(basis[r.adsh] for r in readable)), companies=len({r.cik for r in readable}),
+            counts=per_zip, totals=dict(sorted(totals.items())))
         write_json(out / MANIFEST_FILE, manifest)
     return manifest
 
 
-def _stamp(value: datetime | None) -> str | None:
-    return None if value is None else value.astimezone(UTC).strftime(STAMP)
-
-
-def _write_parquet(target: Path, table: pa.Table) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f".{target.name}.partial")
-    pq.write_table(table, partial, compression="zstd")
-    os.replace(partial, target)
-
-
-def _previous_manifest(out: Path) -> dict[str, Any]:
-    path = out / MANIFEST_FILE
-    manifest: dict[str, Any] = json.loads(path.read_text()) if path.is_file() else {}
-    return manifest
+def _note(evidence: dict[str, tuple[str, datetime]], cik: str, reason: str, when: datetime) -> None:
+    """Quarantine evidence for a company: the earliest instant wins."""
+    if cik not in evidence or when < evidence[cik][1]:
+        evidence[cik] = (reason, when)
 
 
 # --- read -----------------------------------------------------------------------------------------------------------
 
-def read_manifest(root: Path) -> tuple[dict[str, Any], str]:
-    """The store's manifest and the SHA-256 of its bytes, refused unless its bound passes ``check_upper_bound`` and its
-    schema, parser version, definition and code hashes are those of the running code (else: rerun build)."""
+def read_manifest(root: Path, *, allow_format_check: bool = False) -> tuple[dict[str, Any], str]:
+    """The store's manifest and the SHA-256 of its bytes, refused unless its bound passes ``check_upper_bound``, its
+    schema, parser version, definition (with the rule fingerprint) and code hash are those of the running code (else:
+    rerun build), its own ``store_sha256`` verifies, and it is not a format-check build (unless asked: audit only)."""
     data = (root.resolve() / STORE_DIR / MANIFEST_FILE).read_bytes()
     manifest: dict[str, Any] = json.loads(data)
     if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("parser_version") != PARSER_VERSION:
         raise ValueError(f"the store manifest is not a {MANIFEST_SCHEMA} / {PARSER_VERSION} manifest; rerun build")
+    if manifest.get("format_check") and not allow_format_check:
+        raise ValueError("this store is a format-check build of part of the window; it is never read by a trial")
     first = str(manifest.get("first_quarter"))
     bound = check_upper_bound(str(manifest.get("upper_bound")), first)
     if manifest.get("definition_sha256") != definition_hash(bound, first) or manifest.get("definition") != definition(
             bound, first):
-        raise ValueError("the store was built under another definition; rerun build")
+        raise ValueError("the store was built under another definition (or an imported rule now behaves differently); "
+                         "rerun build")
     stale = sorted(n for n, sha in code_hashes().items() if (manifest.get("code_sha256") or {}).get(n) != sha)
     if stale:
         raise ValueError(f"the store was built by other code ({', '.join(stale)} differ); rerun build")
     if manifest.get("store_sha256") != store_hash(manifest["definition_sha256"], manifest["outputs"],
-                                                  manifest.get("quarantined") or {}, manifest["acceptance_check"]):
-        raise ValueError("the manifest's store_sha256 does not match its own outputs; rerun build")
+                                                  manifest.get("quarantined") or {}, manifest["acceptance_check"],
+                                                  bool(manifest.get("format_check"))):
+        raise ValueError("the manifest's store_sha256 does not match its own contents; rerun build")
     return manifest, hashlib.sha256(data).hexdigest()
 
 
@@ -1008,12 +1367,13 @@ def _verified(root: Path, manifest: dict[str, Any], name: str) -> bytes:
 
 @dataclass(frozen=True)
 class FundamentalsRead:
-    """What ``load_fundamentals`` returns: one row per fact key known at the cut, the coverage of every requested
-    company, and the hashes a trial pins."""
+    """What a cut returns: one row per fact key known at the cut, the coverage of every requested company, and the
+    hashes a trial pins."""
 
     facts: pd.DataFrame
     coverage: pd.DataFrame  # cik, status (COVERAGE_STATUSES), filings_visible
     as_of_utc: datetime
+    history_complete_from_utc: datetime
     store_sha256: str
     manifest_sha256: str
     definition_sha256: str
@@ -1021,94 +1381,129 @@ class FundamentalsRead:
     files_read: dict[str, str]
 
 
-def _pick(frame: pd.DataFrame, chooser: str, prefix: str) -> pd.DataFrame:
-    """Per fact key, the filing(s) at the latest (``max``) or earliest (``min``) acceptance: their value, or none when
-    they disagree (``<prefix>_ambiguous``)."""
-    edge = frame.groupby(FACT_KEY, sort=False).accepted_utc.transform(chooser)
-    chosen = frame[frame.accepted_utc == edge]
-    grouped = chosen.groupby(FACT_KEY, sort=False)
-    result = grouped.agg(value_text=("value_text", "first"), distinct=("value_text", "nunique"),
-                         adsh=("adsh", "min"), filings=("adsh", "nunique"), form=("form", "first"),
-                         accepted_utc=("accepted_utc", "first"), public_utc=("public_utc", "first"),
-                         fy=("fy", "first"), fp=("fp", "first"), period=("period", "first"))
-    ambiguous = result.distinct > 1
-    values = pd.to_numeric(result.value_text, errors="raise").where(~ambiguous)
-    result = result.assign(value=values, ambiguous=ambiguous, tied_filings=result.filings > 1)
-    result = result.drop(columns=["value_text", "distinct", "filings"])
+def _side(frame: pd.DataFrame, edge: str, prefix: str) -> pd.DataFrame:
+    """Per fact key, the earliest (``first``) or latest (``last``) row by (acceptance, accession), all fields from that
+    one row; ``ambiguous`` (no value) when the filings at that acceptance instant disagree, ``tied_filings`` when more
+    than one filing shares it."""
+    chosen = frame.drop_duplicates(FACT_KEY, keep=edge).set_index(FACT_KEY)
+    bound = frame.groupby(FACT_KEY, sort=False).accepted_utc.transform("min" if edge == "first" else "max")
+    stats = frame[frame.accepted_utc == bound].groupby(FACT_KEY, sort=False).agg(
+        values=("value_text", "nunique"), filings=("adsh", "nunique"))
+    chosen = chosen.join(stats)
+    ambiguous = chosen["values"] > 1
+    result = pd.DataFrame(dict(
+        value=pd.to_numeric(chosen.value_text).where(~ambiguous),
+        value_exact=[None if a else Decimal(v) for a, v in zip(ambiguous, chosen.value_text)],
+        ambiguous=ambiguous, tied_filings=chosen.filings > 1, adsh=chosen.adsh, form=chosen.form,
+        version=chosen.version, accepted_utc=chosen.accepted_utc, public_utc=chosen.public_utc,
+        accepted_basis=chosen.accepted_basis, fy=chosen.fy, fp=chosen.fp, period=chosen.period), index=chosen.index)
     return result.add_prefix(f"{prefix}_")
 
 
-def load_fundamentals(as_of: date | datetime, *, root: Path, ciks: Iterable[str | int], tags: Iterable[str],
-                      allow_uncovered: bool = False, allow_unchecked_acceptance: bool = False,
-                      expected_store_sha256: str | None = None) -> FundamentalsRead:
-    """For the requested companies and tags, per (cik, tag, custom, ddate, qtrs, uom): the latest value and the
-    first-reported value among the filings whose public instant is at or before ``as_of`` (a date is midnight New York
-    at its start; a datetime must carry its time zone), with the filing that gave each and how many filings reported
-    the key by then. A key whose chosen filing(s) disagree has no value and ``*_ambiguous`` set.
+class FundamentalsReader:
+    """The store read once for some companies and tags: the manifest checked, each needed file read once and checked
+    against it, only the requested companies' CIK buckets, tags and the used columns kept. ``as_of`` then answers any
+    number of cuts from memory without reading again; memory is proportional to the facts kept.
 
-    Coverage: a requested company with no filing in the store (``not_in_store``) or quarantined is refused unless
-    ``allow_uncovered``, which lists it in ``coverage`` with no facts; a company in the store whose filings all fall
-    after ``as_of`` is listed as ``none_visible_yet``. An ``as_of`` after the end of the bound's day, or before the first
-    quarter starts, is refused. A store whose acceptance reading was refuted is refused; one never checked is refused
-    unless ``allow_unchecked_acceptance``."""
-    wanted = sorted({str(int(str(c))) for c in ciks}, key=int)
-    wanted_tags = sorted({str(t) for t in tags})
-    if not wanted or not wanted_tags:
-        raise ValueError("name the companies (ciks) and the tags: the store is read for them only")
-    manifest, manifest_sha = read_manifest(root)
-    if expected_store_sha256 is not None and manifest["store_sha256"] != expected_store_sha256:
-        raise ValueError(f"the store is not the pinned one ({manifest['store_sha256']} != {expected_store_sha256})")
-    status = manifest["acceptance_check"]["status"]
-    if status == "refuted" or (status != "confirmed" and not allow_unchecked_acceptance):
-        raise ValueError(f"the acceptance-time reading of this store is {status}: compare it with reference "
-                         "submissions stores at build (--time-reference); a refuted reading is never read")
-    cutoff = as_of_instant(as_of)
-    if cutoff > bound_end(manifest["upper_bound"]):
-        raise ValueError(f"as of {cutoff.isoformat()} is after the store's upper bound {manifest['upper_bound']}; "
-                         "filings after it were never kept, so the answer would be incomplete")
-    if cutoff < window_start(manifest["first_quarter"]):
-        raise ValueError(f"as of {cutoff.isoformat()} is before the store's first quarter {manifest['first_quarter']}")
-    files_read = {SUBMISSIONS_FILE: manifest["outputs"][SUBMISSIONS_FILE]["sha256"]}
-    submissions = pq.read_table(pa.BufferReader(_verified(root, manifest, SUBMISSIONS_FILE))).to_pandas()
-    submissions = submissions.assign(cik=submissions.cik.astype(str))
-    in_store = set(submissions.cik)
-    quarantined = set(manifest.get("quarantined") or {})
-    visible = submissions[submissions.cik.isin(set(wanted) - quarantined)
-                          & (submissions.public_utc <= pd.Timestamp(cutoff))]
-    counts = visible.groupby("cik").size()
-    statuses = ["quarantined" if c in quarantined else "not_in_store" if c not in in_store
-                else "visible" if counts.get(c, 0) else "none_visible_yet" for c in wanted]
-    coverage = pd.DataFrame(dict(cik=wanted, status=statuses, filings_visible=[int(counts.get(c, 0)) for c in wanted]))
-    refused = coverage[coverage.status.isin(["quarantined", "not_in_store"])]
-    if len(refused) and not allow_uncovered:
-        absent = refused[refused.status == "not_in_store"].cik.tolist()
-        held = refused[refused.status == "quarantined"].cik.tolist()
-        raise ValueError(f"{len(absent)} requested company(ies) have no filing in the store (e.g. {absent[:3]}) and "
-                         f"{len(held)} are quarantined (e.g. {held[:3]}); no fact would look like no data. Pass "
-                         "allow_uncovered=True to get them listed in coverage instead")
-    frames = []
-    keep = set(visible.adsh)
-    for source in sorted(set(visible.source_file)):
-        name = f"{FACTS_DIR}/{source.removesuffix('.zip')}.parquet"
-        data = _verified(root, manifest, name)
-        files_read[name] = manifest["outputs"][name]["sha256"]
-        table = pq.read_table(pa.BufferReader(data), filters=[("cik", "in", [int(c) for c in wanted]),
-                                                              ("tag", "in", wanted_tags)])
-        table = table.append_column("value_text", table.column("value").cast(pa.string())).drop_columns(["value"])
-        part = table.to_pandas()
-        frames.append(part[part.adsh.isin(keep)])
-    columns = [n for n in FACT_SCHEMA.names if n != "value"] + ["value_text"]
-    facts = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=columns)
-    facts = facts.assign(cik=facts.cik.astype(str)).merge(visible[["adsh", "public_utc"]], on="adsh", how="left")
-    if len(facts):
-        result = _pick(facts, "max", "latest").join(_pick(facts, "min", "first"))
-        reported = facts.groupby(FACT_KEY, sort=False).adsh.nunique().rename("filings_reporting")
-        result = result.join(reported).reset_index().sort_values(FACT_KEY, kind="stable").reset_index(drop=True)
-    else:
-        result = pd.DataFrame(columns=FACT_KEY)
-    return FundamentalsRead(facts=result, coverage=coverage, as_of_utc=cutoff, store_sha256=manifest["store_sha256"],
-                            manifest_sha256=manifest_sha, definition_sha256=manifest["definition_sha256"],
-                            acceptance_check=status, files_read=files_read)
+    Custom (company-defined) tags are left out unless ``include_custom``. An unchecked acceptance reading is refused
+    unless ``allow_unchecked_acceptance``; a refuted one always."""
+
+    def __init__(self, root: Path, *, ciks: Iterable[str | int], tags: Iterable[str], include_custom: bool = False,
+                 allow_unchecked_acceptance: bool = False, expected_store_sha256: str | None = None):
+        self.ciks = sorted({str(int(str(c))) for c in ciks}, key=int)
+        self.tags = sorted({str(t) for t in tags})
+        if not self.ciks or not self.tags:
+            raise ValueError("name the companies (ciks) and the tags: the store is read for them only")
+        manifest, self.manifest_sha256 = read_manifest(root)
+        if expected_store_sha256 is not None and manifest["store_sha256"] != expected_store_sha256:
+            raise ValueError(f"the store is not the pinned one ({manifest['store_sha256']} != {expected_store_sha256})")
+        self.acceptance = str(manifest["acceptance_check"]["status"])
+        if self.acceptance == "refuted" or (self.acceptance != "confirmed" and not allow_unchecked_acceptance):
+            raise ValueError(f"the acceptance-time reading of this store is {self.acceptance}: compare it with reference "
+                             "submissions stores at build (--time-reference); a refuted reading is never read")
+        self.manifest = manifest
+        numbers = [int(c) for c in self.ciks]
+        self.files_read = {SUBMISSIONS_FILE: manifest["outputs"][SUBMISSIONS_FILE]["sha256"]}
+        submissions = pq.read_table(pa.BufferReader(_verified(root, manifest, SUBMISSIONS_FILE)),
+                                    filters=[("cik", "in", numbers)]).to_pandas()
+        self.submissions = submissions.assign(cik=submissions.cik.astype(str))
+        filters = [("cik", "in", numbers), ("tag", "in", self.tags)]
+        if not include_custom:
+            filters.append(("taxonomy", "!=", CUSTOM_TAXONOMY))
+        tables = []
+        buckets = sorted({n % FACT_BUCKETS for n in numbers})
+        for source in sorted(set(self.submissions.source_file)):
+            for bucket in buckets:
+                name = bucket_name(source.removesuffix(".zip"), bucket)
+                table = pq.read_table(pa.BufferReader(_verified(root, manifest, name)), columns=READ_COLUMNS,
+                                      filters=filters)
+                self.files_read[name] = manifest["outputs"][name]["sha256"]
+                tables.append(table.set_column(table.schema.get_field_index("value"), "value_text",
+                                               table.column("value").cast(pa.string())))
+        schema = pa.schema([f if f.name != "value" else pa.field("value_text", pa.string())
+                            for f in FACT_SCHEMA if f.name in READ_COLUMNS])
+        facts = pa.concat_tables(tables) if tables else schema.empty_table()
+        frame = facts.to_pandas()
+        frame = frame.assign(cik=frame.cik.astype(str)).merge(
+            self.submissions[["cik"] + FILING_FIELDS], on=["cik", "adsh"], how="inner")
+        self.facts = frame.sort_values(FACT_KEY + ["accepted_utc", "adsh"], kind="stable").reset_index(drop=True)
+
+    def as_of(self, as_of: date | datetime, *, allow_uncovered: bool = False,
+              allow_incomplete_history: bool = False) -> FundamentalsRead:
+        """The facts known at the cut (a date is midnight New York at its start; a datetime must carry its time zone):
+        per (cik, taxonomy, tag, ddate, qtrs, uom), the latest and the first-reported value among the filings public at
+        or before it, with the fields of the filing that gave each and how many filings had reported the key."""
+        manifest = self.manifest
+        cutoff = as_of_instant(as_of)
+        complete = history_complete_from(manifest["first_quarter"])
+        if cutoff > bound_end(manifest["upper_bound"]):
+            raise ValueError(f"as of {cutoff.isoformat()} is after the store's upper bound {manifest['upper_bound']}; "
+                             "filings after it were never kept, so the answer would be incomplete")
+        if cutoff < window_start(manifest["first_quarter"]):
+            raise ValueError(f"as of {cutoff.isoformat()} is before the store's first quarter {manifest['first_quarter']}")
+        if cutoff < complete and not allow_incomplete_history:
+            raise ValueError(f"as of {cutoff.isoformat()} is within {WARM_UP_MONTHS} months of the window's start "
+                             f"(complete from {complete.isoformat()}): values filed before the window are missing; pass "
+                             "allow_incomplete_history=True to read anyway")
+        stamp = pd.Timestamp(cutoff)
+        visible = self.submissions[self.submissions.public_utc <= stamp]
+        counts = visible.groupby("cik").size()
+        held = {c for c, e in (manifest.get("quarantined") or {}).items()
+                if pd.Timestamp(e["effective_from_utc"]) <= stamp}
+        statuses = ["quarantined" if c in held else "visible" if counts.get(c, 0) else "no_filing_visible"
+                    for c in self.ciks]
+        coverage = pd.DataFrame(dict(cik=self.ciks, status=statuses,
+                                     filings_visible=[int(counts.get(c, 0)) for c in self.ciks]))
+        refused = coverage[coverage.status != "visible"]
+        if len(refused) and not allow_uncovered:
+            none = refused[refused.status == "no_filing_visible"].cik.tolist()
+            quarantined = refused[refused.status == "quarantined"].cik.tolist()
+            raise ValueError(f"{len(none)} requested company(ies) have no filing public by the cut (e.g. {none[:3]}) and "
+                             f"{len(quarantined)} are quarantined by then (e.g. {quarantined[:3]}); no fact would look "
+                             "like no data. Pass allow_uncovered=True to get them listed in coverage instead")
+        readable = set(coverage.cik[coverage.status == "visible"])
+        facts = self.facts[(self.facts.public_utc <= stamp) & self.facts.cik.isin(readable)]
+        if len(facts):
+            reported = facts.groupby(FACT_KEY, sort=False).adsh.nunique().rename("filings_reporting")
+            result = _side(facts, "last", "latest").join(_side(facts, "first", "first")).join(reported)
+            result = result.reset_index().sort_values(FACT_KEY, kind="stable").reset_index(drop=True)
+        else:
+            result = pd.DataFrame(columns=FACT_KEY)
+        return FundamentalsRead(facts=result, coverage=coverage, as_of_utc=cutoff, history_complete_from_utc=complete,
+                                store_sha256=manifest["store_sha256"], manifest_sha256=self.manifest_sha256,
+                                definition_sha256=manifest["definition_sha256"], acceptance_check=self.acceptance,
+                                files_read=dict(self.files_read))
+
+
+def load_fundamentals(as_of: date | datetime, *, root: Path, ciks: Iterable[str | int], tags: Iterable[str],
+                      include_custom: bool = False, allow_uncovered: bool = False,
+                      allow_unchecked_acceptance: bool = False, allow_incomplete_history: bool = False,
+                      expected_store_sha256: str | None = None) -> FundamentalsRead:
+    """One cut: ``FundamentalsReader(...).as_of(as_of)``. For many cuts, keep one ``FundamentalsReader``."""
+    reader = FundamentalsReader(root, ciks=ciks, tags=tags, include_custom=include_custom,
+                                allow_unchecked_acceptance=allow_unchecked_acceptance,
+                                expected_store_sha256=expected_store_sha256)
+    return reader.as_of(as_of, allow_uncovered=allow_uncovered, allow_incomplete_history=allow_incomplete_history)
 
 
 # --- audit ----------------------------------------------------------------------------------------------------------
@@ -1123,8 +1518,11 @@ class IndexEntry:
 
 def parse_index(text: str, kind: str, label: str) -> Iterator[IndexEntry]:
     """The entries of an EDGAR full-index file: ``xbrl.idx`` (``|``-separated) or ``form.idx`` (fixed columns; the
-    form is the text before the company-name column). The header line and the dashes under it must be present; every
-    entry must carry a CIK, an ISO filing date and a file name holding the same CIK and an accession."""
+    form is the text before the company-name column). The header line and the dashes under it must be present, the
+    text must end in a newline (a cut file is refused), and every entry must carry a CIK, an ISO filing date and a file
+    name holding the same CIK and an accession."""
+    if not text.endswith("\n"):
+        raise ValueError(f"{label} does not end in a newline: the file was cut short")
     lines = text.splitlines()
     if kind == "xbrl_index":
         starts = [i for i, line in enumerate(lines) if line.rstrip() == XBRL_INDEX_HEADER]
@@ -1132,8 +1530,7 @@ def parse_index(text: str, kind: str, label: str) -> Iterator[IndexEntry]:
         starts = [i for i, line in enumerate(lines) if FORM_INDEX_HEADER.fullmatch(line.rstrip())]
     if len(starts) != 1 or starts[0] + 1 >= len(lines) or set(lines[starts[0] + 1].strip()) != {"-"}:
         raise ValueError(f"{label}: the column header and the dashes line under it were not found once")
-    header = lines[starts[0]]
-    company_column = header.index("Company Name")
+    company_column = lines[starts[0]].index("Company Name")
     for number, line in enumerate(lines[starts[0] + 2:], start=starts[0] + 3):
         if not line.strip():
             continue
@@ -1147,8 +1544,11 @@ def parse_index(text: str, kind: str, label: str) -> Iterator[IndexEntry]:
             if len(parts) != 4:
                 raise ValueError(f"{label} line {number}: not form, company, CIK, date and file")
             _, cik, filed, filename = parts
-            form = line[:company_column].strip() if line[company_column - 1:company_column] == " " else (
-                re.split(r"\s{2,}", line, maxsplit=1)[0].strip())
+            if line[company_column - 1:company_column] == " ":
+                form = line[:company_column].strip()
+            else:  # a form type longer than its column runs to the first space after the column's end
+                stop = line.find(" ", company_column - 1)
+                form = line[:stop if stop >= 0 else len(line)].strip()
         match = INDEX_FILENAME.fullmatch(filename)
         if (not CIK_TEXT.fullmatch(cik) or not ISO_DAY.fullmatch(filed) or not form or match is None
                 or int(match.group(1)) != int(cik)):
@@ -1180,42 +1580,30 @@ def _neighbour_ratios(values: dict[str, float]) -> dict[str, float | None]:
     return ratios
 
 
-def _shard_expression(shard: int, shards: int) -> pc.Expression:
-    """The companies whose CIK is ``shard`` modulo ``shards`` (a power of two)."""
-    return pc.bit_wise_and(pc.field("cik"), pa.scalar(shards - 1, pa.int64())) == shard
-
-
-def _shard_frame(root: Path, manifest: dict[str, Any], shard: int, shards: int) -> pd.DataFrame:
-    """Facts of ``AUDIT_TAGS`` for the companies of one shard (CIK modulo ``shards``), from every partition."""
-    frames = []
-    expression = pc.field("tag").isin(list(AUDIT_TAGS)) & _shard_expression(shard, shards)
-    for name in sorted(n for n in manifest["outputs"] if n.startswith(f"{FACTS_DIR}/")):
-        table = pq.read_table(pa.BufferReader(_verified(root, manifest, name)), filters=expression,
-                              columns=["cik", "adsh", "tag", "custom", "ddate", "qtrs", "uom", "value", "accepted_utc"])
-        frames.append(table.to_pandas())
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+AUDIT_KEY = ["cik", "taxonomy", "tag", "ddate", "qtrs", "uom"]
 
 
 def cross_filing_checks(frame: pd.DataFrame, examples: dict[str, list[Any]], counts: Counter[str]) -> None:
     """Restatements (a key reported by several filings with another value), restatements by a factor near 1,000 (a
     scale correction), and jumps of more than ``SCALE_JUMP`` times between adjacent periods of the first-reported
-    series; counts and a few examples."""
+    series; counts and a few examples. ``ddate`` and ``qtrs`` are rounded by the SEC, so 52/53-week filers inflate the
+    restatement count."""
     if frame.empty:
         return
-    frame = frame.assign(value=frame.value.astype(float)).sort_values(FACT_KEY + ["accepted_utc", "adsh"])
-    grouped = frame.groupby(FACT_KEY, sort=False)
-    first = grouped.first()
+    frame = frame.assign(value=frame.value.astype(float)).sort_values(AUDIT_KEY + ["accepted_utc", "adsh"])
+    grouped = frame.groupby(AUDIT_KEY, sort=False)
+    first, last = grouped.first(), grouped.last()
     stats = grouped.agg(filings=("adsh", "nunique"), lowest=("value", "min"), highest=("value", "max"))
     counts["keys"] += len(stats)
     counts["keys_reported_by_several_filings"] += int((stats.filings > 1).sum())
     counts["keys_with_changed_value"] += int((stats.lowest != stats.highest).sum())
-    last = grouped.last()
     ratio = (last.value / first.value.where(first.value != 0)).abs()
     scale = ratio[((ratio > 900) & (ratio < 1100)) | ((ratio > 1 / 1100) & (ratio < 1 / 900))]
     counts["keys_restated_by_about_1000x"] += len(scale)
     examples["restated_by_about_1000x"].extend([list(map(str, k)) for k in scale.index[:AUDIT_EXAMPLES]])
-    series = first.reset_index().sort_values(["cik", "tag", "custom", "qtrs", "uom", "ddate"])
-    same = series[["cik", "tag", "custom", "qtrs", "uom"]].eq(series[["cik", "tag", "custom", "qtrs", "uom"]].shift()).all(axis=1)
+    series_key = ["cik", "taxonomy", "tag", "qtrs", "uom"]
+    series = first.reset_index().sort_values(series_key + ["ddate"])
+    same = series[series_key].eq(series[series_key].shift()).all(axis=1)
     previous = series.value.shift()
     jump = (series.value / previous.where(previous != 0)).abs()
     flagged = series[same & ((jump > SCALE_JUMP) | (jump < 1 / SCALE_JUMP)) & (series.value != 0)]
@@ -1224,47 +1612,48 @@ def cross_filing_checks(frame: pd.DataFrame, examples: dict[str, list[Any]], cou
         flagged[["cik", "tag", "ddate", "qtrs", "uom"]].astype(str).values.tolist()[:AUDIT_EXAMPLES])
 
 
-def audit(root: Path, *, shards: int = DEFAULT_AUDIT_SHARDS) -> dict[str, Any]:
-    """Coverage, sizes, duplicates, restatements, units and scale into ``audit/audit.json``; no network. Memory: one
-    index file, one facts partition's key columns, or one shard of the ``AUDIT_TAGS`` facts at a time."""
-    if shards < 1 or shards & (shards - 1):
-        raise ValueError("shards must be a power of two")
+def audit(root: Path) -> dict[str, Any]:
+    """Coverage, sizes, duplicates, restatements, units and scale into ``audit/audit.json``; no network. Reads a
+    format-check build too (its quarters only). Memory: one index file, or one CIK bucket of one quarter, or one CIK
+    bucket of the ``AUDIT_TAGS`` facts across quarters, at a time."""
     root = trial.outside_every_checkout(root)
     raw = root / RAW_DIR
-    with _exclusive(root / LOCK_FILE, "build or audit"):
-        manifest, manifest_sha = read_manifest(root)
+    with _lock(root / LOCK_FILE, "build or audit"):
+        manifest, manifest_sha = read_manifest(root, allow_format_check=True)
         receipts = read_receipts(raw / RECEIVED_FILE)
-        quarters = manifest["definition"]["quarters"]
+        quarters = manifest["quarters_built"]
         submissions = pq.read_table(pa.BufferReader(_verified(root, manifest, SUBMISSIONS_FILE)),
-                                    columns=["adsh", "form", "source_file"]).to_pandas()
+                                    columns=["adsh", "form", "source_file", "accepted_utc"]).to_pandas()
         fsds_quarter = dict(zip(submissions.adsh, submissions.source_file.str.removesuffix(".zip")))
         fsds_counts = Counter(zip(submissions.source_file.str.removesuffix(".zip"), submissions.form))
         forms = set(submissions.form)
         coverage: dict[str, dict[str, dict[str, int]]] = {}
         xbrl_accessions: set[str] = set()
-        form_accessions: set[str] = set()
+        form_quarters = []
         for quarter in quarters:
             year, number = parse_quarter(quarter)
             by_form: dict[str, Counter[str]] = {}
-            for kind, file in (("xbrl_index", "xbrl.idx"), ("form_index", "form.idx")):
-                entries = _index_entries(raw, f"full-index/{year}/QTR{number}/{file}", receipts, kind)
-                for entry in entries:
+            files = [("xbrl_index", "xbrl.idx")]
+            if (raw / f"full-index/{year}/QTR{number}/form.idx").is_file():
+                files.append(("form_index", "form.idx"))
+                form_quarters.append(quarter)
+            for kind, file in files:
+                for entry in _index_entries(raw, f"full-index/{year}/QTR{number}/{file}", receipts, kind):
                     if kind == "xbrl_index":
                         forms.add(entry.form)
+                        xbrl_accessions.add(entry.accession)
                     if entry.form not in forms:
                         continue
                     row = by_form.setdefault(entry.form, Counter())
                     row[kind] += 1
                     row[f"{kind}_in_fsds"] += entry.accession in fsds_quarter
-                    (xbrl_accessions if kind == "xbrl_index" else form_accessions).add(entry.accession)
             for (source, form), count in fsds_counts.items():
                 if source == quarter:
                     by_form.setdefault(form, Counter())["fsds"] += count
             coverage[quarter] = {form: dict(sorted(c.items())) for form, c in sorted(by_form.items())}
         fsds_all = set(fsds_quarter)
         totals = dict(fsds_filings=len(fsds_all), fsds_in_xbrl_index=len(fsds_all & xbrl_accessions),
-                      fsds_in_form_index=len(fsds_all & form_accessions),
-                      fsds_in_no_index=len(fsds_all - xbrl_accessions - form_accessions))
+                      fsds_not_in_xbrl_index=len(fsds_all - xbrl_accessions), form_index_quarters=form_quarters)
         sizes = {s["file"].removeprefix("fsds/").removesuffix(".zip"): float(s["bytes"]) for s in manifest["source_details"]}
         filings = {q: float(manifest["counts"][q].get("submissions_kept", 0)) for q in quarters}
         size_ratio, filing_ratio = _neighbour_ratios(sizes), _neighbour_ratios(filings)
@@ -1276,37 +1665,38 @@ def audit(root: Path, *, shards: int = DEFAULT_AUDIT_SHARDS) -> dict[str, Any]:
         counts: Counter[str] = Counter()
         units: Counter[str] = Counter()
         tag_units: dict[str, Counter[str]] = {tag: Counter() for tag in AUDIT_TAGS}
-        for name in sorted(n for n in manifest["outputs"] if n.startswith(f"{FACTS_DIR}/")):
-            data = _verified(root, manifest, name)
-            for shard in range(shards):
-                table = pq.read_table(pa.BufferReader(data), filters=_shard_expression(shard, shards),
-                                      columns=["adsh", "tag", "version", "ddate", "qtrs", "uom", "value"])
+        examples: dict[str, list[Any]] = {"restated_by_about_1000x": [], "adjacent_period_jumps_over_900x": []}
+        accepted = submissions[["adsh", "accepted_utc"]]
+        for bucket in range(FACT_BUCKETS):
+            core = []
+            for quarter in quarters:
+                table = pq.read_table(pa.BufferReader(_verified(root, manifest, bucket_name(quarter, bucket))))
                 keys = ["adsh", "tag", "version", "ddate", "qtrs", "uom"]
                 grouped = table.group_by(keys).aggregate([("value", "count"), ("value", "count_distinct")])
-                duplicate = pc.greater(grouped.column("value_count"), 1)
-                counts["duplicate_keys_in_filing"] += pc.sum(duplicate).as_py() or 0
+                counts["duplicate_keys_in_filing"] += pc.sum(pc.greater(grouped.column("value_count"), 1)).as_py() or 0
                 counts["duplicate_keys_in_filing_differing"] += pc.sum(
                     pc.greater(grouped.column("value_count_distinct"), 1)).as_py() or 0
                 for row in table.group_by(["uom"]).aggregate([("uom", "count")]).to_pylist():
                     units[str(row["uom"])] += int(row["uom_count"])
-                for row in table.filter(pc.field("tag").isin(list(AUDIT_TAGS))).group_by(["tag", "uom"]).aggregate(
-                        [("uom", "count")]).to_pylist():
+                selected = table.filter(pc.field("tag").isin(list(AUDIT_TAGS)))
+                for row in selected.group_by(["tag", "uom"]).aggregate([("uom", "count")]).to_pylist():
                     tag_units[str(row["tag"])][str(row["uom"])] += int(row["uom_count"])
-        examples: dict[str, list[Any]] = {"restated_by_about_1000x": [], "adjacent_period_jumps_over_900x": []}
-        for shard in range(shards):
-            cross_filing_checks(_shard_frame(root, manifest, shard, shards), examples, counts)
+                core.append(selected.select(["cik", "adsh", "taxonomy", "tag", "ddate", "qtrs", "uom", "value"]))
+            frame = pa.concat_tables(core).to_pandas().merge(accepted, on="adsh", how="inner")
+            cross_filing_checks(frame, examples, counts)
         unexpected_units = {tag: {u: n for u, n in sorted(c.items()) if u != AUDIT_TAGS[tag]}
                             for tag, c in tag_units.items()}
         result: dict[str, Any] = dict(
             network_used=False, store_sha256=manifest["store_sha256"], manifest_sha256=manifest_sha,
+            format_check=bool(manifest.get("format_check")), quarters_built=quarters,
             upper_bound=manifest["upper_bound"], first_quarter=manifest["first_quarter"],
-            coverage_by_quarter_and_form=coverage, coverage_totals=totals, quarter_sizes=quarter_sizes,
-            quarters_below_three_quarters_of_neighbours=flagged,
+            headers_seen=manifest["headers_seen"], coverage_by_quarter_and_form=coverage, coverage_totals=totals,
+            quarter_sizes=quarter_sizes, quarters_below_three_quarters_of_neighbours=flagged,
             excluded_facts={k: v for k, v in manifest["totals"].items() if k.startswith("facts_") and k != "facts_kept"},
-            acceptance_check=manifest["acceptance_check"], quarantined=len(manifest.get("quarantined") or {}),
-            duplicates_and_restatements=dict(sorted(counts.items())), examples=examples,
-            units=dict(units.most_common(50)), audit_tag_units_other_than_expected=unexpected_units,
-            audit_tags=AUDIT_TAGS)
+            acceptance_check=manifest["acceptance_check"], quarantined=manifest.get("quarantined") or {},
+            conflicts=len(manifest.get("conflicts") or []), duplicates_and_restatements=dict(sorted(counts.items())),
+            examples=examples, units=dict(units.most_common(50)),
+            audit_tag_units_other_than_expected=unexpected_units, audit_tags=AUDIT_TAGS)
         write_json(root / AUDIT_DIR / "audit.json", result)
     return result
 
@@ -1330,6 +1720,8 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
     parser.add_argument("--root", type=Path, help="the store's directory, outside every checkout")
     parser.add_argument("--upper-bound", default=DEFAULT_UPPER_BOUND, help="last day filed or kept")
     parser.add_argument("--first-quarter", default=DEFAULT_FIRST_QUARTER, help="first quarter of the window")
+    parser.add_argument("--form-index-quarter", action="append", default=[],
+                        help="also plan and fetch form.idx for this quarter (repeat; none by default)")
     modes = parser.add_subparsers(dest="mode")
     modes.add_parser("plan", allow_abbrev=False, help="list the files a fetch would request (default)")
     fetching = modes.add_parser("fetch", allow_abbrev=False, help="fetch the missing files (the owner's word only)")
@@ -1341,8 +1733,12 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
                           help="a submissions JSON store (earnings fetch layout) to check acceptance times (repeat)")
     building.add_argument("--accept-changed-sources", action="store_true",
                           help="accept zips that differ from the last build's (recorded)")
-    auditing = modes.add_parser("audit", allow_abbrev=False, help="coverage, sizes, duplicates, units and scale")
-    auditing.add_argument("--shards", type=int, default=DEFAULT_AUDIT_SHARDS)
+    building.add_argument("--format-check", action="store_true",
+                          help="build the quarters on disk only; the store is marked and never read by a trial")
+    modes.add_parser("audit", allow_abbrev=False, help="coverage, sizes, duplicates, units and scale")
+    lifting = modes.add_parser("lift-quarantine", allow_abbrev=False, help="lift a company's quarantine (recorded)")
+    lifting.add_argument("--cik", required=True)
+    lifting.add_argument("--reason", required=True)
     args = parser.parse_args(argv)
     config = read_config(args.config)
     if args.root is None and "root" not in config:
@@ -1350,25 +1746,32 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
     root = trial.outside_every_checkout(args.root or Path(config["root"]))
     mode = args.mode or "plan"
     if mode == "plan":
-        result = plan(root, bound=args.upper_bound, first_quarter=args.first_quarter)
+        result = plan(root, bound=args.upper_bound, first_quarter=args.first_quarter,
+                      form_index_quarters=args.form_index_quarter)
         LOGGER.info("SEC_FUNDAMENTALS_PLANNED", extra={k: v for k, v in result.items() if isinstance(v, int | str)})
         return 0
     if mode == "fetch":
         check_upper_bound(args.upper_bound, args.first_quarter)
         fetcher = Fetcher(transport, read_user_agent(args.user_agent_file), rate=args.requests_per_second)
-        summary = fetch(root, fetcher, bound=args.upper_bound, first_quarter=args.first_quarter)
+        summary = fetch(root, fetcher, bound=args.upper_bound, first_quarter=args.first_quarter,
+                        form_index_quarters=args.form_index_quarter)
         LOGGER.info("SEC_FUNDAMENTALS_FETCHED", extra={k: v for k, v in summary.items() if isinstance(v, int | str)})
         return 1 if summary.get("not_found") else 0
     if mode == "build":
         references = args.time_reference if args.time_reference is not None else [
             Path(p) for p in config.get("time_references", [])]
         manifest = build(root, bound=args.upper_bound, first_quarter=args.first_quarter, time_references=references,
-                         accept_changed_sources=args.accept_changed_sources)
+                         accept_changed_sources=args.accept_changed_sources, format_check=args.format_check)
         LOGGER.info("SEC_FUNDAMENTALS_BUILT", extra=dict(companies=manifest["companies"],
                                                          acceptance=manifest["acceptance_check"]["status"],
+                                                         format_check=manifest["format_check"],
                                                          quarantined=len(manifest["quarantined"])))
         return 0
-    result = audit(root, shards=args.shards)
+    if mode == "lift-quarantine":
+        lift_quarantine(root, args.cik, args.reason)
+        LOGGER.info("SEC_FUNDAMENTALS_QUARANTINE_LIFTED", extra=dict(cik=str(int(args.cik))))
+        return 0
+    result = audit(root)
     LOGGER.info("SEC_FUNDAMENTALS_AUDITED", extra=dict(flagged=len(result["quarters_below_three_quarters_of_neighbours"])))
     return 0
 

@@ -1,20 +1,29 @@
 """SEC fundamentals store: synthetic FSDS zips and index files built here, a fake SEC client, no network, no real data."""
 from __future__ import annotations
 
+import email.message
 import hashlib
 import io
 import json
 import logging
 import math
+import os
 import socket
-import tracemalloc
+import subprocess
+import sys
+import urllib.request
+import urllib.response
 import zipfile
+from collections import Counter
 from contextlib import nullcontext
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -29,6 +38,7 @@ NEW_YORK = ZoneInfo("America/New_York")
 FIRST, BOUND = "2025q3", "2025-12-31"
 AGENT = "Synthetic Tester synthetic@example.invalid"
 A1, A2, A3 = "0000001001-25-000001", "0000001001-25-000002", "0000001001-25-000003"
+A4, A5, A6, A7 = "0000001001-25-000004", "0000001001-25-000005", "0000001001-25-000006", "0000001001-25-000007"
 B1, B2 = "0000001002-25-000001", "0000001002-25-000002"
 C1, C2 = "0000001003-25-000001", "0000001003-25-000002"
 TAGS = {"Revenues", "Liabilities", "MyMetric", "Assets"}
@@ -46,8 +56,9 @@ def _no_network(monkeypatch):
 
 # --- synthetic files ------------------------------------------------------------------------------------------------
 
-def _tsv(columns, rows):
-    return "\n".join(["\t".join(columns)] + ["\t".join(str(row.get(c, "")) for c in columns) for row in rows]) + "\n"
+def _tsv(columns, rows, newline="\n"):
+    lines = ["\t".join(columns)] + ["\t".join(str(row.get(c, "")) for c in columns) for row in rows]
+    return newline.join(lines) + newline
 
 
 def _sub(adsh, cik, form, accepted, filed, period="20250630", fy="2025", fp="Q2", **other):
@@ -60,10 +71,11 @@ def _num(adsh, tag, ddate, qtrs, value, uom="USD", version="us-gaap/2024", segme
                 value=value, footnote="")
 
 
-def _zip_bytes(subs, nums, *, sub_columns=sf.SUB_COLUMNS, num_columns=sf.NUM_COLUMNS, drop=(), extra=None):
+def _zip_bytes(subs, nums, *, sub_columns=sf.SUB_COLUMNS, num_columns=sf.NUM_COLUMNS, drop=(), extra=None,
+               texts=None):
     contents = {"sub.txt": _tsv(sub_columns, subs), "num.txt": _tsv(num_columns, nums),
                 "tag.txt": _tsv(sf.TAG_COLUMNS, []), "pre.txt": _tsv(sf.PRE_COLUMNS, [])}
-    contents = {k: v for k, v in contents.items() if k not in drop} | (extra or {})
+    contents = {k: v for k, v in contents.items() if k not in drop} | (extra or {}) | (texts or {})
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, text in contents.items():
@@ -123,29 +135,40 @@ AGREEING = {"1001": [(A1, "2025-08-05T20:05:00.000Z"), (A2, "2025-08-20T22:00:30
             "1002": [(B1, "2025-08-08T13:00:00.000Z")]}
 
 
-@pytest.fixture
-def confirmed(monkeypatch, tmp_path):
-    """A built store whose acceptance reading was confirmed by a reference store (minimum lowered to 3)."""
-    monkeypatch.setattr(sf, "MIN_ACCEPTANCE_COMPARISONS", 3)
-    root = _zips(tmp_path / "root")
-    sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=[_reference(tmp_path / "ref", AGREEING)])
+def _build(tmp_path, monkeypatch, q3=None, q4=None, refs=AGREEING, minimum=1, **options):
+    """A built store whose acceptance reading was checked against a reference store (minimum per quarter lowered)."""
+    monkeypatch.setattr(sf, "MIN_COMPARISONS_PER_QUARTER", minimum)
+    root = _zips(tmp_path / "root", q3=q3, q4=q4)
+    references = [_reference(tmp_path / "ref", refs)] if refs is not None else []
+    sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=references, **options)
     return root
 
 
+@pytest.fixture
+def confirmed(monkeypatch, tmp_path):
+    return _build(tmp_path, monkeypatch)
+
+
 def _load(root, as_of, ciks=("1001",), tags=TAGS, **options):
+    """The reader; the test window is shorter than the warm-up, so incomplete history is allowed unless a test says."""
+    options.setdefault("allow_incomplete_history", True)
     return sf.load_fundamentals(as_of, root=root, ciks=list(ciks), tags=tags, **options)
 
 
-def _fact(read, tag, ddate, qtrs=1, cik="1001"):
+def _fact(read, tag, ddate, qtrs=1, cik="1001", taxonomy="us-gaap"):
     frame = read.facts
     row = frame[(frame.cik == cik) & (frame.tag == tag) & (frame.ddate == date.fromisoformat(ddate))
-                & (frame.qtrs == qtrs)]
+                & (frame.qtrs == qtrs) & (frame.taxonomy == taxonomy)]
     assert len(row) == 1, row
     return row.iloc[0]
 
 
 def _ny(*parts):
     return datetime(*parts, tzinfo=NEW_YORK)
+
+
+def _facts_table(root, quarter):
+    return pa.concat_tables([pq.read_table(p) for p in sorted((root / "store" / "facts" / quarter).glob("*.parquet"))])
 
 
 # --- window and URLs ------------------------------------------------------------------------------------------------
@@ -156,23 +179,31 @@ def test_the_upper_bound_must_precede_2026_and_the_holdout():
         with pytest.raises(ValueError):
             sf.check_upper_bound(bad)
     assert sf.window_quarters("2025q1", "2025-11-30") == ["2025q1", "2025q2", "2025q3"]  # q4 not over by the bound
+    assert sf.window_quarters("2014q1", "2014-03-31") == ["2014q1"]
     with pytest.raises(ValueError):
         sf.parse_quarter("2008q4")
 
 
-def test_the_default_plan_lists_144_files_on_one_host_and_nothing_after_2025(tmp_path):
+def test_the_default_plan_lists_96_files_on_one_host_and_nothing_after_2025(tmp_path):
     result = sf.plan(tmp_path / "root")
-    assert result["files"] == 144 and result["files_by_kind"] == dict(fsds=48, form_index=48, xbrl_index=48)
+    assert result["files"] == 96 and result["files_by_kind"] == dict(fsds=48, xbrl_index=48)
     assert result["hosts"] == ["www.sec.gov"] and result["network_used"] is False
     assert result["quarters"][0] == "2014q1" and result["latest_quarter"] == "2025q4"
     urls = [row["url"] for row in result["planned"]]
-    assert all("2026" not in url for url in urls) and len(set(urls)) == 144
+    assert all("2026" not in url for url in urls) and len(set(urls)) == 96
+    assert not any(url.endswith("form.idx") for url in urls)
     assert "https://www.sec.gov/files/dera/data/financial-statement-data-sets/2014q1.zip" in urls
-    assert "https://www.sec.gov/Archives/edgar/full-index/2025/QTR4/form.idx" in urls
     assert "https://www.sec.gov/Archives/edgar/full-index/2025/QTR4/xbrl.idx" in urls
-    assert result["statuses"] == {"missing": 144} and result["requests_to_fetch"] == 144
+    assert result["statuses"] == {"missing": 96} and result["requests_to_fetch"] == 96
     assert result["size_figures_from_scoping_report_mb"]["fsds_2014q1_to_2025q4_total"] == 4347.5
-    assert json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["files"] == 144
+    assert len(json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["planned"]) == 96
+
+
+def test_form_index_is_planned_only_for_the_quarters_asked(tmp_path):
+    result = sf.plan(tmp_path / "root", form_index_quarters=["2019q2", "2024q4"])
+    assert result["files"] == 98 and result["files_by_kind"]["form_index"] == 2
+    with pytest.raises(ValueError, match="outside the window"):
+        sf.plan(tmp_path / "root", form_index_quarters=["2026q1"])
 
 
 def test_the_plan_reports_what_is_on_disk(tmp_path):
@@ -181,7 +212,7 @@ def test_the_plan_reports_what_is_on_disk(tmp_path):
     (root / "raw" / "full-index" / "2025" / "QTR3").mkdir(parents=True)
     (root / "raw" / "full-index" / "2025" / "QTR3" / "xbrl.idx").write_text("no receipt")
     result = sf.plan(root, first_quarter=FIRST)
-    assert result["statuses"] == {"missing": 4, "on_disk": 1, "on_disk_without_receipt": 1}
+    assert result["statuses"] == {"missing": 2, "on_disk": 1, "on_disk_without_receipt": 1}
 
 
 @pytest.mark.parametrize("url", [
@@ -193,7 +224,7 @@ def test_the_plan_reports_what_is_on_disk(tmp_path):
     "https://www.sec.gov/Archives/edgar/full-index/2014/QTR1/master.idx",
     "https://www.sec.gov/files/dera/data/financial-statement-notes-data-sets/2014q1_notes.zip",
 ])
-def test_check_url_refuses_anything_but_the_two_shapes_before_2026(url):
+def test_check_url_refuses_anything_but_the_planned_shapes_before_2026(url):
     for bound in ("2025-12-31", "2026-12-31"):  # a bound that slipped past its own check still cannot open 2026
         with pytest.raises(ValueError):
             sf.check_url(url, bound)
@@ -242,10 +273,12 @@ class Clock:
         self.now += seconds
 
 
-def _body(url):
-    if url.endswith(".zip"):
-        return _zip_bytes(Q3_SUBS, Q3_NUMS)
+def _index_body(url):
     return b"Description:           XBRL Index of EDGAR Dissemination Feed\n"
+
+
+def _body(url):
+    return _zip_bytes(Q3_SUBS, Q3_NUMS) if url.endswith(".zip") else _index_body(url)
 
 
 def _fetcher(transport, clock=None, **options):
@@ -257,9 +290,9 @@ def test_fetch_writes_every_planned_file_with_its_receipt_and_resumes(tmp_path):
     clock = Clock()
     sec = FakeSEC(default=lambda url: (200, _body(url)), clock=clock)
     summary = sf.fetch(tmp_path / "root", _fetcher(sec, clock), bound=BOUND, first_quarter=FIRST)
-    assert summary["fetched"] == 6 and summary["requests"] == 6 and summary["not_found"] == []
+    assert summary["fetched"] == 4 and summary["requests"] == 4 and summary["not_found"] == []
     assert all(headers == {"User-Agent": AGENT} for _, headers in sec.calls)
-    assert {urlsplit_host(u) for u, _ in sec.calls} == {"www.sec.gov"}
+    assert {urlsplit(u).hostname for u, _ in sec.calls} == {"www.sec.gov"}
     assert all(b - a >= 0.5 - 1e-9 for a, b in zip(sec.times, sec.times[1:]))  # 2 per second at most
     receipts = sf.read_receipts(tmp_path / "root" / "raw" / sf.RECEIVED_FILE)
     for name, receipt in receipts.items():
@@ -268,13 +301,18 @@ def test_fetch_writes_every_planned_file_with_its_receipt_and_resumes(tmp_path):
         assert receipt["upper_bound"] == BOUND
     assert not list((tmp_path / "root" / "raw" / "tmp").iterdir())
     again = FakeSEC(default=lambda url: (200, _body(url)))
-    assert sf.fetch(tmp_path / "root", _fetcher(again), bound=BOUND, first_quarter=FIRST)["already_on_disk"] == 6
+    assert sf.fetch(tmp_path / "root", _fetcher(again), bound=BOUND, first_quarter=FIRST)["already_on_disk"] == 4
     assert again.calls == []
 
 
-def urlsplit_host(url):
-    from urllib.parse import urlsplit
-    return urlsplit(url).hostname
+def test_two_narrow_fetches_give_the_two_quarters_of_a_format_check(tmp_path):
+    sec = FakeSEC(default=lambda url: (200, _body(url)))
+    sf.fetch(tmp_path / "root", _fetcher(sec), bound="2014-03-31", first_quarter="2014q1")
+    sf.fetch(tmp_path / "root", _fetcher(sec), bound=BOUND, first_quarter="2025q4")
+    assert sorted(u.rsplit("/", 3)[-1] if u.endswith("zip") else u.split("full-index/")[1] for u, _ in sec.calls) == [
+        "2014/QTR1/xbrl.idx", "2014q1.zip", "2025/QTR4/xbrl.idx", "2025q4.zip"]
+    plan = sf.plan(tmp_path / "root")
+    assert plan["statuses"] == {"missing": 92, "on_disk": 4}
 
 
 @pytest.mark.parametrize("status", [403, 429])
@@ -294,7 +332,7 @@ def test_server_errors_broken_connections_and_short_bodies_are_retried(tmp_path)
                            (200, body[:100], {"content-length": str(len(body))}), (200, body)]},
                   default=lambda url: (200, _body(url)))
     summary = sf.fetch(tmp_path / "root", _fetcher(sec, clock), bound=BOUND, first_quarter=FIRST)
-    assert summary["fetched"] == 6 and summary["status_503"] == 1 and summary["connection_errors"] == 1
+    assert summary["fetched"] == 4 and summary["status_503"] == 1 and summary["connection_errors"] == 1
     assert summary["short_bodies"] == 1
     assert [s for s in clock.sleeps if s >= 30] == [30.0, 60.0, 120.0]
     assert (tmp_path / "root" / "raw" / "fsds" / "2025q3.zip").read_bytes() == body
@@ -333,14 +371,16 @@ def test_a_body_that_is_not_the_four_tables_is_refused_without_a_receipt(tmp_pat
     assert not (tmp_path / "root" / "raw" / sf.RECEIVED_FILE).exists()
 
 
-def test_an_index_that_is_an_html_page_is_refused(tmp_path):
-    sec = FakeSEC(default=lambda url: (200, _body(url) if url.endswith(".zip") else b"<!DOCTYPE html>"))
-    with pytest.raises(FetchRefused, match="HTML"):
+@pytest.mark.parametrize(("index", "message"), [(b"<!DOCTYPE html>\n", "HTML"),
+                                               (b"Description: XBRL Index\nCIK|Comp", "cut short")])
+def test_an_index_that_is_an_html_page_or_cut_short_is_refused(tmp_path, index, message):
+    sec = FakeSEC(default=lambda url: (200, _body(url) if url.endswith(".zip") else index))
+    with pytest.raises(FetchRefused, match=message):
         sf.fetch(tmp_path / "root", _fetcher(sec), bound=BOUND, first_quarter=FIRST)
 
 
 def test_a_404_is_recorded_and_the_command_exits_1(tmp_path):
-    missing = "https://www.sec.gov/Archives/edgar/full-index/2025/QTR4/form.idx"
+    missing = "https://www.sec.gov/Archives/edgar/full-index/2025/QTR4/xbrl.idx"
     sec = FakeSEC({missing: [(404, b"")]}, default=lambda url: (200, _body(url)))
     agent = tmp_path / "agent.txt"
     agent.write_text(AGENT + "\n")
@@ -348,7 +388,14 @@ def test_a_404_is_recorded_and_the_command_exits_1(tmp_path):
                     str(agent)], transport=sec)
     assert code == 1
     summary = json.loads((tmp_path / "root" / "raw" / "fetch_summary.json").read_text())
-    assert summary["not_found"] == ["full-index/2025/QTR4/form.idx"] and summary["fetched"] == 5
+    assert summary["not_found"] == ["full-index/2025/QTR4/xbrl.idx"] and summary["fetched"] == 3
+
+
+def test_three_404s_in_a_row_stop_the_run(tmp_path):
+    sec = FakeSEC(default=lambda url: (404, b""))
+    with pytest.raises(FetchRefused, match="in a row"):
+        sf.fetch(tmp_path / "root", _fetcher(sec), bound=BOUND, first_quarter="2025q1")
+    assert len(sec.calls) == 3
 
 
 def test_the_user_agent_reaches_only_the_request_header(tmp_path, caplog):
@@ -407,36 +454,61 @@ def test_a_torn_receipt_and_a_held_lock_stop_the_fetch(tmp_path):
     with pytest.raises(TornReceipt):
         sf.fetch(root, _fetcher(FakeSEC(default=lambda url: (200, _body(url)))), bound=BOUND, first_quarter=FIRST)
     (root / "raw" / sf.RECEIVED_FILE).unlink()
-    with sf._exclusive(root / "raw" / sf.FETCH_LOCK, "test"):
+    with sf._lock(root / "raw" / sf.FETCH_LOCK, "test"):
         with pytest.raises(ValueError, match="holds"):
             sf.fetch(root, _fetcher(FakeSEC()), bound=BOUND, first_quarter=FIRST)
 
 
-def test_the_urllib_transport_bypasses_proxies_and_refuses_redirects(monkeypatch):
+class _FakeHTTPS(urllib.request.HTTPSHandler):
+    """An https handler that answers from a table without a socket: (status, headers, body) per URL."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = answers
+        self.requests = []
+
+    def https_open(self, req):
+        self.requests.append((req.full_url, req.get_header("User-agent"), dict(req.header_items())))
+        status, headers, body = self.answers[req.full_url]
+        message = email.message.Message()
+        for key, value in headers.items():
+            message[key] = value
+        response = urllib.response.addinfourl(io.BytesIO(body), message, req.full_url, status)
+        response.msg = "fake"
+        return response
+
+
+def _patched_opener(monkeypatch, answers):
+    handler = _FakeHTTPS(answers)
+    real = urllib.request.build_opener
     seen = {}
-
-    class Response(io.BytesIO):
-        status = 200
-        headers = {"Content-Length": "4", "ETag": "e"}
-
-        def geturl(self):
-            return "https://www.sec.gov/x"
-
-    class Opener:
-        def open(self, request, timeout):
-            seen.update(url=request.full_url, agent=request.get_header("User-agent"), timeout=timeout)
-            return Response(b"data")
 
     def build_opener(*handlers):
         seen["handlers"] = handlers
-        return Opener()
+        return real(*handlers, handler)
 
     monkeypatch.setattr(sf.urllib.request, "build_opener", build_opener)
-    with sf.urllib_transport("https://www.sec.gov/x", {"User-Agent": AGENT}) as reply:
+    return handler, seen
+
+
+def test_the_urllib_transport_streams_bypasses_proxies_and_refuses_a_real_redirect(monkeypatch):
+    target = "https://www.sec.gov/files/dera/data/financial-statement-data-sets/2025q3.zip"
+    moved = "https://www.sec.gov/files/dera/data/financial-statement-data-sets/2025q4.zip"
+    handler, seen = _patched_opener(monkeypatch, {
+        target: (200, {"Content-Length": "4", "ETag": "e"}, b"data"),
+        moved: (302, {"Location": "https://elsewhere.example/2025q4.zip"}, b""),
+        "https://www.sec.gov/missing": (404, {}, b"gone")})
+    with sf.urllib_transport(target, {"User-Agent": AGENT}) as reply:
         assert b"".join(reply.chunks) == b"data" and reply.headers["etag"] == "e" and reply.status == 200
-    proxy, redirects = seen["handlers"]
-    assert isinstance(proxy, sf.urllib.request.ProxyHandler) and proxy.proxies == {}
-    assert redirects is sf.RefuseRedirects and seen["agent"] == AGENT
+    proxy = seen["handlers"][0]
+    assert isinstance(proxy, urllib.request.ProxyHandler) and proxy.proxies == {}
+    assert handler.requests[0][1] == AGENT
+    with pytest.raises(FetchRefused, match="redirect"):
+        with sf.urllib_transport(moved, {"User-Agent": AGENT}):
+            pass
+    assert [url for url, _, _ in handler.requests] == [target, moved]  # the new location was never asked
+    with sf.urllib_transport("https://www.sec.gov/missing", {"User-Agent": AGENT}) as reply:
+        assert reply.status == 404
 
 
 # --- build ----------------------------------------------------------------------------------------------------------
@@ -449,19 +521,24 @@ def test_build_keeps_consolidated_facts_and_counts_what_it_drops(tmp_path):
     assert q3["facts_dimensional"] == q3["facts_coregistrant"] == q3["facts_value_empty"] == 1
     assert q4["submissions_in_earlier_file"] == 1 and q4["facts_in_earlier_file"] == 1
     assert q4["submissions_after_bound"] == 1 and q4["facts_after_bound"] == 1 and q4["facts_kept"] == 4
-    facts = pq.read_table(root / "store" / "facts" / "2025q3.parquet")
+    facts = _facts_table(root, "2025q3")
     assert facts.schema.names == sf.FACT_SCHEMA.names
     frame = facts.to_pandas()
     custom = frame[frame.tag == "MyMetric"].iloc[0]
-    assert bool(custom.custom) and not frame[frame.tag != "MyMetric"].custom.any()
-    assert str(frame[frame.tag == "Revenues"].value.iloc[0]) == "100.5000"
-    assert set(frame.source_file) == {"2025q3.zip"} and frame.source_line.min() == 2
+    assert bool(custom.custom) and custom.taxonomy == "custom" and set(frame[frame.tag != "MyMetric"].taxonomy) == {
+        "us-gaap"}
+    assert str(frame[frame.tag == "Revenues"].value.iloc[0]) == "100.5000" and frame.source_line.min() == 2
+    assert set(frame.cik % sf.FACT_BUCKETS) == {1001 % 16, 1002 % 16}
+    assert manifest["outputs"]["facts/2025q3/b09.parquet"]["source_file"] == "2025q3.zip"
     subs = pq.read_table(root / "store" / "submissions.parquet").to_pandas()
     assert set(subs.adsh) == {A1, A2, B1, A3, B2, C2}  # C1 accepted after 17:30 on the bound day: public in 2026
     assert subs[subs.adsh == A2].source_file.iloc[0] == "2025q3.zip"
-    for leaky in ("prevrpt", "name", "sic", "former", "changed", "countryba"):
+    for leaky in ("prevrpt", "name", "sic", "former", "changed", "countryba", "fye"):
         assert leaky not in subs.columns and leaky not in frame.columns
     assert manifest["acceptance_check"]["status"] == "unchecked" and manifest["companies"] == 3
+    assert manifest["headers_seen"]["2025q3"]["num.txt"] == list(sf.NUM_COLUMNS)
+    assert manifest["code_sha256"].keys() == {"tools/sec_fundamentals.py"}
+    assert manifest["pyarrow_version"] == pa.__version__ and len(manifest["definition"]["rule_fingerprint"]) == 64
 
 
 def test_acceptance_is_read_as_new_york_time_made_later_never_earlier(tmp_path):
@@ -472,6 +549,7 @@ def test_acceptance_is_read_as_new_york_time_made_later_never_earlier(tmp_path):
     assert subs.public_utc[A1] == subs.accepted_utc[A1]
     assert subs.public_utc[A2] == pd.Timestamp("2025-08-21T10:00:00Z")  # 18:00: 06:00 New York the next day
     assert subs.accepted_utc[A3] == pd.Timestamp("2025-11-04T21:01:00Z")  # 16:00 EST + 60 s
+    assert set(subs.accepted_basis) == {"fsds_unchecked"}
 
 
 @pytest.mark.parametrize(("wall", "instant"), [
@@ -483,9 +561,27 @@ def test_the_acceptance_reading_takes_the_later_instant_around_clock_changes(wal
     assert sf.accepted_instant(wall) == instant
 
 
-def test_a_stamp_one_minute_before_17_30_is_delayed_to_the_next_morning():
-    accepted = sf.accepted_instant(datetime(2025, 8, 5, 17, 29))
-    assert sf.public_instant(accepted) == _ny(2025, 8, 6, 6, 0)
+@pytest.mark.parametrize(("wall", "filed", "public"), [
+    (datetime(2025, 8, 5, 17, 29), date(2025, 8, 5), _ny(2025, 8, 6, 6, 0)),  # 17:29 + slack reaches 17:30
+    (datetime(2025, 7, 4, 10, 0), date(2025, 7, 7), _ny(2025, 7, 7, 6, 0)),  # Independence Day: next business day
+    (datetime(2025, 8, 9, 10, 0), date(2025, 8, 11), _ny(2025, 8, 11, 6, 0)),  # a Saturday
+    (datetime(2025, 12, 24, 10, 0), date(2025, 12, 26), _ny(2025, 12, 26, 6, 0)),  # closed by order: filing date
+    (datetime(2025, 8, 5, 10, 0), date(2025, 8, 5), _ny(2025, 8, 5, 10, 1)),
+])
+def test_the_public_instant_respects_holidays_weekends_and_the_filing_date(wall, filed, public):
+    assert sf.filing_public_instant(sf.accepted_instant(wall), filed) == public
+
+
+def test_a_filing_dated_after_its_acceptance_day_is_not_public_before_its_filing_date(tmp_path, monkeypatch):
+    late = "0000001001-25-000009"
+    subs = Q4_SUBS + [_sub(late, "1001", "10-Q", "2025-12-24 10:00:00.0", "20251226")]
+    nums = Q4_NUMS + [_num(late, "Liabilities", "20251130", 0, "77")]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(subs, nums))
+    before = _load(root, date(2025, 12, 25)).facts
+    assert 77 not in set(before[before.tag == "Liabilities"].latest_value)
+    after = _load(root, _ny(2025, 12, 26, 6, 0))
+    assert _fact(after, "Liabilities", "2025-11-30", qtrs=0).latest_value == 77
+    assert sf.read_manifest(root)[0]["counts"]["2025q4"]["submissions_public_set_by_filed_date"] >= 1
 
 
 def test_a_rebuild_of_the_same_zips_keeps_every_hash(tmp_path):
@@ -495,15 +591,27 @@ def test_a_rebuild_of_the_same_zips_keeps_every_hash(tmp_path):
     assert first["store_sha256"] == second["store_sha256"] and first["outputs"] == second["outputs"]
 
 
-def test_the_leaking_company_fields_change_nothing_stored(tmp_path):
-    other = [dict(s, name="Renamed Later Inc", sic="9999", prevrpt="1", former="Old Name", changed="20240101")
-             for s in Q3_SUBS]
+def test_no_unread_company_field_changes_anything_stored(tmp_path):
+    unread = [c for c in sf.SUB_COLUMNS if c not in sf.SUB_FIELDS_READ]
+    other = [dict(s, **{c: f"Later{i}" for i, c in enumerate(unread)}) for s in Q3_SUBS]
     sf.build(_zips(tmp_path / "a"), bound=BOUND, first_quarter=FIRST)
     sf.build(_zips(tmp_path / "b", q3=_zip_bytes(other, Q3_NUMS)), bound=BOUND, first_quarter=FIRST)
-    for name in ("submissions.parquet", "facts/2025q3.parquet", "facts/2025q4.parquet"):
-        plain, changed = (pq.read_table(tmp_path / side / "store" / name).drop_columns(["source_sha256"])
-                          for side in ("a", "b"))
-        assert plain.equals(changed), name  # only the zip's own hash, kept as provenance, differs
+    for path in sorted((tmp_path / "a" / "store").rglob("*.parquet")):
+        name = path.relative_to(tmp_path / "a")
+        plain, changed = (pq.read_table(tmp_path / side / name) for side in ("a", "b"))
+        if "source_sha256" in plain.schema.names:  # only the zip's own hash, kept as provenance, differs
+            plain, changed = plain.drop_columns(["source_sha256"]), changed.drop_columns(["source_sha256"])
+        assert plain.equals(changed), name
+
+
+def _bad_text_zip(name, text):
+    contents = {"sub.txt": _tsv(sf.SUB_COLUMNS, Q3_SUBS), "num.txt": _tsv(sf.NUM_COLUMNS, Q3_NUMS),
+                "tag.txt": _tsv(sf.TAG_COLUMNS, []), "pre.txt": _tsv(sf.PRE_COLUMNS, [])} | {name: text}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for member, content in contents.items():
+            archive.writestr(member, content)
+    return buffer.getvalue()
 
 
 @pytest.mark.parametrize(("q3", "message"), [
@@ -516,8 +624,12 @@ def test_the_leaking_company_fields_change_nothing_stored(tmp_path):
     (_zip_bytes(Q3_SUBS, Q3_NUMS + [_num(A1, "Assets", "20250630", 0, "1e5")]), "malformed"),
     (_zip_bytes(Q3_SUBS, Q3_NUMS + [_num("0000009999-25-000001", "Assets", "20250630", 0, "1")]), "not in the zip"),
     (_zip_bytes(Q3_SUBS, Q3_NUMS + [_num(A1, "Assets", "20250631", 0, "1")]), "valid date"),
+    (_zip_bytes(Q3_SUBS, Q3_NUMS + [_num(A1, "Assets", "20250630", 0, "1", version="usgaap2024")]), "version"),
     (_zip_bytes([dict(Q3_SUBS[0], accepted="2025-08-05T16:05:00Z")] + Q3_SUBS[1:], Q3_NUMS), "accepted"),
     (_zip_bytes(Q3_SUBS + [Q3_SUBS[0]], Q3_NUMS), "twice"),
+    (_bad_text_zip("sub.txt", "﻿" + _tsv(sf.SUB_COLUMNS, Q3_SUBS)), "header"),
+    (_bad_text_zip("num.txt", _tsv(sf.NUM_COLUMNS, Q3_NUMS).encode("utf-8") + "Caf\xe9\n".encode("latin-1")),
+     "num.txt is not valid UTF-8"),
 ])
 def test_anything_off_the_documented_format_stops_the_build(tmp_path, q3, message):
     root = _zips(tmp_path / "root", q3=q3)
@@ -527,13 +639,14 @@ def test_anything_off_the_documented_format_stops_the_build(tmp_path, q3, messag
 
 def test_a_row_with_the_wrong_number_of_fields_stops_the_build(tmp_path):
     text = _tsv(sf.NUM_COLUMNS, Q3_NUMS) + "\t".join([A1, "Assets", "us-gaap/2024", "20250630", "0", "USD"]) + "\n"
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        for name, content in (("sub.txt", _tsv(sf.SUB_COLUMNS, Q3_SUBS)), ("num.txt", text),
-                              ("tag.txt", _tsv(sf.TAG_COLUMNS, [])), ("pre.txt", _tsv(sf.PRE_COLUMNS, []))):
-            archive.writestr(name, content)
     with pytest.raises(ValueError, match="line 13: 6 fields"):
-        sf.build(_zips(tmp_path / "root", q3=buffer.getvalue()), bound=BOUND, first_quarter=FIRST)
+        sf.build(_zips(tmp_path / "root", q3=_bad_text_zip("num.txt", text)), bound=BOUND, first_quarter=FIRST)
+
+
+def test_crlf_line_ends_and_blank_lines_are_read(tmp_path):
+    crlf = _bad_text_zip("num.txt", _tsv(sf.NUM_COLUMNS, Q3_NUMS, newline="\r\n") + "\r\n")
+    manifest = sf.build(_zips(tmp_path / "root", q3=crlf), bound=BOUND, first_quarter=FIRST)
+    assert manifest["counts"]["2025q3"]["facts_kept"] == 8 and manifest["counts"]["2025q3"]["blank_lines"] == 1
 
 
 def test_a_zip_without_its_receipt_or_changed_since_is_refused(tmp_path):
@@ -549,11 +662,18 @@ def test_a_zip_without_its_receipt_or_changed_since_is_refused(tmp_path):
         sf.build(lonely, bound=BOUND, first_quarter=FIRST)
 
 
-def test_every_quarter_of_the_window_must_be_on_disk(tmp_path):
+def test_a_partial_window_builds_only_as_a_format_check_that_no_trial_can_read(tmp_path):
     root = tmp_path / "root"
     _put(root, "fsds/2025q3.zip", _zip_bytes(Q3_SUBS, Q3_NUMS))
-    with pytest.raises(ValueError, match="not on disk"):
+    with pytest.raises(ValueError, match="format-check"):
         sf.build(root, bound=BOUND, first_quarter=FIRST)
+    manifest = sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True)
+    assert manifest["format_check"] is True and manifest["quarters_built"] == ["2025q3"]
+    assert manifest["quarters_missing"] == ["2025q4"]
+    with pytest.raises(ValueError, match="format-check"):
+        _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True)
+    _put(root, "full-index/2025/QTR3/xbrl.idx", _xbrl_index([("1001", "10-Q", "2025-08-05", A1)]))
+    assert sf.audit(root)["format_check"] is True
 
 
 def test_a_zip_reposted_since_the_last_build_needs_an_explicit_recorded_rebuild(tmp_path):
@@ -569,78 +689,159 @@ def test_a_zip_reposted_since_the_last_build_needs_an_explicit_recorded_rebuild(
     assert manifest["sources_changed"] == ["fsds/2025q4.zip"] and manifest["accept_changed_sources"] is True
 
 
+def test_an_edited_previous_manifest_stops_the_build(tmp_path):
+    root = _zips(tmp_path / "root")
+    sf.build(root, bound=BOUND, first_quarter=FIRST)
+    path = root / "store" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["sources"]["fsds/2025q4.zip"] = "0" * 64
+    manifest["outputs"]["submissions.parquet"]["sha256"] = "0" * 64
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="edited"):
+        sf.build(root, bound=BOUND, first_quarter=FIRST)
+
+
 def test_build_and_audit_refuse_to_run_beside_a_fetch(tmp_path):
     root = _zips(tmp_path / "root")
-    with sf._exclusive(root / "raw" / sf.FETCH_LOCK, "fetch"):
+    with sf._lock(root / "raw" / sf.FETCH_LOCK, "fetch"):
         with pytest.raises(ValueError, match="holds"):
             sf.build(root, bound=BOUND, first_quarter=FIRST)
 
 
-def test_build_memory_is_bounded_by_the_batch_not_by_num_txt(tmp_path):
-    """Ten times the rows must not take ten times the memory; every row group holds at most one batch."""
-    def zipped(rows):
-        nums = [_num(A1, f"Tag{i % 997}", "20250630", i % 5, str(i)) for i in range(rows)]
-        return _zip_bytes(Q3_SUBS, nums)
-
-    peaks = []
-    for rows, name in ((3_000, "small"), (30_000, "large")):
-        root = _zips(tmp_path / name, q3=zipped(rows))
-        tracemalloc.start()
-        sf.build(root, bound=BOUND, first_quarter=FIRST, batch_rows=500)
-        peaks.append(tracemalloc.get_traced_memory()[1])
-        tracemalloc.stop()
-        metadata = pq.ParquetFile(root / "store" / "facts" / "2025q3.parquet").metadata
-        assert metadata.num_rows == rows
-        assert max(metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)) <= 500
-    assert peaks[1] < peaks[0] * 1.5 + 2_000_000, peaks
+def test_taxonomies_and_custom_tags_are_classified_by_version(tmp_path, monkeypatch):
+    nums = Q4_NUMS + [_num(A3, "Assets", "20250630", 0, "999", version="ifrs/2024"),
+                      _num(A3, "MyMetric", "20250930", 1, "7", version=A1)]  # an amendment reusing A1's extension
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(Q4_SUBS, nums))
+    assert sf.read_manifest(root)[0]["counts"]["2025q4"]["facts_version_other_accession"] == 1
+    read = _load(root, date(2025, 12, 20), include_custom=True)
+    us, ifrs = _fact(read, "Assets", "2025-06-30", 0), _fact(read, "Assets", "2025-06-30", 0, taxonomy="ifrs")
+    assert us.first_value == us.latest_value == 1000 and ifrs.first_value == ifrs.latest_value == 999
+    assert _fact(read, "MyMetric", "2025-09-30", taxonomy="custom").latest_value == 7
+    standard = _load(root, date(2025, 12, 20))
+    assert "custom" not in set(standard.facts.taxonomy)
 
 
 # --- acceptance check -----------------------------------------------------------------------------------------------
 
-def test_a_reference_store_confirms_the_new_york_reading(confirmed):
+def test_a_reference_store_confirms_the_new_york_reading_per_quarter(confirmed):
     manifest, _ = sf.read_manifest(confirmed)
     check = manifest["acceptance_check"]
     assert check["status"] == "confirmed" and check["compared"] == 4
-    assert check["classes"]["new_york_wall_time"] == 4 and manifest["quarantined"] == {}
+    assert {q: v["compared"] for q, v in check["quarters"].items()} == {"2025q3": 3, "2025q4": 1}
+    assert manifest["quarantined"] == {} and check["references"][0]["bounded"] is True
+    subs = pq.read_table(confirmed / "store" / "submissions.parquet").to_pandas().set_index("adsh")
+    assert subs.accepted_basis[A1] == "fsds_checked" and subs.accepted_basis[B2] == "fsds_unchecked"
+
+
+def _frame(n, quarter="2025q3"):
+    return pd.DataFrame(dict(adsh=[f"{i:010d}-25-{quarter[-1]}00001" for i in range(n)],
+                             accepted_text=["2025-08-05 16:05:00.0"] * n, source_file=[f"{quarter}.zip"] * n))
+
+
+@pytest.mark.parametrize(("compared", "earlier", "utc", "status"), [
+    (99, 0, 0, "unchecked"),
+    (100, 0, 1, "confirmed"),  # 99% agree
+    (100, 0, 2, "refuted"),  # 98%
+    (1000, 1, 0, "confirmed"),  # 0.1% earlier
+    (1000, 2, 0, "refuted"),
+    (1000, 10, 0, "refuted"),  # the reviewer's 1% case
+])
+def test_acceptance_thresholds_per_quarter(compared, earlier, utc, status):
+    frame = _frame(compared)
+    found = {}
+    for i, adsh in enumerate(frame.adsh):
+        found[adsh] = (datetime(2025, 8, 5, 20, 30, tzinfo=UTC) if i < earlier
+                       else datetime(2025, 8, 5, 16, 5, tzinfo=UTC) if i < earlier + utc
+                       else datetime(2025, 8, 5, 20, 5, 30, tzinfo=UTC))
+    check, classes = sf.acceptance_check(frame, found)
+    assert check["status"] == check["quarters"]["2025q3"]["status"] == status
+    assert Counter(classes.values())["earlier"] == earlier
+
+
+def test_one_bad_quarter_refutes_the_store():
+    good, bad = _frame(200, "2025q3"), _frame(200, "2025q4")
+    found = {a: datetime(2025, 8, 5, 20, 5, tzinfo=UTC) for a in good.adsh}
+    found |= {a: datetime(2025, 8, 5, 16, 5, tzinfo=UTC) for a in bad.adsh}  # that zip's clock reads UTC
+    check, _ = sf.acceptance_check(pd.concat([good, bad]), found)
+    assert check["quarters"]["2025q3"]["status"] == "confirmed" and check["quarters"]["2025q4"]["status"] == "refuted"
+    assert check["status"] == "refuted"
 
 
 def test_a_utc_clock_in_the_field_refutes_the_reading_and_the_reader_refuses(tmp_path, monkeypatch):
-    monkeypatch.setattr(sf, "MIN_ACCEPTANCE_COMPARISONS", 3)
     utc = {"1001": [(A1, "2025-08-05T16:05:00.000Z"), (A2, "2025-08-20T18:00:00.000Z"),
                     (A3, "2025-11-04T16:00:00.000Z")], "1002": [(B1, "2025-08-08T09:00:00.000Z")]}
-    root = _zips(tmp_path / "root")
-    manifest = sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=[_reference(tmp_path / "ref", utc)])
+    root = _build(tmp_path, monkeypatch, refs=utc)
+    manifest = sf.read_manifest(root)[0]
     assert manifest["acceptance_check"]["status"] == "refuted"
-    assert manifest["acceptance_check"]["classes"]["reads_utc"] == 4
     with pytest.raises(ValueError, match="refuted"):
         _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True)
 
 
-def test_a_company_whose_real_acceptance_is_later_is_quarantined_and_stays_so(tmp_path, monkeypatch):
-    monkeypatch.setattr(sf, "MIN_ACCEPTANCE_COMPARISONS", 3)
-    late = {"1001": [(A1, "2025-08-05T20:07:00.000Z")] + AGREEING["1001"][1:], "1002": AGREEING["1002"]}
-    root = _zips(tmp_path / "root")
-    manifest = sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=[_reference(tmp_path / "ref", late)])
-    assert set(manifest["quarantined"]) == {"1001"} and manifest["acceptance_check"]["classes"]["earlier"] == 1
-    again = sf.build(root, bound=BOUND, first_quarter=FIRST)  # no reference this time: the quarantine is kept
-    assert again["quarantined"]["1001"]["carried_from_earlier_build"] is True
+def test_a_later_reference_instant_is_stored_and_its_company_quarantined_from_then(tmp_path, monkeypatch):
+    late = {"1001": [(A1, "2025-08-05T21:00:00.000Z")] + AGREEING["1001"][1:], "1002": AGREEING["1002"]}
+    refuted = _build(tmp_path / "refuted", monkeypatch, refs=late)  # one early filing in three refutes its quarter
+    assert sf.read_manifest(refuted)[0]["acceptance_check"]["quarters"]["2025q3"]["status"] == "refuted"
+    root = _build(tmp_path, monkeypatch, refs=late, minimum=1000)  # too few comparisons: unchecked, readable if asked
+    subs = pq.read_table(root / "store" / "submissions.parquet").to_pandas().set_index("adsh")
+    assert subs.accepted_utc[A1] == pd.Timestamp("2025-08-05T21:00:00Z") and subs.accepted_basis[A1] == "reference"
+    quarantine = sf.read_manifest(root)[0]["quarantined"]
+    assert quarantine["1001"]["effective_from_utc"] == "2025-08-05T21:00:00+00:00"  # 17:00 New York: public then
+    options = dict(allow_unchecked_acceptance=True, allow_uncovered=True)
+    before = _load(root, _ny(2025, 8, 5, 16, 59), ciks=("1001", "1002"), **options)  # before the evidence: normal
+    assert before.coverage.set_index("cik").status["1001"] == "no_filing_visible"
+    after = _load(root, date(2025, 12, 1), ciks=("1001", "1002"), **options)
+    assert after.coverage.set_index("cik").status.to_dict() == {"1001": "quarantined", "1002": "visible"}
+    assert set(after.facts.cik) == {"1002"}
     with pytest.raises(ValueError, match="quarantined"):
         _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True)
-    read = _load(root, date(2025, 12, 1), ciks=("1001", "1002"), allow_unchecked_acceptance=True,
-                 allow_uncovered=True)
-    assert set(read.facts.cik) == {"1002"}
-    assert read.coverage.set_index("cik").status.to_dict() == {"1001": "quarantined", "1002": "visible"}
+
+
+def test_the_quarantine_survives_a_deleted_manifest_and_lifts_only_when_recorded(tmp_path, monkeypatch):
+    late = {"1001": [(A1, "2025-08-05T21:00:00.000Z")] + AGREEING["1001"][1:], "1002": AGREEING["1002"]}
+    root = _build(tmp_path, monkeypatch, refs=late)
+    (root / "store" / "manifest.json").unlink()
+    manifest = sf.build(root, bound=BOUND, first_quarter=FIRST)  # no reference, no manifest: still quarantined
+    assert "1001" in manifest["quarantined"]
+    read = _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True, allow_uncovered=True)
+    assert read.coverage.status.tolist() == ["quarantined"]
+    assert sf.main(["--root", str(root), "lift-quarantine", "--cik", "1001", "--reason", "checked by hand"]) == 0
+    assert "1001" not in sf.build(root, bound=BOUND, first_quarter=FIRST)["quarantined"]
+    log = [json.loads(line) for line in (root / sf.QUARANTINE_FILE).read_text().splitlines()]
+    assert [e["action"] for e in log] == ["add", "lift"]
+
+
+def test_references_are_cut_at_the_bound_and_disagreeing_ones_give_the_later_instant(tmp_path):
+    first = _reference(tmp_path / "one", {"1001": [(A1, "2025-08-05T20:05:00.000Z"), (A2, "2026-02-01T10:00:00.000Z")]})
+    second = _reference(tmp_path / "two", {"1001": [(A1, "2025-08-05T20:05:40.000Z")]})
+    found, summary = sf.reference_times([first, second], {A1, A2}, sf.bound_end(BOUND))
+    assert found == {A1: datetime(2025, 8, 5, 20, 5, 40, tzinfo=UTC)} and summary["reference_disagreements"] == 1
+    assert [r["bounded"] for r in summary["references"]] == [False, True]
 
 
 @pytest.mark.parametrize(("accepted", "reference", "kind"), [
-    ("2025-08-05 16:05:00.0", "2025-08-05T20:05:00.000Z", "new_york_wall_time"),
-    ("2025-08-05 16:05:00", "2025-08-05T20:05:59.000Z", "new_york_wall_time"),  # truncated to the minute
-    ("2025-08-05 16:05:00.0", "2025-08-05T20:06:01.000Z", "earlier"),
-    ("2025-08-05 16:05:00.0", "2025-08-05T16:05:00.000Z", "reads_utc"),
-    ("2025-08-05 16:05:00.0", "2025-08-05T18:00:00.000Z", "later_other"),
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:05:00", "new_york_wall_time"),
+    ("2025-08-05 16:05:00", "2025-08-05T20:05:59", "new_york_wall_time"),  # truncated to the minute
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:06:01", "earlier"),
+    ("2025-08-05 16:05:00.0", "2025-08-05T16:05:00", "reads_utc"),
+    ("2025-08-05 16:05:00.0", "2025-08-05T18:00:00", "later_other"),
 ])
 def test_acceptance_classes(accepted, reference, kind):
-    assert sf.classify_acceptance(accepted, reference) == kind
+    assert sf.classify_acceptance(accepted, datetime.fromisoformat(reference).replace(tzinfo=UTC)) == kind
+
+
+def test_an_accession_listed_differently_in_two_zips_is_compared_and_its_companies_quarantined(tmp_path, monkeypatch):
+    subs = [s if s["adsh"] != A2 else dict(s, cik="1002", accepted="2025-08-19 09:00:00.0", form="10-K")
+            for s in Q4_SUBS]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(subs, Q4_NUMS))
+    manifest = sf.read_manifest(root)[0]
+    assert manifest["conflicts"] == [dict(adsh=A2, quarters=["2025q3", "2025q4"], fields=["cik", "form", "accepted"])]
+    assert set(manifest["quarantined"]) == {"1001", "1002"}
+    later = [s if s["adsh"] != A2 else dict(s, accepted="2025-08-20 19:00:00.0") for s in Q4_SUBS]
+    root2 = _build(tmp_path / "later", monkeypatch, q4=_zip_bytes(later, Q4_NUMS))
+    manifest2 = sf.read_manifest(root2)[0]
+    subs2 = pq.read_table(root2 / "store" / "submissions.parquet").to_pandas().set_index("adsh")
+    assert manifest2["quarantined"] == {} and subs2.accepted_basis[A2] == "later_listing"
+    assert subs2.accepted_utc[A2] == pd.Timestamp("2025-08-20T23:01:00Z")  # the later of the two readings
 
 
 # --- reader ---------------------------------------------------------------------------------------------------------
@@ -651,42 +852,71 @@ def test_the_reader_returns_the_latest_and_first_values_known_at_the_cut(confirm
     assert revenue.latest_value == 101.5 and revenue.latest_adsh == A3 and revenue.latest_form == "10-Q"
     assert revenue.first_value == 100.5 and revenue.first_adsh == A1 and revenue.filings_reporting == 3
     assert revenue.latest_public_utc == pd.Timestamp("2025-11-04T21:01:00Z")
+    assert revenue.latest_value_exact == Decimal("101.5") and revenue.latest_version == "us-gaap/2024"
     assert _fact(read, "Revenues", "2024-06-30").latest_value == 90
-    custom = _fact(read, "MyMetric", "2025-06-30")
-    assert bool(custom.custom) and custom.latest_value == 5
-    liabilities = _fact(read, "Liabilities", "2025-06-30", qtrs=0)
-    assert liabilities.latest_ambiguous and math.isnan(liabilities.latest_value) and liabilities.first_ambiguous
     assert read.acceptance_check == "confirmed" and len(read.store_sha256) == 64
-    assert set(read.files_read) == {"submissions.parquet", "facts/2025q3.parquet", "facts/2025q4.parquet"}
+    assert set(read.files_read) == {"submissions.parquet", "facts/2025q3/b09.parquet", "facts/2025q4/b09.parquet"}
+
+
+def test_filings_that_disagree_at_the_same_instant_give_no_value(tmp_path, monkeypatch):
+    subs = Q4_SUBS + [_sub(A4, "1001", "10-Q", "2025-11-10 10:00:00.0", "20251110"),
+                      _sub(A5, "1001", "10-K/A", "2025-11-10 10:00:00.0", "20251110")]
+    nums = Q4_NUMS + [_num(A4, "Assets", "20250930", 0, "50"), _num(A5, "Assets", "20250930", 0, "50"),
+                      _num(A4, "Liabilities", "20250930", 0, "20"), _num(A5, "Liabilities", "20250930", 0, "21")]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(subs, nums))
+    read = _load(root, date(2025, 12, 20))
+    tie = _fact(read, "Assets", "2025-09-30", 0)
+    assert tie.latest_tied_filings and not tie.latest_ambiguous and tie.latest_value == 50
+    assert (tie.latest_adsh, tie.latest_form) == (A5, "10-K/A")  # every field from the same filing
+    clash = _fact(read, "Liabilities", "2025-09-30", 0)
+    assert clash.latest_ambiguous and math.isnan(clash.latest_value) and clash.latest_value_exact is None
+
+
+def test_large_values_are_returned_exactly(tmp_path, monkeypatch):
+    nums = Q4_NUMS + [_num(A3, "Assets", "20250930", 0, "12345678901234567.1234")]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(Q4_SUBS, nums))
+    row = _fact(_load(root, date(2025, 12, 20)), "Assets", "2025-09-30", 0)
+    assert row.latest_value_exact == Decimal("12345678901234567.1234")
+
+
+def test_acceptance_order_not_zip_order_decides_latest(tmp_path, monkeypatch):
+    subs = Q4_SUBS + [_sub(A7, "1001", "10-Q/A", "2025-08-10 10:00:00.0", "20250810")]  # in the later zip, earlier
+    nums = Q4_NUMS + [_num(A7, "Revenues", "20250630", 1, "100.7")]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(subs, nums))
+    mid = _fact(_load(root, date(2025, 8, 15)), "Revenues", "2025-06-30")
+    assert (mid.latest_adsh, mid.latest_value, mid.first_adsh) == (A7, 100.7, A1)
+    late = _fact(_load(root, date(2025, 8, 25)), "Revenues", "2025-06-30")
+    assert late.latest_adsh == A2 and late.filings_reporting == 3
 
 
 def test_nothing_public_after_the_cut_is_returned(confirmed):
     before = _load(confirmed, _ny(2025, 8, 21, 5, 59, 59))
     revenue = _fact(before, "Revenues", "2025-06-30")
     assert revenue.latest_value == 100.5 and revenue.filings_reporting == 1
-    assert "facts/2025q4.parquet" not in before.files_read
     at = _load(confirmed, _ny(2025, 8, 21, 6, 0))  # inclusive at the public instant
     assert _fact(at, "Revenues", "2025-06-30").latest_value == 101.5
-    first_day = _load(confirmed, date(2025, 8, 5))
-    assert first_day.facts.empty and first_day.coverage.status.tolist() == ["none_visible_yet"]
+    stamp = _load(confirmed, pd.Timestamp("2025-08-21 10:00", tz="UTC"))  # a pandas Timestamp with its zone
+    assert _fact(stamp, "Revenues", "2025-06-30").latest_value == 101.5
     at_acceptance = _load(confirmed, datetime(2025, 8, 5, 20, 6, tzinfo=UTC))
-    assert len(at_acceptance.facts) and at_acceptance.facts.latest_adsh.unique().tolist() == [A1]
+    assert at_acceptance.facts.latest_adsh.unique().tolist() == [A1]
 
 
-def test_coverage_is_explicit_for_every_requested_company(confirmed):
-    with pytest.raises(ValueError, match="no filing in the store"):
-        _load(confirmed, date(2025, 12, 1), ciks=("1001", "9999"))
+def test_coverage_is_decided_only_by_filings_visible_at_the_cut(confirmed):
+    """1003 first files on 2025-12-15 and 9999 never files: at 2025-12-01 the reader cannot tell them apart."""
+    for ciks in (("1001", "1003"), ("1001", "9999")):
+        with pytest.raises(ValueError, match="no filing public by the cut"):
+            _load(confirmed, date(2025, 12, 1), ciks=ciks)
     read = _load(confirmed, date(2025, 12, 1), ciks=("1001", "1003", "9999"), allow_uncovered=True)
-    assert read.coverage.set_index("cik").status.to_dict() == {
-        "1001": "visible", "1003": "none_visible_yet", "9999": "not_in_store"}
-    assert set(read.facts.cik) == {"1001"}
+    coverage = read.coverage.set_index("cik")
+    assert coverage.loc["1003"].to_dict() == coverage.loc["9999"].to_dict() == dict(
+        status="no_filing_visible", filings_visible=0)
     later = _load(confirmed, date(2025, 12, 20), ciks=("1003",))
     assert later.coverage.status.tolist() == ["visible"] and later.facts.ddate.tolist() == [date(2025, 11, 30)]
     with pytest.raises(ValueError):
         _load(confirmed, date(2025, 12, 1), ciks=())
 
 
-def test_the_reader_refuses_cuts_outside_the_window(confirmed):
+def test_the_reader_refuses_cuts_outside_the_window_and_in_the_warm_up(confirmed):
     _load(confirmed, date(2026, 1, 1))  # midnight New York at the end of the bound's day: allowed
     with pytest.raises(ValueError, match="upper bound"):
         _load(confirmed, _ny(2026, 1, 1, 0, 0, 1))
@@ -694,6 +924,19 @@ def test_the_reader_refuses_cuts_outside_the_window(confirmed):
         _load(confirmed, date(2025, 6, 30))
     with pytest.raises(ValueError, match="time zone"):
         _load(confirmed, datetime(2025, 12, 1, 12, 0))
+    with pytest.raises(ValueError, match="15 months"):
+        _load(confirmed, date(2025, 12, 1), allow_incomplete_history=False)
+    read = _load(confirmed, date(2025, 12, 1))
+    assert read.history_complete_from_utc == _ny(2026, 10, 1).astimezone(UTC)
+    assert sf.history_complete_from("2014q1") == _ny(2015, 4, 1).astimezone(UTC)
+
+
+def test_one_reader_answers_many_cuts_without_reading_again(confirmed, monkeypatch):
+    reader = sf.FundamentalsReader(confirmed, ciks=["1001"], tags=TAGS)
+    monkeypatch.setattr(sf, "_verified", lambda *a: pytest.fail("read again"))
+    values = [_fact(reader.as_of(d, allow_incomplete_history=True), "Revenues", "2025-06-30").latest_value
+              for d in (date(2025, 8, 10), date(2025, 9, 1), date(2025, 12, 1))]
+    assert values == [100.5, 101.5, 101.5]
 
 
 def test_an_unchecked_reading_is_refused_unless_asked(tmp_path):
@@ -704,7 +947,7 @@ def test_an_unchecked_reading_is_refused_unless_asked(tmp_path):
     assert _load(root, date(2025, 12, 1), allow_unchecked_acceptance=True).acceptance_check == "unchecked"
 
 
-def test_the_reader_verifies_every_file_the_manifest_and_the_code(confirmed, monkeypatch):
+def test_the_reader_verifies_every_file_the_manifest_and_the_rules(confirmed, monkeypatch):
     pinned = _load(confirmed, date(2025, 12, 1)).store_sha256
     _load(confirmed, date(2025, 12, 1), expected_store_sha256=pinned)
     with pytest.raises(ValueError, match="pinned"):
@@ -713,6 +956,12 @@ def test_the_reader_verifies_every_file_the_manifest_and_the_code(confirmed, mon
         patch.setattr(sf, "code_hashes", lambda: {name: "0" * 64 for name in sf.CODE_FILES})
         with pytest.raises(ValueError, match="other code"):
             _load(confirmed, date(2025, 12, 1))
+    with monkeypatch.context() as patch:  # an imported rule that now behaves differently
+        patch.setattr(sf, "public_instant", lambda accepted: accepted)
+        sf.rule_fingerprint.cache_clear()
+        with pytest.raises(ValueError, match="behaves differently"):
+            _load(confirmed, date(2025, 12, 1))
+    sf.rule_fingerprint.cache_clear()
     manifest_path = confirmed / "store" / "manifest.json"
     original = manifest_path.read_text()
     manifest = json.loads(original)
@@ -720,19 +969,81 @@ def test_the_reader_verifies_every_file_the_manifest_and_the_code(confirmed, mon
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError):
         _load(confirmed, date(2026, 10, 1))
-    for edit in (lambda m: m["outputs"]["facts/2025q3.parquet"].update(sha256="0" * 64),
-                 lambda m: m.update(quarantined={"1002": dict(reason="x", since="y")}),
-                 lambda m: m["acceptance_check"].update(compared=10_000)):
+    for edit in (lambda m: m["outputs"]["facts/2025q3/b09.parquet"].update(sha256="0" * 64),
+                 lambda m: m.update(quarantined={"1002": dict(reason="x", effective_from_utc="y")}),
+                 lambda m: m["acceptance_check"]["quarters"]["2025q4"].update(compared=10_000)):
         manifest = json.loads(original)
         edit(manifest)
         manifest_path.write_text(json.dumps(manifest))
         with pytest.raises(ValueError, match="store_sha256"):
             _load(confirmed, date(2025, 12, 1), ciks=("1001", "1002"), allow_uncovered=True)
     manifest_path.write_text(original)
-    partition = confirmed / "store" / "facts" / "2025q3.parquet"
+    partition = confirmed / "store" / "facts" / "2025q3" / "b09.parquet"
     partition.write_bytes(partition.read_bytes() + b"\0")
     with pytest.raises(ValueError, match="sha256 differs"):
         _load(confirmed, date(2025, 12, 1))
+
+
+# --- memory: peak resident size of a child process, reset before the work (Arrow memory included) ----------------
+
+CHILD = """
+import json, sys
+from datetime import date
+from pathlib import Path
+from ai_trading.tools import sec_fundamentals as sf
+
+def kilobytes(field):
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split()[1])
+    raise LookupError(field)
+
+mode, root, out = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+sf.rule_fingerprint()
+Path("/proc/self/clear_refs").write_text("5")  # reset this process's peak resident size to its current size
+base = kilobytes("VmRSS")
+if mode == "build":
+    sf.build(root, bound="2025-12-31", first_quarter="2025q3", bucket_rows=2000)
+else:
+    reader = sf.FundamentalsReader(root, ciks=["1000"], tags=["Tag1"], allow_unchecked_acceptance=True)
+    reader.as_of(date(2025, 12, 1), allow_incomplete_history=True)
+out.write_text(json.dumps((kilobytes("VmHWM") - base) / 1024))
+"""
+
+
+def _child_growth_mb(tmp_path, mode, root):
+    out = tmp_path / f"{mode}-{root.name}.json"
+    env = dict(os.environ, PYTHONPATH=str(REPO))
+    subprocess.run([sys.executable, "-c", CHILD, mode, str(root), str(out)], check=True, env=env, cwd=tmp_path,
+                   capture_output=True)
+    return json.loads(out.read_text())
+
+
+def _wide_zip(companies, facts_each):
+    subs = [_sub(f"{1000 + i:010d}-25-000001", str(1000 + i), "10-Q", "2025-08-05 16:05:00.0", "20250805")
+            for i in range(companies)]
+    nums = [_num(f"{1000 + i:010d}-25-000001", f"Tag{j % 50}", "20250630", j % 5, f"{j}.25")
+            for i in range(companies) for j in range(facts_each)]
+    return _zip_bytes(subs, nums)
+
+
+def test_build_memory_is_bounded_by_the_buckets_not_by_num_txt(tmp_path):
+    growth = {}
+    for name, facts_each in (("small", 400), ("large", 4000)):
+        root = _zips(tmp_path / name, q3=_wide_zip(64, facts_each), q4=_zip_bytes([], []))
+        growth[name] = _child_growth_mb(tmp_path, "build", root)
+        metadata = pq.ParquetFile(root / "store" / "facts" / "2025q3" / "b00.parquet").metadata
+        assert max(metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)) <= 2000
+    assert growth["large"] < growth["small"] + 30, growth  # ten times the rows (256,000), not ten times the memory
+
+
+def test_reader_memory_follows_the_facts_read_not_the_store(tmp_path):
+    growth = {}
+    for name, facts_each in (("small", 400), ("large", 4000)):
+        root = _zips(tmp_path / name, q3=_wide_zip(64, facts_each), q4=_zip_bytes([], []))
+        sf.build(root, bound=BOUND, first_quarter=FIRST, bucket_rows=5000)
+        growth[name] = _child_growth_mb(tmp_path, "read", root)
+    assert growth["large"] < growth["small"] + 20, growth
 
 
 # --- audit ----------------------------------------------------------------------------------------------------------
@@ -750,7 +1061,7 @@ def _form_index(entries):
     lines = ["Description:           Master Index of EDGAR Dissemination Feed by Form Type", " ", header, "-" * 140]
     company = header.index("Company Name")
     for cik, form, filed, adsh in entries:
-        lines.append(f"{form:<{company}}{'Synthétic Co':<62}{cik:<12}{filed}  edgar/data/{cik}/{adsh}.txt")
+        lines.append(f"{form:<{company - 1}} {'Synthétic Co':<62}{cik:<12}{filed}  edgar/data/{cik}/{adsh}.txt")
     return ("\n".join(lines) + "\n").encode("latin-1")
 
 
@@ -759,16 +1070,18 @@ def test_the_audit_counts_coverage_sizes_duplicates_units_and_scale(confirmed):
     q3 = [("1001", "10-Q", "2025-08-05", A1), ("1001", "10-Q/A", "2025-08-21", A2), ("1002", "10-Q", "2025-08-08", B1),
           ("1004", "10-Q", "2025-08-09", missing)]
     q4 = [("1001", "10-Q", "2025-11-04", A3), ("1002", "10-Q", "2025-11-06", B2), ("1003", "10-Q", "2025-12-15", C2)]
-    for quarter, entries in (("QTR3", q3), ("QTR4", q4)):
-        _put(confirmed, f"full-index/2025/{quarter}/xbrl.idx", _xbrl_index(entries))
-        _put(confirmed, f"full-index/2025/{quarter}/form.idx",
-             _form_index(entries + [("1005", "10-Q", "2025-09-01", "0000001005-25-000001"),
-                                    ("1006", "4", "2025-09-02", "0000001006-25-000001")]))
-    result = sf.audit(confirmed, shards=2)
+    _put(confirmed, "full-index/2025/QTR3/xbrl.idx", _xbrl_index(q3))
+    _put(confirmed, "full-index/2025/QTR4/xbrl.idx", _xbrl_index(q4))
+    _put(confirmed, "full-index/2025/QTR3/form.idx",  # optional; only this quarter has it
+         _form_index(q3 + [("1005", "10-Q", "2025-09-01", "0000001005-25-000001"),
+                           ("1006", "4", "2025-09-02", "0000001006-25-000001")]))
+    result = sf.audit(confirmed)
     row = result["coverage_by_quarter_and_form"]["2025q3"]["10-Q"]
     assert row == dict(fsds=2, form_index=4, form_index_in_fsds=2, xbrl_index=3, xbrl_index_in_fsds=2)
+    assert "form_index" not in result["coverage_by_quarter_and_form"]["2025q4"]["10-Q"]
     assert "4" not in result["coverage_by_quarter_and_form"]["2025q3"]
-    assert result["coverage_totals"]["fsds_filings"] == 6 and result["coverage_totals"]["fsds_in_no_index"] == 0
+    assert result["coverage_totals"]["fsds_filings"] == 6 and result["coverage_totals"]["fsds_not_in_xbrl_index"] == 0
+    assert result["coverage_totals"]["form_index_quarters"] == ["2025q3"]
     assert result["quarter_sizes"]["2025q4"]["named_undersized_in_scoping_report"] is True
     checks = result["duplicates_and_restatements"]
     assert checks["duplicate_keys_in_filing"] == 1 and checks["duplicate_keys_in_filing_differing"] == 1
@@ -778,7 +1091,7 @@ def test_the_audit_counts_coverage_sizes_duplicates_units_and_scale(confirmed):
     assert json.loads((confirmed / "audit" / "audit.json").read_text())["network_used"] is False
 
 
-def test_the_audit_refuses_an_index_without_its_receipt_or_header(confirmed):
+def test_the_audit_refuses_an_index_without_its_receipt_header_or_end(confirmed):
     (confirmed / "raw" / "full-index" / "2025" / "QTR3").mkdir(parents=True)
     (confirmed / "raw" / "full-index" / "2025" / "QTR3" / "xbrl.idx").write_bytes(_xbrl_index([]))
     with pytest.raises(ValueError, match="receipt"):
@@ -787,16 +1100,22 @@ def test_the_audit_refuses_an_index_without_its_receipt_or_header(confirmed):
         list(sf.parse_index("CIK|Name|Form|Date\n----\n", "xbrl_index", "x"))
     with pytest.raises(ValueError, match="malformed"):
         list(sf.parse_index(_xbrl_index([("1001", "10-Q", "2025/08/05", A1)]).decode(), "xbrl_index", "x"))
-    entries = list(sf.parse_index(_form_index([("1001", "SC 13G/A", "2025-08-05", A1)]).decode("latin-1"),
+    with pytest.raises(ValueError, match="cut short"):
+        list(sf.parse_index(_xbrl_index([("1001", "10-Q", "2025-08-05", A1)]).decode()[:-30], "xbrl_index", "x"))
+    entries = list(sf.parse_index(_form_index([("1001", "SC 13G/A", "2025-08-05", A1),
+                                               ("1002", "N-CSRS/A-LONGER", "2025-08-05", B1)]).decode("latin-1"),
                                   "form_index", "x"))
-    assert entries == [sf.IndexEntry("1001", "SC 13G/A", "2025-08-05", A1)]
+    assert entries == [sf.IndexEntry("1001", "SC 13G/A", "2025-08-05", A1),
+                       sf.IndexEntry("1002", "N-CSRS/A-LONGER", "2025-08-05", B1)]
 
 
 # --- command line ---------------------------------------------------------------------------------------------------
 
 def test_the_command_line_plans_by_default_and_keeps_the_root_outside_checkouts(tmp_path):
     assert sf.main(["--root", str(tmp_path / "root"), "--first-quarter", FIRST]) == 0
-    assert json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["files"] == 6
+    assert json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["files"] == 4
+    assert sf.main(["--root", str(tmp_path / "root"), "--first-quarter", FIRST, "--form-index-quarter", "2025q4"]) == 0
+    assert json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["files"] == 5
     with pytest.raises(ValueError, match="outside every git checkout"):
         sf.main(["--root", str(REPO / "artifacts" / "sec")])
     config = tmp_path / "config.json"
@@ -808,7 +1127,7 @@ def test_the_command_line_plans_by_default_and_keeps_the_root_outside_checkouts(
 
 
 def test_build_through_the_command_line_reads_references_from_the_config(tmp_path, monkeypatch):
-    monkeypatch.setattr(sf, "MIN_ACCEPTANCE_COMPARISONS", 3)
+    monkeypatch.setattr(sf, "MIN_COMPARISONS_PER_QUARTER", 1)
     root = _zips(tmp_path / "root")
     config = tmp_path / "config.json"
     config.write_text(json.dumps(dict(root=str(root), time_references=[str(_reference(tmp_path / "ref", AGREEING))])))
@@ -816,12 +1135,3 @@ def test_build_through_the_command_line_reads_references_from_the_config(tmp_pat
     assert sf.read_manifest(root)[0]["acceptance_check"]["status"] == "confirmed"
     with pytest.raises(ValueError, match="not on disk"):
         sf.main(["--config", str(config), "--first-quarter", FIRST, "audit"])
-
-
-def test_the_store_window_never_reaches_the_bound_day_after(tmp_path):
-    root = _zips(tmp_path / "root")
-    sf.build(root, bound=BOUND, first_quarter=FIRST)
-    subs = pq.read_table(root / "store" / "submissions.parquet").to_pandas()
-    end = sf.bound_end(BOUND)
-    assert (subs.public_utc <= pd.Timestamp(end)).all() and (subs.filed <= date(2025, 12, 31)).all()
-    assert end == _ny(2026, 1, 1).astimezone(UTC) and end - timedelta(seconds=1) < end
