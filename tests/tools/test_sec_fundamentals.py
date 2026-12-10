@@ -1130,6 +1130,7 @@ def test_the_audit_counts_coverage_sizes_duplicates_units_and_scale(confirmed):
     checks = result["duplicates_and_restatements"]
     assert checks["duplicate_keys_in_filing"] == 1 and checks["duplicate_keys_in_filing_differing"] == 1
     assert checks["keys_with_changed_value"] >= 1 and checks["adjacent_period_jumps_over_900x"] == 1
+    assert checks["facts_period_end_over_a_year_after_acceptance"] == 0
     assert result["units"]["USD"] == 12 and result["audit_tag_units_other_than_expected"]["Assets"] == {}
     assert result["excluded_facts"]["facts_dimensional"] == 1
     assert json.loads((confirmed / "audit" / "audit.json").read_text())["network_used"] is False
@@ -1329,3 +1330,56 @@ def test_any_other_row_of_the_wrong_width_still_stops_the_build(tmp_path, monkey
     text = _tsv(sf.NUM_COLUMNS, Q3_NUMS) + _num_line(fields)
     with pytest.raises(ValueError, match="line 13: 1[12] fields"):
         sf.build(_zips(tmp_path / "root", q3=_bad_text_zip("num.txt", text)), bound=BOUND, first_quarter=FIRST)
+
+
+# --- diagnosing one zip ---------------------------------------------------------------------------------------------
+
+def test_a_format_check_can_be_limited_to_named_quarters(tmp_path):
+    root = _zips(tmp_path / "root")
+    with pytest.raises(ValueError, match="format check"):
+        sf.build(root, bound=BOUND, first_quarter=FIRST, only_quarters=["2025q4"])
+    with pytest.raises(ValueError, match="outside the window"):
+        sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True, only_quarters=["2024q4"])
+    assert sf.main(["--root", str(root), "--first-quarter", FIRST, "build", "--format-check", "--only-quarter",
+                    "2025q4"]) == 0
+    manifest = sf.read_manifest(root, allow_format_check=True)[0]
+    assert manifest["quarters_built"] == ["2025q4"] and manifest["quarters_missing"] == ["2025q3"]
+
+
+def test_a_malformed_row_names_its_failing_fields_and_shape_without_identifiers(tmp_path):
+    bad = _num(A1, "SomeCompanySpecificTag", "20250630", 0, "12.5", uom="")
+    with pytest.raises(ValueError) as error:
+        sf.build(_zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + [bad])), bound=BOUND, first_quarter=FIRST)
+    message = str(error.value)
+    assert "line 13: uom malformed" in message and "'value': '99.9'" in message and "'tag_length': 22" in message
+    assert "SomeCompanySpecificTag" not in message and A1 not in message
+
+
+def test_a_fact_with_a_duration_above_999_quarters_is_skipped_and_counted_never_repaired(tmp_path, monkeypatch):
+    monkeypatch.setattr(sf, "MAX_SKIPPED_FACT_SHARE", 1.0)
+    odd = [_num(A1, "Assets", "29230630", 3603, "45491"), _num(A1, "Assets", "29230630", "0003604", "1")]
+    manifest = sf.build(_zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + odd)), bound=BOUND, first_quarter=FIRST)
+    q3 = manifest["counts"]["2025q3"]
+    assert q3["facts_skipped_qtrs_over_999"] == 2 and q3["facts_kept"] == 8
+    assert not (_facts_table(tmp_path / "root", "2025q3").to_pandas().ddate == date(2923, 6, 30)).any()
+
+
+def test_too_many_facts_above_999_quarters_stop_the_build(tmp_path):
+    odd = [_num(A1, "Assets", "29230630", 3603, "45491")]  # 1 in 12 rows, far above the cap
+    with pytest.raises(ValueError, match="qtrs above 999"):
+        sf.build(_zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + odd)), bound=BOUND, first_quarter=FIRST)
+
+
+@pytest.mark.parametrize("qtrs", ["-1", "1.5", "x", "٣٦٠٣"])  # signs, fractions, letters and non-ASCII digits stop it
+def test_a_qtrs_that_is_not_plain_digits_still_stops_the_build(tmp_path, monkeypatch, qtrs):
+    monkeypatch.setattr(sf, "MAX_SKIPPED_FACT_SHARE", 1.0)
+    with pytest.raises(ValueError, match="qtrs malformed"):
+        sf.build(_zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + [_num(A1, "Assets", "20250630", qtrs, "1")])),
+                 bound=BOUND, first_quarter=FIRST)
+
+
+def test_the_audit_counts_facts_whose_period_ends_long_after_their_filing(tmp_path):
+    far = _num(A1, "Assets", "29230630", 0, "45491")  # kept (a valid date), but reported
+    root = _zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + [far]))
+    sf.build(root, bound=BOUND, first_quarter=FIRST)
+    assert sf.audit(root)["duplicates_and_restatements"]["facts_period_end_over_a_year_after_acceptance"] == 1

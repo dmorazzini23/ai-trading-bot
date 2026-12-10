@@ -39,7 +39,10 @@ checkout, holds everything; the private config file may name ``root`` and ``time
   hold exactly that many fields (``tag.txt`` and ``pre.txt`` are not read past their header). One exception, seen in
   real files: a ``num.txt`` row whose ``segments`` value is quoted and holds tabs (``rejoin_quoted_segments``) is
   dimensional, so it is dropped and counted (``num_rows_quoted_segments_with_tabs``); more than
-  ``MAX_QUOTED_TAB_SHARE`` of a zip's rows stops the build. Anything else stops the build, naming the file and line.
+  ``MAX_QUOTED_TAB_SHARE`` of a zip's rows stops the build. A second exception: a fact whose ``qtrs`` is all digits
+  but above 999 is skipped and counted (``facts_skipped_qtrs_over_999``, capped by ``MAX_SKIPPED_FACT_SHARE``), never
+  repaired. Anything else stops the build, naming the file, the line and the row's shape (``row_shape``, which holds
+  no identifier); ``--only-quarter`` limits a format check to named quarters to diagnose one zip cheaply.
 * ``audit`` (no network): coverage of the stored filings against ``xbrl.idx`` (and ``form.idx`` where on disk) by
   quarter and form, the size and filing counts of every quarter against its neighbours (the 2025q2 and 2025q4 files
   the scoping report calls undersized are named), duplicate facts within a filing, restatements across filings, and
@@ -234,6 +237,10 @@ ACCEPTED_SLACK_SECONDS = 60
 # A num.txt row with more fields than the header is skipped only when it is a dimensional row whose quoted segments
 # value holds tabs (``rejoin_quoted_segments``); more than this share of a zip's rows stops the build.
 MAX_QUOTED_TAB_SHARE = 0.0001
+# A kept fact whose qtrs is all digits but longer than three (a duration above 999 quarters, about 250 years: no real
+# period) is a data error in that one fact: it is skipped and counted (``facts_skipped_qtrs_over_999``), never
+# repaired; more than this share of a zip's rows stops the build. A qtrs that is not all digits still stops it.
+MAX_SKIPPED_FACT_SHARE = 0.0001
 FACT_BUCKETS = 16
 DEFAULT_BUCKET_ROWS = 20_000
 WARM_UP_MONTHS = 15
@@ -1002,6 +1009,19 @@ def bucket_name(quarter: str, bucket: int) -> str:
     return f"{FACTS_DIR}/{quarter}/b{bucket:02d}.parquet"
 
 
+def row_shape(row: list[str], index: dict[str, int]) -> dict[str, Any]:
+    """A ``num.txt`` row described without identifying anyone, for error messages: the field count, the value with
+    every digit written as 9, the period end, duration and unit, the version's kind (an accession or its taxonomy
+    prefix), the tag's length, and whether ``segments`` and ``coreg`` are empty."""
+    def field(name: str) -> str:
+        return row[index[name]] if index[name] < len(row) else "<missing>"
+    version = field("version")
+    return dict(fields=len(row), value=re.sub(r"\d", "9", field("value"))[:24], qtrs=field("qtrs")[:8],
+                ddate=field("ddate")[:10], uom=field("uom")[:16],
+                version="accession" if ACCESSION.fullmatch(version) else version.split("/")[0][:16],
+                tag_length=len(field("tag")), segments_empty=not field("segments"), coreg_empty=not field("coreg"))
+
+
 def rejoin_quoted_segments(row: list[str], segments: int, width: int) -> list[str] | None:
     """The row with its ``segments`` value rejoined, when the field count is off only because that value is quoted and
     holds tabs: the field at the ``segments`` position starts with a double quote, the first later field that ends with
@@ -1038,7 +1058,8 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             if len(row) != width:
                 rejoined = rejoin_quoted_segments(row, i_segments, width)
                 if rejoined is None:
-                    raise ValueError(f"{label}/num.txt line {line}: {len(row)} fields, the header has {width}")
+                    raise ValueError(f"{label}/num.txt line {line}: {len(row)} fields, the header has {width}; shape "
+                                     f"{row_shape(row, index)}")
                 counts["num_rows_quoted_segments_with_tabs"] += 1
                 row = rejoined
             counts["num_rows"] += 1
@@ -1061,9 +1082,14 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
                 counts["facts_value_empty"] += 1
                 continue
             tag, version, uom, qtrs, ddate = row[i_tag], row[i_version], row[i_uom], row[i_qtrs], row[i_ddate]
-            if not VALUE_TEXT.fullmatch(value) or not QTRS_TEXT.fullmatch(qtrs) or not tag or not version or not uom:
-                raise ValueError(f"{label}/num.txt line {line}: value {value!r}, qtrs {qtrs!r}, tag, version or unit "
-                                 "is malformed")
+            if len(qtrs) > 3 and qtrs.isascii() and qtrs.isdigit():
+                counts["facts_skipped_qtrs_over_999"] += 1
+                continue
+            failed = [name for name, ok in (("value", VALUE_TEXT.fullmatch(value)), ("qtrs", QTRS_TEXT.fullmatch(qtrs)),
+                                            ("tag", tag), ("version", version), ("uom", uom)) if not ok]
+            if failed:
+                raise ValueError(f"{label}/num.txt line {line}: {', '.join(failed)} malformed; shape "
+                                 f"{row_shape(row, index)}")
             taxonomy = _taxonomy(version, adsh, taxonomies, counts, f"{label}/num.txt line {line}")
             day = days.get(ddate)
             if day is None:
@@ -1084,6 +1110,10 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
     if quoted > MAX_QUOTED_TAB_SHARE * counts["num_rows"]:
         raise ValueError(f"{label}/num.txt: {quoted} of {counts['num_rows']} rows hold a quoted segments value with tabs, "
                          f"more than {MAX_QUOTED_TAB_SHARE:.2%}; the layout is not the one this build reads")
+    skipped = counts["facts_skipped_qtrs_over_999"]
+    if skipped > MAX_SKIPPED_FACT_SHARE * counts["num_rows"]:
+        raise ValueError(f"{label}/num.txt: {skipped} of {counts['num_rows']} rows have a qtrs above 999, more than "
+                         f"{MAX_SKIPPED_FACT_SHARE:.2%}; that is not a stray data error")
     for partial, target in zip(partials, targets):
         os.replace(partial, target)
     counts["facts_kept"] += sum(written.values())
@@ -1267,11 +1297,12 @@ def _differs(first: Listing, second: Listing) -> list[str]:
 
 def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = DEFAULT_FIRST_QUARTER,
           time_references: list[Path] | None = None, accept_changed_sources: bool = False, format_check: bool = False,
-          bucket_rows: int = DEFAULT_BUCKET_ROWS) -> dict[str, Any]:
+          only_quarters: Iterable[str] = (), bucket_rows: int = DEFAULT_BUCKET_ROWS) -> dict[str, Any]:
     """Build ``store/`` from the planned zips on disk; no network. Holds the store lock and the raw store's fetch lock.
     Every quarter of the window must be on disk with its receipt unless ``format_check`` (the store is then marked
-    and never read by a trial). A zip whose hash differs from the one the last build read stops the build before
-    anything is written, unless ``accept_changed_sources`` (recorded)."""
+    and never read by a trial); a format check may also be limited to ``only_quarters``, to diagnose one zip cheaply. A
+    zip whose hash differs from the one the last build read stops the build before anything is written, unless
+    ``accept_changed_sources`` (recorded)."""
     bound = check_upper_bound(bound, first_quarter)
     if bucket_rows < 1:
         raise ValueError("bucket_rows must be positive")
@@ -1282,7 +1313,12 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
     end = bound_end(bound)
     with _lock(root / LOCK_FILE, "build or audit"), _lock(raw / FETCH_LOCK, "fetch or build"):
         receipts = read_receipts(raw / RECEIVED_FILE)
-        present = [q for q in quarters if (raw / "fsds" / f"{q}.zip").is_file()]
+        only = {str(q) for q in only_quarters}
+        if only and not format_check:
+            raise ValueError("only_quarters is for a format check: build with --format-check")
+        if sorted(only - set(quarters)):
+            raise ValueError(f"only_quarters outside the window: {sorted(only - set(quarters))}")
+        present = [q for q in quarters if (raw / "fsds" / f"{q}.zip").is_file() and (not only or q in only)]
         missing = [q for q in quarters if q not in present]
         if missing and not format_check:
             raise ValueError(f"{len(missing)} quarter zip(s) of the window are not on disk (e.g. {missing[0]}); run fetch "
@@ -1782,6 +1818,8 @@ def audit(root: Path) -> dict[str, Any]:
         tag_units: dict[str, Counter[str]] = {tag: Counter() for tag in AUDIT_TAGS}
         examples: dict[str, list[Any]] = {"restated_by_about_1000x": [], "adjacent_period_jumps_over_900x": []}
         accepted = submissions[["adsh", "accepted_utc"]]
+        accepted_days = pa.table(dict(adsh=pa.array(submissions.adsh, pa.string()), accepted_day=pc.cast(
+            pa.array(submissions.accepted_utc, TIMESTAMP), pa.date32())))
         for bucket in range(FACT_BUCKETS):
             core = []
             for quarter in quarters:
@@ -1793,6 +1831,10 @@ def audit(root: Path) -> dict[str, Any]:
                     pc.greater(grouped.column("value_count_distinct"), 1)).as_py() or 0
                 for row in table.group_by(["uom"]).aggregate([("uom", "count")]).to_pylist():
                     units[str(row["uom"])] += int(row["uom_count"])
+                dated = table.select(["adsh", "ddate"]).join(accepted_days, "adsh", join_type="inner")
+                ends = pc.cast(dated.column("ddate"), pa.int32())  # days since 1970: no year range limit
+                limit = pc.add(pc.cast(dated.column("accepted_day"), pa.int32()), 366)
+                counts["facts_period_end_over_a_year_after_acceptance"] += pc.sum(pc.greater(ends, limit)).as_py() or 0
                 selected = table.filter(pc.field("tag").isin(list(AUDIT_TAGS)))
                 for row in selected.group_by(["tag", "uom"]).aggregate([("uom", "count")]).to_pylist():
                     tag_units[str(row["tag"])][str(row["uom"])] += int(row["uom_count"])
@@ -1850,6 +1892,8 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
                           help="accept zips that differ from the last build's (recorded)")
     building.add_argument("--format-check", action="store_true",
                           help="build the quarters on disk only; the store is marked and never read by a trial")
+    building.add_argument("--only-quarter", action="append", default=[],
+                          help="with --format-check: build only this quarter (repeat)")
     modes.add_parser("audit", allow_abbrev=False, help="coverage, sizes, duplicates, units and scale")
     lifting = modes.add_parser("lift-quarantine", allow_abbrev=False, help="lift a company's quarantine (recorded)")
     lifting.add_argument("--cik", required=True)
@@ -1876,7 +1920,8 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
         references = args.time_reference if args.time_reference is not None else [
             Path(p) for p in config.get("time_references", [])]
         manifest = build(root, bound=args.upper_bound, first_quarter=args.first_quarter, time_references=references,
-                         accept_changed_sources=args.accept_changed_sources, format_check=args.format_check)
+                         accept_changed_sources=args.accept_changed_sources, format_check=args.format_check,
+                         only_quarters=args.only_quarter)
         LOGGER.info("SEC_FUNDAMENTALS_BUILT", extra=dict(companies=manifest["companies"],
                                                          acceptance=manifest["acceptance_check"]["status"],
                                                          format_check=manifest["format_check"],
