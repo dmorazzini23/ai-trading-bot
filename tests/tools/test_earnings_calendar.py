@@ -84,6 +84,8 @@ def _rows(tmp_path):
 
 
 def _load(tmp_path, as_of, ciks=frozenset({"1001"}), **options):
+    """The reader; most fixtures carry no header, so unconfirmed times are allowed unless a test says otherwise."""
+    options.setdefault("allow_unconfirmed_times", True)
     return cal.load_calendar(as_of, root=tmp_path / "calendar", ciks=set(ciks), **options)
 
 
@@ -167,11 +169,38 @@ def test_the_bound_day_keeps_a_new_york_evening_filing_only_while_its_utc_date_i
     ("20160503060000", "other"),  # a header one hour earlier than the JSON time
     ("20160504080000", "other"),  # a header that would move the row a day
 ])
-def test_any_header_that_disagrees_with_its_json_time_stops_the_parse_naming_the_company(tmp_path, stamp, clock):
+def test_a_company_whose_header_disagrees_is_quarantined_and_the_rest_is_built(tmp_path, caplog, stamp, clock):
     store = _store(tmp_path / "store", headers={"0000000001-16-000001": stamp})
-    with pytest.raises(ValueError, match=f"CIK 1001: the header of 0000000001-16-000001 .*{clock}"):
+    other = _store(tmp_path / "other", cik="0000002002", main_rows=MAIN_ROWS[1:3], page_rows=[])
+    with caplog.at_level(logging.WARNING):
+        manifest = _parse(tmp_path, [store, other])
+    assert "EARNINGS_CALENDAR_QUARANTINED" in caplog.text
+    entry = manifest["quarantined"]["1001"]
+    assert entry["headers_disagreeing"] == 1 and clock in entry["reason"] and "0000000001-16-000001" in entry["reason"]
+    assert manifest["companies"]["1001"]["status"] == "quarantined"
+    assert manifest["counts"]["rows_withheld_quarantine"] == 6
+    assert set(_rows(tmp_path).cik) == {"2002"}  # every other company is built
+    with pytest.raises(ValueError, match=r"1 are quarantined .*'1001'"):
+        _load(tmp_path, date(2018, 1, 2), {"1001", "2002"})
+    read = _load(tmp_path, date(2018, 1, 2), {"1001", "2002"}, allow_uncovered=True)
+    assert dict(zip(read.coverage.cik, read.coverage.status)) == {"1001": "quarantined", "2002": "parsed"}
+    assert set(read.rows.cik) == {"2002"}
+
+
+def test_a_quarantine_cannot_be_lifted_by_deleting_the_header_or_the_company(tmp_path):
+    store = _store(tmp_path / "store", headers={"0000000001-16-000001": "20160503080000"})
+    first = _parse(tmp_path, [store])["quarantined"]["1001"]
+    header = store / "headers" / "0000000001-16-000001.hdr.sgml"
+    header.unlink()
+    with pytest.raises(ValueError, match="1 raw file"):
         _parse(tmp_path, [store])
-    assert not (tmp_path / "calendar" / "calendar" / "calendar.csv").exists()
+    manifest = _parse(tmp_path, [store], allow_removal=True)
+    assert manifest["quarantined"]["1001"]["carried_from_earlier_parse"] is True
+    assert manifest["quarantined"]["1001"]["since"] == first["since"] and _rows(tmp_path).empty
+    for path in (store / "submissions").iterdir():
+        path.unlink()
+    manifest = _parse(tmp_path, [store], allow_removal=True)
+    assert "1001" in manifest["quarantined"] and manifest["companies"]["1001"]["status"] == "quarantined"
 
 
 def test_a_needed_page_absent_from_disk_stops_the_parse(tmp_path):
@@ -291,7 +320,7 @@ def test_the_reader_reports_coverage_and_refuses_an_uncovered_company_unless_ask
     read = _load(tmp_path, date(2018, 1, 2), {"1001", "2002"})
     assert set(read.rows.cik) == {"1001"} and list(read.coverage.status) == ["parsed", "parsed"]
     assert list(read.coverage.time_reading) == ["none", "no_rows"]
-    with pytest.raises(ValueError, match=r"1 requested company\(ies\) were never parsed .*'4004'.* and 1 had no SEC"):
+    with pytest.raises(ValueError, match=r"1 requested company\(ies\) were never parsed .*'4004'.*, 1 had no SEC"):
         _load(tmp_path, date(2018, 1, 2), {"1001", "3003", "4004"})
     listed = _load(tmp_path, date(2018, 1, 2), {"1001", "3003", "4004"}, allow_uncovered=True)
     assert dict(zip(listed.coverage.cik, listed.coverage.status)) == {
@@ -447,7 +476,8 @@ class FakeSec:
 
     def __call__(self, url, headers):
         self.requests.append((url, dict(headers), self.clock.now))
-        return self.replies.get(url, [fetch.Reply(404, b"")])[0]
+        queue = self.replies.get(url, [fetch.Reply(404, b"")])
+        return queue.pop(0) if len(queue) > 1 else queue[0]
 
 
 def _fetcher(replies, **options):
@@ -648,3 +678,81 @@ def test_the_command_line_takes_its_paths_from_a_private_config_and_defaults_to_
     config.write_text(json.dumps(dict(root=str(tmp_path / "calendar"), vendor_key="x")))
     with pytest.raises(ValueError, match="only the keys"):
         cal.main(["--config", str(config)], transport=refuse)
+
+
+# --- review re-check -------------------------------------------------------------------------------------------------
+
+def test_a_new_company_whose_sampled_headers_are_missing_is_an_incomplete_fetch_and_unconfirmed(tmp_path):
+    replies = {url: reply for url, reply in _replies().items() if "/Archives/" not in url}  # every header 404s
+    code, sec = _main_fetch(tmp_path, replies)
+    assert code == 1 and sum("/Archives/" in url for url, _, _ in sec.requests) == 3
+    code, _ = _main_fetch(tmp_path, replies)  # resumed: the headers are known 404s, still incomplete
+    assert code == 1
+    cal.parse(tmp_path / "calendar", stores=[], bound=BOUND)
+    with pytest.raises(ValueError, match="no header confirmed"):
+        _load(tmp_path, date(2018, 1, 2), {"4004"}, allow_unconfirmed_times=False)
+    read = _load(tmp_path, date(2018, 1, 2), {"4004"})
+    assert list(read.coverage.time_reading) == ["none"] and len(read.rows) == 6
+
+
+def test_a_calendar_without_its_manifest_or_sources_is_rebuilt_only_when_asked(tmp_path):
+    store = _store(tmp_path / "store")
+    _parse(tmp_path, [store])
+    for name in ("manifest.json", "sources.csv"):
+        saved = (tmp_path / "calendar" / "calendar" / name).read_bytes()
+        (tmp_path / "calendar" / "calendar" / name).unlink()
+        with pytest.raises(ValueError, match="--rebuild"):
+            _parse(tmp_path, [store])
+        assert _parse(tmp_path, [store], rebuild=True)["rebuilt_without_history"] is True
+        (tmp_path / "calendar" / "calendar" / name).write_bytes(saved)
+    assert _parse(tmp_path, [store])["rebuilt_without_history"] is False
+
+
+def test_header_copies_across_stores_are_compared_by_instant_not_bytes(tmp_path):
+    first = _store(tmp_path / "a", headers={"0000000001-16-000002": "20160505163000"})
+    second = _store(tmp_path / "b", cik="0000002002", main_rows=MAIN_ROWS[1:2], page_rows=[])
+    (second / "headers").mkdir()
+    reformatted = _header("0000000001-16-000002", "20160505163000").replace("\n", "\r\n")
+    (second / "headers" / "0000000001-16-000002.hdr.sgml").write_text(reformatted)
+    manifest = _parse(tmp_path, [first, second])
+    assert manifest["counts"]["header_copies_differing_bytes"] == 1 and not manifest["quarantined"]
+    (second / "headers" / "0000000001-16-000002.hdr.sgml").write_text(_header("0000000001-16-000002", "20160505163100"))
+    with pytest.raises(ValueError, match="give different acceptance times"):
+        cal.parse(tmp_path / "other", stores=[first, second], bound=BOUND)
+
+
+def test_the_calendar_fetch_retries_sec_throttling_and_server_errors(tmp_path):
+    replies = _replies()
+    main = fetch.submissions_url("4004")
+    replies[main] = [fetch.Reply(429, b"", retry_after=30.0), fetch.Reply(503, b"")] + replies[main]
+    fetcher, sec = _fetcher(replies, backoff=2.0)
+    summary = cal.fetch_missing(["4004"], tmp_path / "calendar" / "raw", fetcher, BOUND)
+    asked = [(url, t) for url, _, t in sec.requests if url == main]
+    assert len(asked) == 3 and asked[1][1] - asked[0][1] >= 30.0 and asked[2][1] - asked[1][1] >= 4.0
+    assert (summary["status_429"], summary["status_503"], summary["submissions_fetched"]) == (1, 1, 1)
+    assert not cal.fetch_incomplete(summary)
+
+
+def test_a_reparse_of_the_same_inputs_keeps_the_calendar_hash(tmp_path):
+    store = _store(tmp_path / "store", headers={"0000000001-16-000002": "20160505163000"})
+    first = _parse(tmp_path, [store])
+    second = _parse(tmp_path, [store])
+    assert second["outputs"]["calendar.csv"]["sha256"] == first["outputs"]["calendar.csv"]["sha256"]
+    assert second["outputs"]["sources.csv"]["sha256"] == first["outputs"]["sources.csv"]["sha256"]
+
+
+def test_an_edit_to_any_pinned_code_file_blocks_reading_until_reparse(tmp_path, monkeypatch):
+    _parse(tmp_path, [_store(tmp_path / "store")])
+    copy = tmp_path / "code"
+    (copy / "config").mkdir(parents=True)
+    (copy / "config" / "research_reset.json").write_bytes((REPO / "config" / "research_reset.json").read_bytes())
+    for name in cal.CODE_FILES:
+        target = copy / "ai_trading" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((REPO / "ai_trading" / name).read_bytes())
+    monkeypatch.setattr(cal, "REPOSITORY_ROOT", copy)
+    _load(tmp_path, date(2017, 1, 3))  # identical code: readable
+    with (copy / "ai_trading" / "utils" / "market_calendar.py").open("a") as stream:
+        stream.write("\n# an edit\n")
+    with pytest.raises(ValueError, match=r"built by other code \(utils/market_calendar.py differ\); rerun parse"):
+        _load(tmp_path, date(2017, 1, 3))

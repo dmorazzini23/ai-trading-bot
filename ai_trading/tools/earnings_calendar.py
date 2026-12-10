@@ -42,7 +42,10 @@ repository, names the calendar root, the securities master, the earlier raw stor
   never runs beside a fetch. A company's files come from the first store that holds its main file; a company held by
   several stores is parsed from each and the rows must agree. It stops when a raw file changed since the last parse,
   when a file or company read last time is gone (unless ``--allow-removal``, recorded), when a fetched extract differs
-  from its receipt or was cut at an earlier bound, and when any compared header disagrees with its JSON time.
+  from its receipt or was cut at an earlier bound, and when ``calendar.csv`` sits without the manifest or sources its
+  checks compare with (unless ``--rebuild``, recorded). A company with a compared header that disagrees with its JSON
+  time is quarantined (rows withheld, reason in the manifest and the log, kept on every later parse); the parse
+  finishes for every other company.
 * ``audit`` (no network): coverage counts against the securities master, and a row-by-row comparison with earlier
   parses after checking their recorded hashes, into ``<root>/audit/audit.json``.
 
@@ -53,7 +56,7 @@ Rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   The bound must precede ``HOLDOUT_YEAR_START`` and the research holdout of ``config/research_reset.json``.
 * Acceptance instant: the submissions file's ``acceptanceDateTime`` read as UTC. Wherever the filing's own header is on
   disk in any store, its ``ACCEPTANCE-DATETIME`` (New York wall time) must give the same instant; any other result,
-  including a JSON clock that reads New York time, stops the parse naming the company. Each row says whether its
+  including a JSON clock that reads New York time, quarantines the company. Each row says whether its
   company's reading was confirmed by a header for all of its rows, for a sample, or for none (``time_reading``).
 * Public instant (``public_at_utc``): the acceptance, except that a filing accepted at or after 17:30:00 New York time
   (stamps are truncated to the second, so 17:30:00 may be later than 17:30) or on a day that is not a federal business
@@ -66,7 +69,10 @@ Rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   intraday release as unknown until the next open.
 * Point in time: ``load_calendar`` reads the stored file once, checks it against the manifest (and the caller's pinned
   hashes), refuses a manifest whose bound, definition, parser version or code differs from the running code, and
-  returns only rows whose public instant is at or before the "as of" instant. A plain date as of means midnight New
+  returns only rows whose public instant is at or before the "as of" instant. Pin ``calendar_sha256`` (a re-parse of
+  the same inputs keeps it), not the manifest's hash. Any edit to a file in ``CODE_FILES`` (``market_calendar.py``
+  included) blocks reading until ``parse`` is rerun, which needs every raw store still on disk: keep them. A plain
+  date as of means midnight New
   York at the start of that day, so a release at 07:00 that day is not included: pass a timezone-aware datetime for an
   intraday cut.
 """
@@ -105,7 +111,7 @@ from ai_trading.tools.research_feasibility import HOLDOUT_YEAR_START, NEW_YORK
 LOGGER = get_logger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 PARSER_VERSION = "earnings_calendar_v2"
-MANIFEST_SCHEMA = "earnings_calendar_manifest_v2"
+MANIFEST_SCHEMA = "earnings_calendar_manifest_v3"
 FORMS = ("8-K",)
 ITEMS = ("2.02",)
 ITEM_202_START = "2004-08-23"  # Form 8-K Item 2.02 took effect on August 23, 2004
@@ -125,13 +131,14 @@ CALENDAR_LIBRARY = "pandas_market_calendars"
 PAGE_FILING_DATE_SLACK_DAYS = 7
 RAW_DIR, PLAN_DIR, CALENDAR_DIR, AUDIT_DIR = "raw", "plan", "calendar", "audit"
 CALENDAR_FILE, SOURCES_FILE, MANIFEST_FILE = "calendar.csv", "sources.csv", "manifest.json"
+PARSE_STAMP_PLACEHOLDER = "this parse"
 RECEIVED_FILE, MISSING_FILE, LOCK_FILE, FETCH_LOCK = "received.jsonl", "missing_ciks.txt", "calendar.lock", "fetch.lock"
 CALENDAR_COLUMNS = ["cik", "accession", "form", "items", "period_of_report", "accepted_at_utc", "public_at_utc",
                     "first_tradable_session", "header_check", "time_reading", "source_store", "source_file",
                     "source_sha256", "header_sha256", "parser_version"]
 SOURCE_COLUMNS = ["store", "file", "sha256", "bytes"]
 TIME_READINGS = ("all", "sampled", "none")  # how many of a company's rows a header confirmed
-COVERAGE_STATUSES = ("parsed", "not_found_at_fetch", "not_covered")
+COVERAGE_STATUSES = ("parsed", "quarantined", "not_found_at_fetch", "not_covered")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 STAMP = "%Y-%m-%dT%H:%M:%S+00:00"
 CONFIG_KEYS = {"root", "master", "source_stores", "reference_parses"}
@@ -576,10 +583,11 @@ def fetch_missing(ciks: list[str], raw_dir: Path, fetcher: fetch_tool.Fetcher, b
 
 
 def fetch_incomplete(summary: dict[str, int]) -> bool:
-    """True when a fetch left a company incomplete: a body recorded invalid, or an overflow page not found now or on
-    an earlier run (the parse would refuse that company)."""
-    return bool(summary.get("invalid_recorded") or summary.get("overflow_pages_not_found")
-                or summary.get("overflow_pages_known_not_found"))
+    """True when a fetch left a company incomplete: a body recorded invalid, or an overflow page or a sampled header
+    not found now or on an earlier run (the parse would refuse the company, or its times would go unconfirmed)."""
+    return any(summary.get(key) for key in ("invalid_recorded", "overflow_pages_not_found",
+                                            "overflow_pages_known_not_found", "headers_not_found",
+                                            "headers_known_not_found"))
 
 
 def fetch_list(root: Path, cik_file: Path, stores: list[Path]) -> list[str]:
@@ -650,8 +658,14 @@ def parse_company(store: RawStore, cik: str, settings: edgar.EdgarSettings, coun
     return result
 
 
-def header_index(stores: list[RawStore]) -> dict[str, Path]:
-    """Every header file on disk by accession; a header held by two stores must be the same file."""
+def _header_instant(path: Path, accession: str) -> datetime:
+    return edgar.new_york_instant(edgar.header_acceptance(path.read_bytes().decode("utf-8", errors="replace"), accession))
+
+
+def header_index(stores: list[RawStore], counts: Counter[str]) -> dict[str, Path]:
+    """Every header file on disk by accession, the first store's copy. A copy in a later store must give the same
+    acceptance instant; a copy that differs only in its bytes (the SEC reformatted the file) is counted
+    (``header_copies_differing_bytes``)."""
     found: dict[str, Path] = {}
     for store in stores:
         if store.headers is None:
@@ -662,17 +676,21 @@ def header_index(stores: list[RawStore]) -> dict[str, Path]:
                 raise ValueError(f"unexpected entry in {store.headers}: {entry.name}")
             path = Path(entry.path)
             if accession in found and digest(found[accession]) != digest(path):
-                raise ValueError(f"header of {accession} differs between {found[accession]} and {path}")
+                if _header_instant(found[accession], accession) != _header_instant(path, accession):
+                    raise ValueError(f"header copies of {accession} give different acceptance times: "
+                                     f"{found[accession]} and {path}")
+                counts["header_copies_differing_bytes"] += 1
             found.setdefault(accession, path)
     return found
 
 
 def check_times(frame: pd.DataFrame, headers: dict[str, Path], classes: Counter[str],
-                sources: list[tuple[str, str, str, int]]) -> pd.DataFrame:
-    """Each row's JSON time (UTC) against its filing header where one is on disk. Any compared header that does not give
-    the same instant (a JSON clock reading New York time, or any other gap) stops the parse, naming the company: its
-    rows without a header would otherwise inherit an unchecked reading. Adds ``accepted``, ``header_check``,
-    ``header_sha256`` and the company's ``time_reading``."""
+                sources: list[tuple[str, str, str, int]], disagreements: dict[str, list[str]]) -> pd.DataFrame:
+    """Each row's JSON time (UTC) against its filing header where one is on disk. A compared header that does not give
+    the same instant (a JSON clock reading New York time, or any other gap) is recorded in ``disagreements`` under the
+    company, which the parse then quarantines whole: its rows without a header would otherwise inherit an unchecked
+    reading. Every header read is hash-tracked. Adds ``accepted``, ``header_check``, ``header_sha256`` and the company's
+    ``time_reading``."""
     accepted, check, header_sha = [], [], []
     for cik, accession, text in zip(frame.cik, frame.accession, frame.accepted_at):
         json_instant = datetime.strptime(text, STAMP).replace(tzinfo=UTC)
@@ -686,12 +704,15 @@ def check_times(frame: pd.DataFrame, headers: dict[str, Path], classes: Counter[
         wall = edgar.header_acceptance(data.decode("utf-8", errors="replace"), accession)
         clock = edgar.json_clock_class(text[:19] + "Z", wall)
         classes[clock] += 1
-        if clock != "json_reads_utc" or edgar.new_york_instant(wall) != json_instant:
-            raise ValueError(f"CIK {cik}: the header of {accession} gives {wall.isoformat()} New York time, which is not "
-                             f"the JSON time {text} read as UTC ({clock}); this company's JSON times cannot be trusted")
         sources.append((str(path.parent.parent), path.name, sha, len(data)))
-        check.append("agrees")
         header_sha.append(sha)
+        if clock != "json_reads_utc" or edgar.new_york_instant(wall) != json_instant:
+            disagreements.setdefault(str(cik), []).append(
+                f"the header of {accession} gives {wall.isoformat()} New York time, which is not the JSON time {text} "
+                f"read as UTC ({clock})")
+            check.append("disagrees")
+            continue
+        check.append("agrees")
     result = frame.assign(accepted=accepted, header_check=check, header_sha256=header_sha)
     confirmed = result.groupby("cik").header_check.agg(lambda c: (c == "agrees").sum() / len(c))
     readings = {cik: "all" if share == 1 else "sampled" if share > 0 else "none" for cik, share in confirmed.items()}
@@ -733,14 +754,28 @@ def check_against_previous(directory: Path, source_frame: pd.DataFrame, parsed: 
     return dict(ciks=gone_ciks, files=[f"{s}/{f}" for s, f in gone_files])
 
 
-def parse(root: Path, *, stores: list[Path], bound: str, allow_removal: bool = False) -> dict[str, Any]:
+def parse(root: Path, *, stores: list[Path], bound: str, allow_removal: bool = False,
+          rebuild: bool = False) -> dict[str, Any]:
     """Build ``calendar/calendar.csv``, ``sources.csv`` and ``manifest.json`` from every raw store; no network. Holds
-    the calendar lock and the calendar's raw store's fetch lock throughout."""
+    the calendar lock and the calendar's raw store's fetch lock throughout.
+
+    A company with any compared header that disagrees with its JSON time is quarantined: parsed, its files tracked, its
+    rows withheld, the reason recorded in the manifest and logged; the parse finishes for every other company. A
+    quarantine is kept on every later parse (deleting the header or the company's files is caught by the removal check).
+    A calendar directory that holds ``calendar.csv`` without its manifest or sources (the history the change and removal
+    checks read) is refused unless ``rebuild``, which is recorded."""
     bound = check_upper_bound(bound)
     settings = edgar_settings(bound)
     root = trial.outside_every_checkout(root)
     out = root / CALENDAR_DIR
     with calendar_lock(root), _exclusive(root / RAW_DIR / FETCH_LOCK, "fetch or parse"):
+        history = [(out / name).is_file() for name in (MANIFEST_FILE, SOURCES_FILE)]
+        without_history = (out / CALENDAR_FILE).is_file() and not all(history)
+        if without_history and not rebuild:
+            raise ValueError(f"{out} holds {CALENDAR_FILE} without its {MANIFEST_FILE} or {SOURCES_FILE}, so the change "
+                             "and removal checks have nothing to compare with; restore them, or rebuild with --rebuild, "
+                             "which is recorded")
+        _, previous_manifest = _previous(out)
         opened = open_stores(root, stores)
         counts: Counter[str] = Counter()
         sources: list[tuple[str, str, str, int]] = []
@@ -767,7 +802,25 @@ def parse(root: Path, *, stores: list[Path], bound: str, allow_removal: bool = F
                              "under its CIKs")
         counts["co_registrant_accessions"] = int((filings.groupby("accession").cik.nunique() > 1).sum())
         classes: Counter[str] = Counter()
-        filings = check_times(filings, header_index(opened), classes, sources)
+        disagreements: dict[str, list[str]] = {}
+        filings = check_times(filings, header_index(opened, counts), classes, sources, disagreements)
+        quarantined = {cik: dict(reason=reasons[0], headers_disagreeing=len(reasons), since=PARSE_STAMP_PLACEHOLDER)
+                       for cik, reasons in sorted(disagreements.items(), key=lambda item: int(item[0]))}
+        for cik, entry in (previous_manifest.get("quarantined") or {}).items():
+            if cik in quarantined:
+                quarantined[cik]["since"] = entry["since"]
+            else:  # sticky: the evidence may since have been deleted, but the quarantine is not lifted
+                quarantined[cik] = dict(entry, carried_from_earlier_parse=True)
+        built = datetime.now(UTC).strftime(STAMP)
+        for entry in quarantined.values():
+            if entry["since"] == PARSE_STAMP_PLACEHOLDER:
+                entry["since"] = built
+        if quarantined:
+            LOGGER.warning("EARNINGS_CALENDAR_QUARANTINED", extra=dict(
+                companies=len(quarantined), ciks=",".join(sorted(quarantined, key=int)[:20])))
+        withheld = filings.cik.isin(set(quarantined))
+        counts["rows_withheld_quarantine"] = int(withheld.sum())
+        filings = filings[~withheld]
         public = [public_instant(s) for s in filings.accepted]
         counts["public_later_than_acceptance"] = sum(p != s for p, s in zip(public, filings.accepted))
         first = min((p.astimezone(NEW_YORK).date() for p in public), default=date.fromisoformat(bound))
@@ -784,23 +837,28 @@ def parse(root: Path, *, stores: list[Path], bound: str, allow_removal: bool = F
         calendar = calendar.assign(order=calendar.cik.map(int)).sort_values(
             ["order", "accepted_at_utc", "accession"], kind="stable")[CALENDAR_COLUMNS].reset_index(drop=True)
         source_frame = pd.DataFrame(sorted(set(sources)), columns=SOURCE_COLUMNS)
-        parsed = sorted(owner, key=int)
+        parsed = sorted(set(owner) | set(quarantined), key=int)
         removed = check_against_previous(out, source_frame, parsed, bound, allow_removal=allow_removal)
         out.mkdir(parents=True, exist_ok=True)
         _write_csv(out / CALENDAR_FILE, calendar)
         _write_csv(out / SOURCES_FILE, source_frame)
         readings = dict(zip(calendar.cik, calendar.time_reading))
+
+        def company(cik: str) -> dict[str, str]:
+            status = "quarantined" if cik in quarantined else "parsed"
+            return dict(store=str(owner[cik].path) if cik in owner else "", status=status,
+                        time_reading=readings.get(cik, "no_rows"))
         manifest = dict(
             schema=MANIFEST_SCHEMA, parser_version=PARSER_VERSION, definition=definition(bound),
             definition_sha256=definition_hash(bound), upper_bound=bound, network_used=False,
-            built_at_utc=datetime.now(UTC).strftime(STAMP), code_sha256=code_hashes(),
+            built_at_utc=built, code_sha256=code_hashes(), rebuilt_without_history=without_history,
             stores=[dict(path=str(s.path), bounded=s.bounded, main_files=len(s.mains), overflow_pages=len(s.pages),
                          companies_taken=sum(1 for c in owner if owner[c] is s), ciks_not_found_at_fetch=s.not_found,
                          ciks_invalid_at_fetch=s.invalid) for s in opened],
             outputs={CALENDAR_FILE: dict(sha256=digest(out / CALENDAR_FILE), rows=len(calendar)),
                      SOURCES_FILE: dict(sha256=digest(out / SOURCES_FILE), rows=len(source_frame))},
             parsed_ciks=parsed,
-            companies={cik: dict(store=str(owner[cik].path), time_reading=readings.get(cik, "no_rows")) for cik in parsed},
+            companies={cik: company(cik) for cik in parsed}, quarantined=quarantined,
             ciks_with_rows=int(calendar.cik.nunique()), header_clock_classes=dict(sorted(classes.items())),
             removal_allowed=allow_removal, removed=removed, counts=dict(sorted(counts.items())))
         write_json(out / MANIFEST_FILE, manifest)
@@ -858,15 +916,18 @@ def as_of_instant(as_of: date | datetime) -> datetime:
 
 
 def load_calendar(as_of: date | datetime, *, root: Path, ciks: set[str], allow_uncovered: bool = False,
-                  expected_calendar_sha256: str | None = None,
+                  allow_unconfirmed_times: bool = False, expected_calendar_sha256: str | None = None,
                   expected_manifest_sha256: str | None = None) -> CalendarRead:
     """The rows of ``ciks`` whose public instant is at or before ``as_of`` (``as_of_instant``).
 
-    No row means no Item 2.02 Form 8-K, not no earnings, and only for a company the calendar covers: a requested
-    company that was never parsed (``not_covered``) or that the SEC had no submissions file for
-    (``not_found_at_fetch``) is refused, unless ``allow_uncovered``, when it is listed in ``coverage``. The stored file
-    is read once and its hash checked against the manifest and, when given, the caller's pinned hashes. An as-of past
-    the end of the upper bound's day in New York is refused: the calendar holds nothing after it."""
+    No row means no Item 2.02 Form 8-K, not no earnings, and only for a company the calendar covers. A requested company
+    that was never parsed (``not_covered``), that the SEC had no submissions file for (``not_found_at_fetch``) or whose
+    headers disagreed with its JSON times (``quarantined``, rows withheld) is refused, unless ``allow_uncovered``, when
+    it is listed in ``coverage`` with no rows. A company with rows but no header that confirmed its times
+    (``time_reading`` ``none``) is refused unless ``allow_unconfirmed_times``. The stored file is read once and its hash
+    checked against the manifest and, when given, the caller's pinned hashes: pin ``calendar_sha256``, which a re-parse
+    of the same inputs keeps; the manifest's hash changes with every parse. An as-of past the end of the upper bound's
+    day in New York is refused: the calendar holds nothing after it."""
     if not ciks:
         raise ValueError("name the companies (ciks): the calendar covers only the companies it parsed")
     manifest, manifest_sha = read_manifest(root)
@@ -887,19 +948,26 @@ def load_calendar(as_of: date | datetime, *, root: Path, ciks: set[str], allow_u
     not_found = {c for s in manifest["stores"] for c in s["ciks_not_found_at_fetch"]}
     coverage = pd.DataFrame(dict(
         cik=wanted,
-        status=["parsed" if c in companies else "not_found_at_fetch" if c in not_found else "not_covered" for c in wanted],
+        status=[companies[c]["status"] if c in companies else "not_found_at_fetch" if c in not_found else "not_covered"
+                for c in wanted],
         store=[companies.get(c, {}).get("store", "") for c in wanted],
         time_reading=[companies.get(c, {}).get("time_reading", "") for c in wanted]))
     uncovered = coverage[coverage.status != "parsed"]
     if len(uncovered) and not allow_uncovered:
         missing = uncovered[uncovered.status == "not_covered"].cik.tolist()
         absent = uncovered[uncovered.status == "not_found_at_fetch"].cik.tolist()
-        raise ValueError(f"{len(missing)} requested company(ies) were never parsed (e.g. {missing[:3]}) and {len(absent)} "
-                         f"had no SEC submissions file (e.g. {absent[:3]}); no row would look like no announcement. "
-                         "Pass allow_uncovered=True to get them listed in coverage instead")
+        held = uncovered[uncovered.status == "quarantined"].cik.tolist()
+        raise ValueError(f"{len(missing)} requested company(ies) were never parsed (e.g. {missing[:3]}), {len(absent)} "
+                         f"had no SEC submissions file (e.g. {absent[:3]}) and {len(held)} are quarantined because a "
+                         f"header disagreed with their JSON times (e.g. {held[:3]}); no row would look like no "
+                         "announcement. Pass allow_uncovered=True to get them listed in coverage instead")
+    unconfirmed = coverage[(coverage.status == "parsed") & (coverage.time_reading == "none")].cik.tolist()
+    if unconfirmed and not allow_unconfirmed_times:
+        raise ValueError(f"{len(unconfirmed)} requested company(ies) have rows whose JSON times no header confirmed (e.g. "
+                         f"{unconfirmed[:3]}); fetch their sampled headers, or pass allow_unconfirmed_times=True")
     frame = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False)
     public = pd.to_datetime(frame.public_at_utc, utc=True, format="ISO8601")
-    keep = (public <= pd.Timestamp(cutoff)) & frame.cik.isin(set(wanted))
+    keep = (public <= pd.Timestamp(cutoff)) & frame.cik.isin(set(coverage.cik[coverage.status == "parsed"]))
     return CalendarRead(rows=frame[keep].reset_index(drop=True), coverage=coverage, as_of_utc=cutoff,
                         calendar_sha256=calendar_sha, manifest_sha256=manifest_sha,
                         definition_sha256=str(manifest["definition_sha256"]))
@@ -957,6 +1025,7 @@ def audit(root: Path, *, master: Path, categories: tuple[str, ...], exchanges: t
             rows_by_year=dict(sorted(Counter(calendar.accepted_at_utc.str[:4]).items())),
             header_check=dict(sorted(Counter(calendar.header_check).items())),
             time_reading_companies=dict(sorted(Counter(c["time_reading"] for c in manifest["companies"].values()).items())),
+            quarantined=len(manifest["quarantined"]),
             public_later_than_acceptance=int((calendar.public_at_utc != calendar.accepted_at_utc).sum()),
             references=[compare_reference(calendar, r.resolve()) for r in references])
         out = trial.outside_every_checkout(root) / AUDIT_DIR
@@ -1007,6 +1076,8 @@ def main(argv: list[str] | None = None, *, transport: fetch_tool.Transport = fet
     parsing = modes.add_parser("parse", allow_abbrev=False, help="build the calendar from every raw store")
     parsing.add_argument("--allow-removal", action="store_true",
                          help="accept companies or files read last time that are gone (recorded in the manifest)")
+    parsing.add_argument("--rebuild", action="store_true",
+                         help="build although calendar.csv sits without its manifest or sources (recorded)")
     modes.add_parser("audit", allow_abbrev=False, help="coverage counts and reference comparisons")
     args = parser.parse_args(argv)
     config = read_config(args.config)
@@ -1035,9 +1106,11 @@ def main(argv: list[str] | None = None, *, transport: fetch_tool.Transport = fet
         LOGGER.info("EARNINGS_CALENDAR_FETCHED", extra=summary)
         return 1 if fetch_incomplete(summary) else 0
     if mode == "parse":
-        manifest = parse(root, stores=stores, bound=args.upper_bound, allow_removal=args.allow_removal)
+        manifest = parse(root, stores=stores, bound=args.upper_bound, allow_removal=args.allow_removal,
+                         rebuild=args.rebuild)
         LOGGER.info("EARNINGS_CALENDAR_PARSED", extra=dict(rows=manifest["outputs"][CALENDAR_FILE]["rows"],
-                                                           ciks=len(manifest["parsed_ciks"])))
+                                                           ciks=len(manifest["parsed_ciks"]),
+                                                           quarantined=len(manifest["quarantined"])))
         return 0
     if master is None:
         raise ValueError("audit needs the securities master")
