@@ -17,7 +17,8 @@ checkout, holds everything; the private config file may name ``root`` and ``time
   already on disk with a matching receipt, and the size figures of the scoping report, into ``<root>/plan/plan.json``.
 * ``fetch`` (network; run only on the owner's word): the planned files not yet on disk, one process (a lock), paced
   (default ``DEFAULT_REQUESTS_PER_SECOND``), resumable. Each body is streamed to ``raw/tmp/``, checked (a zip with the
-  four tables; an index that is not an HTML page and ends in a newline), its receipt (URL, SHA-256, size,
+  four tables; an index that is not an HTML page; a body shorter than its declared length is retried, and a body
+  that fails its check is kept under ``raw/rejected/`` for inspection and never read), its receipt (URL, SHA-256, size,
   Last-Modified, ETag, bound) is appended and synced to ``raw/received.jsonl``, and only then is it moved into place.
   Redirects are refused, proxies are bypassed, every URL is checked against the allowed shapes on ``SEC_HOST`` and the
   bound before it is asked (``check_url``: a 2026 file is impossible), and any reply from another URL stops the run. A
@@ -35,8 +36,10 @@ checkout, holds everything; the private config file may name ``root`` and ``time
   into ``FACT_BUCKETS`` CIK buckets, each flushed to its own Parquet file every ``DEFAULT_BUCKET_ROWS`` rows, so at most
   ``FACT_BUCKETS * DEFAULT_BUCKET_ROWS`` rows are buffered whatever the size of ``num.txt``. The four headers must each
   hold exactly the documented columns (recorded in the manifest as seen); every row of ``sub.txt`` and ``num.txt`` must
-  hold exactly that many fields (``tag.txt`` and ``pre.txt`` are not read past their header). Anything else stops the
-  build, naming the file and line.
+  hold exactly that many fields (``tag.txt`` and ``pre.txt`` are not read past their header). One exception, seen in
+  real files: a ``num.txt`` row whose ``segments`` value is quoted and holds tabs (``rejoin_quoted_segments``) is
+  dimensional, so it is dropped and counted (``num_rows_quoted_segments_with_tabs``); more than
+  ``MAX_QUOTED_TAB_SHARE`` of a zip's rows stops the build. Anything else stops the build, naming the file and line.
 * ``audit`` (no network): coverage of the stored filings against ``xbrl.idx`` (and ``form.idx`` where on disk) by
   quarter and form, the size and filing counts of every quarter against its neighbours (the 2025q2 and 2025q4 files
   the scoping report calls undersized are named), duplicate facts within a filing, restatements across filings, and
@@ -117,12 +120,15 @@ Seams left for later work, not done here: mapping CIKs to the licensed price fil
 derived from year-to-date values; ratios; any special handling of IFRS filers (their facts are stored as filed, under
 their own taxonomy).
 
-FORMAT ASSUMPTIONS, NOT VERIFIED ON A REAL FILE (the scoping work could not download one); each fails loudly if wrong:
+FORMAT ASSUMPTIONS, checked on the 2014q1 and 2025q4 zips (the full-index layouts are not yet checked on a real
+file); each fails loudly if wrong:
 ``FSDS_MEMBERS`` and ``FSDS_OPTIONAL_MEMBERS``, ``SUB_COLUMNS``, ``NUM_COLUMNS`` (with ``segments``: older eras may lack
 it), ``TAG_COLUMNS``, ``PRE_COLUMNS``, tab-separated UTF-8 without quoting and with a header row, ``ACCEPTED_TEXT``,
 ``YYYYMMDD`` dates, ``FY_TEXT``, ``FP_TEXT``, ``VALUE_TEXT``, ``QTRS_TEXT``, ``VERSION_TEXT``, every ``num.txt``
 accession present in the same zip's ``sub.txt``, and the index layouts (``XBRL_INDEX_HEADER``, ``FORM_INDEX_HEADER``,
-``INDEX_FILENAME``). A blank line is skipped and counted.
+``INDEX_FILENAME``). A blank line is skipped and counted. Fields are not quoted in the columns the build keeps;
+other columns (``segments``, ``coreg``, ``footnote`` and unread company and label fields) can hold double quotes, which
+are kept as text, never parsed.
 """
 from __future__ import annotations
 
@@ -225,6 +231,9 @@ VALUE_TEXT = re.compile(r"-?\d{1,30}(?:\.\d{1,4})?")
 VERSION_TEXT = re.compile(r"([A-Za-z][A-Za-z0-9._-]*)/[A-Za-z0-9._-]+")
 CUSTOM_TAXONOMY = "custom"
 ACCEPTED_SLACK_SECONDS = 60
+# A num.txt row with more fields than the header is skipped only when it is a dimensional row whose quoted segments
+# value holds tabs (``rejoin_quoted_segments``); more than this share of a zip's rows stops the build.
+MAX_QUOTED_TAB_SHARE = 0.0001
 FACT_BUCKETS = 16
 DEFAULT_BUCKET_ROWS = 20_000
 WARM_UP_MONTHS = 15
@@ -247,7 +256,7 @@ AUDIT_TAGS = {"Assets": "USD", "Liabilities": "USD", "StockholdersEquity": "USD"
 SCALE_JUMP = 900.0
 AUDIT_EXAMPLES = 20
 
-RAW_DIR, PLAN_DIR, STORE_DIR, AUDIT_DIR, TMP_DIR = "raw", "plan", "store", "audit", "tmp"
+RAW_DIR, PLAN_DIR, STORE_DIR, AUDIT_DIR, TMP_DIR, REJECTED_DIR = "raw", "plan", "store", "audit", "tmp", "rejected"
 RECEIVED_FILE, FETCH_LOCK, LOCK_FILE, MANIFEST_FILE = "received.jsonl", "fetch.lock", "fundamentals.lock", "manifest.json"
 SUBMISSIONS_FILE, FACTS_DIR, QUARANTINE_FILE = "submissions.parquet", "facts", "quarantine.jsonl"
 CONFIG_KEYS = {"root", "time_references"}
@@ -666,7 +675,9 @@ class Fetcher:
 
 def check_body(kind: str, path: Path) -> None:
     """The structure only, so that a file the build will refuse can still be inspected: a zip that holds the four
-    tables, or an index that is text (not an HTML page) ending in a newline (not cut short)."""
+    tables, or an index that is text, not an HTML page. Whether a body was cut short is decided by the transport (a
+    declared length against the bytes received, or a broken connection), not by its last byte: an index may end
+    without a newline, and ``parse_index`` checks its last line like every other."""
     if kind == "fsds":
         try:
             with zipfile.ZipFile(path) as archive:
@@ -676,14 +687,8 @@ def check_body(kind: str, path: Path) -> None:
         return
     with path.open("rb") as stream:
         start = stream.read(512).lstrip()
-        stream.seek(0, os.SEEK_END)
-        end = stream.tell()
-        stream.seek(max(0, end - 1))
-        last = stream.read(1)
     if not start or start[:1] == b"<":
         raise ValueError("the index body is empty or an HTML page")
-    if last != b"\n":
-        raise ValueError("the index body does not end in a newline: it was cut short")
 
 
 def check_members(names: list[str], label: str) -> None:
@@ -748,8 +753,12 @@ def fetch(root: Path, fetcher: Fetcher, *, bound: str = DEFAULT_UPPER_BOUND, fir
             try:
                 check_body(planned.kind, partial)
             except ValueError as error:
-                partial.unlink(missing_ok=True)
-                raise FetchRefused(f"{planned.name}: {error}") from None
+                kept = raw / REJECTED_DIR / (planned.name.replace("/", "__") + "." + datetime.now(UTC).strftime(
+                    "%Y%m%dT%H%M%SZ"))
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(partial, kept)
+                raise FetchRefused(f"{planned.name}: {error}; the body is kept for inspection in {kept} (never read "
+                                   "by build)") from None
             entry = dict(file=planned.name, url=planned.url, sha256=result.sha256, bytes=result.size,
                          last_modified=result.last_modified, etag=result.etag, upper_bound=bound,
                          received_at_utc=datetime.now(UTC).strftime(STAMP))
@@ -993,6 +1002,20 @@ def bucket_name(quarter: str, bucket: int) -> str:
     return f"{FACTS_DIR}/{quarter}/b{bucket:02d}.parquet"
 
 
+def rejoin_quoted_segments(row: list[str], segments: int, width: int) -> list[str] | None:
+    """The row with its ``segments`` value rejoined, when the field count is off only because that value is quoted and
+    holds tabs: the field at the ``segments`` position starts with a double quote, the first later field that ends with
+    a double quote is exactly where the extra fields end, and rejoining that span with tabs gives the header's width.
+    Such a row is dimensional (its ``segments`` is not empty), so the build drops it. ``None`` for any other row."""
+    extra = len(row) - width
+    if extra < 1 or len(row) <= segments or not row[segments].startswith('"'):
+        return None
+    close = next((j for j in range(segments + 1, len(row)) if row[j].endswith('"')), None)
+    if close != segments + extra:
+        return None
+    return row[:segments] + ["\t".join(row[segments:close + 1])] + row[close + 1:]
+
+
 def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[str, int], dropped: dict[str, str],
                 out: Path, counts: Counter[str], bucket_rows: int) -> tuple[dict[int, int], list[str]]:
     """Stream ``num.txt`` into ``FACT_BUCKETS`` files by CIK (each written to a partial file, then moved), flushing a
@@ -1013,7 +1036,11 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
         writers = [stack.enter_context(pq.ParquetWriter(p, FACT_SCHEMA, compression="zstd")) for p in partials]
         for line, row in _rows(reader, f"{label}/num.txt", counts):
             if len(row) != width:
-                raise ValueError(f"{label}/num.txt line {line}: {len(row)} fields, the header has {width}")
+                rejoined = rejoin_quoted_segments(row, i_segments, width)
+                if rejoined is None:
+                    raise ValueError(f"{label}/num.txt line {line}: {len(row)} fields, the header has {width}")
+                counts["num_rows_quoted_segments_with_tabs"] += 1
+                row = rejoined
             counts["num_rows"] += 1
             adsh = row[i_adsh]
             cik = kept.get(adsh)
@@ -1053,6 +1080,10 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             if buffer["cik"]:
                 writers[bucket].write_batch(_fact_batch(buffer))
                 written[bucket] += len(buffer["cik"])
+    quoted = counts["num_rows_quoted_segments_with_tabs"]
+    if quoted > MAX_QUOTED_TAB_SHARE * counts["num_rows"]:
+        raise ValueError(f"{label}/num.txt: {quoted} of {counts['num_rows']} rows hold a quoted segments value with tabs, "
+                         f"more than {MAX_QUOTED_TAB_SHARE:.2%}; the layout is not the one this build reads")
     for partial, target in zip(partials, targets):
         os.replace(partial, target)
     counts["facts_kept"] += sum(written.values())
@@ -1598,11 +1629,9 @@ class IndexEntry:
 
 def parse_index(text: str, kind: str, label: str) -> Iterator[IndexEntry]:
     """The entries of an EDGAR full-index file: ``xbrl.idx`` (``|``-separated) or ``form.idx`` (fixed columns; the
-    form is the text before the company-name column). The header line and the dashes under it must be present, the
-    text must end in a newline (a cut file is refused), and every entry must carry a CIK, an ISO filing date and a file
-    name holding the same CIK and an accession."""
-    if not text.endswith("\n"):
-        raise ValueError(f"{label} does not end in a newline: the file was cut short")
+    form is the text before the company-name column). The header line and the dashes under it must be present, and
+    every entry, the last one included whether or not a newline follows it, must carry a CIK, an ISO filing date and a
+    file name holding the same CIK and an accession (a line cut short fails that check)."""
     lines = text.splitlines()
     if kind == "xbrl_index":
         starts = [i for i, line in enumerate(lines) if line.rstrip() == XBRL_INDEX_HEADER]
@@ -1694,7 +1723,8 @@ def cross_filing_checks(frame: pd.DataFrame, examples: dict[str, list[Any]], cou
 
 def audit(root: Path) -> dict[str, Any]:
     """Coverage, sizes, duplicates, restatements, units and scale into ``audit/audit.json``; no network. Reads a
-    format-check build too (its quarters only). Memory: one index file, or one CIK bucket of one quarter, or one CIK
+    format-check build too (its quarters only). A quarter whose ``xbrl.idx`` is not on disk is listed
+    (``quarters_without_xbrl_index``) and left out of the coverage comparison. Memory: one index file, or one CIK bucket of one quarter, or one CIK
     bucket of the ``AUDIT_TAGS`` facts across quarters, at a time."""
     root = trial.outside_every_checkout(root)
     raw = root / RAW_DIR
@@ -1709,11 +1739,14 @@ def audit(root: Path) -> dict[str, Any]:
         forms = set(submissions.form)
         coverage: dict[str, dict[str, dict[str, int]]] = {}
         xbrl_accessions: set[str] = set()
-        form_quarters = []
+        form_quarters, without_index = [], []
         for quarter in quarters:
             year, number = parse_quarter(quarter)
             by_form: dict[str, Counter[str]] = {}
             files = [("xbrl_index", "xbrl.idx")]
+            if not (raw / f"full-index/{year}/QTR{number}/xbrl.idx").is_file():
+                without_index.append(quarter)
+                files = []
             if (raw / f"full-index/{year}/QTR{number}/form.idx").is_file():
                 files.append(("form_index", "form.idx"))
                 form_quarters.append(quarter)
@@ -1731,9 +1764,11 @@ def audit(root: Path) -> dict[str, Any]:
                 if source == quarter:
                     by_form.setdefault(form, Counter())["fsds"] += count
             coverage[quarter] = {form: dict(sorted(c.items())) for form, c in sorted(by_form.items())}
-        fsds_all = set(fsds_quarter)
-        totals = dict(fsds_filings=len(fsds_all), fsds_in_xbrl_index=len(fsds_all & xbrl_accessions),
-                      fsds_not_in_xbrl_index=len(fsds_all - xbrl_accessions), form_index_quarters=form_quarters)
+        fsds_all = {adsh for adsh, quarter in fsds_quarter.items() if quarter not in without_index}  # comparable ones
+        totals = dict(fsds_filings=len(fsds_quarter), fsds_filings_in_quarters_with_xbrl_index=len(fsds_all),
+                      fsds_in_xbrl_index=len(fsds_all & xbrl_accessions),
+                      fsds_not_in_xbrl_index=len(fsds_all - xbrl_accessions), form_index_quarters=form_quarters,
+                      quarters_without_xbrl_index=without_index)
         sizes = {s["file"].removeprefix("fsds/").removesuffix(".zip"): float(s["bytes"]) for s in manifest["source_details"]}
         filings = {q: float(manifest["counts"][q].get("submissions_kept", 0)) for q in quarters}
         size_ratio, filing_ratio = _neighbour_ratios(sizes), _neighbour_ratios(filings)

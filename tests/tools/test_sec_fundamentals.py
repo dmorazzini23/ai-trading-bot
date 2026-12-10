@@ -373,12 +373,34 @@ def test_a_body_that_is_not_the_four_tables_is_refused_without_a_receipt(tmp_pat
     assert not (tmp_path / "root" / "raw" / sf.RECEIVED_FILE).exists()
 
 
-@pytest.mark.parametrize(("index", "message"), [(b"<!DOCTYPE html>\n", "HTML"),
-                                               (b"Description: XBRL Index\nCIK|Comp", "cut short")])
-def test_an_index_that_is_an_html_page_or_cut_short_is_refused(tmp_path, index, message):
-    sec = FakeSEC(default=lambda url: (200, _body(url) if url.endswith(".zip") else index))
-    with pytest.raises(FetchRefused, match=message):
+def test_an_index_that_is_an_html_page_is_refused_and_kept_for_inspection(tmp_path):
+    sec = FakeSEC(default=lambda url: (200, _body(url) if url.endswith(".zip") else b"<!DOCTYPE html>\n"))
+    with pytest.raises(FetchRefused, match="kept for inspection"):
         sf.fetch(tmp_path / "root", _fetcher(sec), bound=BOUND, first_quarter=FIRST)
+    kept = list((tmp_path / "root" / "raw" / "rejected").iterdir())
+    assert len(kept) == 1 and kept[0].name.startswith("full-index__2025__QTR3__xbrl.idx.")
+    assert kept[0].read_bytes() == b"<!DOCTYPE html>\n" and not (tmp_path / "root" / "raw" / "full-index").exists()
+
+
+def test_an_index_without_a_final_newline_is_accepted_and_a_cut_line_refused(tmp_path):
+    whole = _xbrl_index([("1001", "10-Q", "2025-08-05", A1), ("1002", "10-Q", "2025-08-08", B1)]).rstrip(b"\n")
+    sec = FakeSEC(default=lambda url: (200, _body(url) if url.endswith(".zip") else whole))
+    assert sf.fetch(tmp_path / "root", _fetcher(sec), bound=BOUND, first_quarter=FIRST)["fetched"] == 4
+    entries = list(sf.parse_index(whole.decode("latin-1"), "xbrl_index", "x"))
+    assert [e.accession for e in entries] == [A1, B1]
+    for cut in (whole[:-3], whole[:-30]):  # the last line cut inside the file name, or inside the date
+        with pytest.raises(ValueError, match="malformed|fewer than five"):
+            list(sf.parse_index(cut.decode("latin-1"), "xbrl_index", "x"))
+
+
+def test_a_short_index_body_is_fetched_again(tmp_path):
+    whole = _xbrl_index([("1001", "10-Q", "2025-08-05", A1)])
+    url = "https://www.sec.gov/Archives/edgar/full-index/2025/QTR3/xbrl.idx"
+    sec = FakeSEC({url: [(200, whole[:-20], {"content-length": str(len(whole))}), (200, whole)]},
+                  default=lambda u: (200, _body(u)))
+    summary = sf.fetch(tmp_path / "root", _fetcher(sec), bound=BOUND, first_quarter=FIRST)
+    assert summary["short_bodies"] == 1
+    assert (tmp_path / "root" / "raw" / "full-index" / "2025" / "QTR3" / "xbrl.idx").read_bytes() == whole
 
 
 def test_a_404_is_recorded_and_the_command_exits_1(tmp_path):
@@ -1122,7 +1144,7 @@ def test_the_audit_refuses_an_index_without_its_receipt_header_or_end(confirmed)
         list(sf.parse_index("CIK|Name|Form|Date\n----\n", "xbrl_index", "x"))
     with pytest.raises(ValueError, match="malformed"):
         list(sf.parse_index(_xbrl_index([("1001", "10-Q", "2025/08/05", A1)]).decode(), "xbrl_index", "x"))
-    with pytest.raises(ValueError, match="cut short"):
+    with pytest.raises(ValueError, match="malformed"):
         list(sf.parse_index(_xbrl_index([("1001", "10-Q", "2025-08-05", A1)]).decode()[:-30], "xbrl_index", "x"))
     entries = list(sf.parse_index(_form_index([("1001", "SC 13G/A", "2025-08-05", A1),
                                                ("1002", "N-CSRS/A-LONGER", "2025-08-05", B1)]).decode("latin-1"),
@@ -1155,8 +1177,10 @@ def test_build_through_the_command_line_reads_references_from_the_config(tmp_pat
     config.write_text(json.dumps(dict(root=str(root), time_references=[str(_reference(tmp_path / "ref", AGREEING))])))
     assert sf.main(["--config", str(config), "--first-quarter", FIRST, "build"]) == 0
     assert sf.read_manifest(root)[0]["acceptance_check"]["status"] == "confirmed"
-    with pytest.raises(ValueError, match="not on disk"):
-        sf.main(["--config", str(config), "--first-quarter", FIRST, "audit"])
+    assert sf.main(["--config", str(config), "--first-quarter", FIRST, "audit"]) == 0  # no index file yet
+    audit = json.loads((root / "audit" / "audit.json").read_text())
+    assert audit["coverage_totals"]["quarters_without_xbrl_index"] == ["2025q3", "2025q4"]
+    assert audit["coverage_totals"]["fsds_not_in_xbrl_index"] == 0 and audit["coverage_totals"]["fsds_filings"] == 6
 
 
 # --- the re-check's constructs: nothing returned depends on filings after the cut ---------------------------------
@@ -1266,3 +1290,42 @@ def test_the_behaviour_pin_catches_a_cutoff_change(monkeypatch):
         assert sf.rule_fingerprint() != base
     finally:
         sf.rule_fingerprint.cache_clear()
+
+
+# --- num.txt rows whose quoted segments value holds tabs (seen in a real 2025 zip) ---------------------------------
+
+def _num_line(fields):
+    return "\t".join(fields) + "\n"
+
+
+QUOTED = [A1, "Assets", "us-gaap/2024", "20250630", "0", "USD", '"LegalEntity=X;Plan=Synthetic', 'Holdings, Example;"',
+          "", "880984.0000", ""]  # 11 fields: the segments value holds one tab
+
+
+def test_a_dimensional_row_whose_quoted_segments_hold_a_tab_is_dropped_and_counted(tmp_path, monkeypatch):
+    monkeypatch.setattr(sf, "MAX_QUOTED_TAB_SHARE", 1.0)
+    text = _tsv(sf.NUM_COLUMNS, Q3_NUMS) + _num_line(QUOTED) + _num_line(QUOTED[:6] + ['"A=1', "B=2", 'C=3"'] + QUOTED[8:])
+    manifest = sf.build(_zips(tmp_path / "root", q3=_bad_text_zip("num.txt", text)), bound=BOUND, first_quarter=FIRST)
+    q3 = manifest["counts"]["2025q3"]
+    assert q3["num_rows_quoted_segments_with_tabs"] == 2 and q3["facts_dimensional"] == 3 and q3["facts_kept"] == 8
+    assert sf.rejoin_quoted_segments(QUOTED, 6, 10)[6] == '"LegalEntity=X;Plan=Synthetic\tHoldings, Example;"'
+
+
+def test_too_many_quoted_tab_rows_stop_the_build(tmp_path):
+    text = _tsv(sf.NUM_COLUMNS, Q3_NUMS) + _num_line(QUOTED)  # 1 row in 12 is far above the cap
+    with pytest.raises(ValueError, match="quoted segments value with tabs"):
+        sf.build(_zips(tmp_path / "root", q3=_bad_text_zip("num.txt", text)), bound=BOUND, first_quarter=FIRST)
+
+
+@pytest.mark.parametrize("fields", [
+    QUOTED[:6] + ["LegalEntity=X;Plan=Synthetic", 'Holdings;"'] + QUOTED[8:],  # segments not opened by a quote
+    QUOTED[:6] + ['"LegalEntity=X', "Plan", 'Holdings;"'] + QUOTED[8:10],  # the quote closes one field too late
+    QUOTED[:6] + ['"LegalEntity=X;"', "Holdings"] + QUOTED[8:],  # the quote closes before the extra field
+    [A1, "Assets", "us-gaap/2024", "20250630", "0", "USD", "", "", '"1', '2"', ""],  # a quote in a kept field
+    [A1, "Assets", "us-gaap/2024", "20250630", "0", "USD", "", "", "1", "", "", ""],  # a plain extra field
+])
+def test_any_other_row_of_the_wrong_width_still_stops_the_build(tmp_path, monkeypatch, fields):
+    monkeypatch.setattr(sf, "MAX_QUOTED_TAB_SHARE", 1.0)
+    text = _tsv(sf.NUM_COLUMNS, Q3_NUMS) + _num_line(fields)
+    with pytest.raises(ValueError, match="line 13: 1[12] fields"):
+        sf.build(_zips(tmp_path / "root", q3=_bad_text_zip("num.txt", text)), bound=BOUND, first_quarter=FIRST)
