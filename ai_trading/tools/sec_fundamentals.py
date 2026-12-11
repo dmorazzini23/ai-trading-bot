@@ -54,16 +54,22 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
 * Acceptance instant: ``sub.accepted`` (``2014-01-02 16:31:00`` or with ``.0``; its time zone is not documented) is
   read as New York wall time, the EDGAR clock, which is the safe side: if the field were UTC this reading is 4 or 5
   hours late, never early. Of the two readings a daylight-saving change allows, the later is taken, and
-  ``ACCEPTED_SLACK_SECONDS`` are added in case the field is truncated to the minute. An accession listed in two zips
-  keeps the later of its two readings.
+  ``ACCEPTED_SLACK_SECONDS`` are added: the field is the acceptance rounded to the nearest minute, half up (checked on
+  every real zip against the reference times), so the real acceptance can be up to ``ROUNDING_SECONDS`` later than the
+  reading. An accession listed in two zips keeps the later of its two readings.
 * Acceptance check, per source quarter: every filing that also appears in a submissions JSON store of the earnings work
   (``--time-reference``; its ``acceptanceDateTime`` is UTC, confirmed by filing headers there; rows at or after the end
   of the bound are dropped before matching, and two references that disagree give the later instant) is classed
-  (``ACCEPTANCE_CLASSES``). A compared filing whose reference instant is later than the stored one takes the reference
-  instant (``accepted_basis`` ``reference``). A quarter is ``confirmed`` when at least ``MIN_COMPARISONS_PER_QUARTER``
-  of its filings were compared, at least ``ACCEPTANCE_CONFIRM_SHARE`` of them agree with the New York reading and at most
-  ``MAX_EARLIER_SHARE`` were earlier; ``refuted`` when it has enough comparisons but fails either share; ``unchecked``
-  with fewer comparisons. The store is ``refuted`` if any quarter is, ``confirmed`` if every quarter is, else
+  (``ACCEPTANCE_CLASSES``, by reference minus the New York reading of the field, before any slack):
+  ``matches_minute_rounding`` (from -30 s to under +30 s: the field is the reference rounded, as documented above),
+  ``reference_later_within_slack`` (+30 s up to the slack: a disagreement, but the stored instant is still not early),
+  ``reference_later_beyond_slack`` (the stored instant would precede the real acceptance: unsafe), ``reads_utc`` (the
+  field is the UTC clock) and ``reference_earlier`` (any other: a disagreement on the safe side). A compared filing whose
+  reference instant is later than the stored one takes the reference instant (``accepted_basis`` ``reference``), so
+  after the check no compared filing's stored acceptance precedes its reference; the build verifies that per quarter.
+  A quarter is ``confirmed`` when at least ``MIN_COMPARISONS_PER_QUARTER`` of its filings were compared, at least
+  ``ACCEPTANCE_CONFIRM_SHARE`` of them match the minute rounding and at most ``MAX_EARLIER_SHARE`` were beyond the
+  slack; ``refuted`` when it has enough comparisons but fails either share; ``unchecked`` with fewer comparisons. The store is ``refuted`` if any quarter is, ``confirmed`` if every quarter is, else
   ``unchecked``. The reader refuses a refuted store, and an unchecked quarter unless the caller names it.
 * Public instant: the later of the earnings calendar's rule, imported (``earnings_calendar.public_instant``: the
   acceptance, except that a filing accepted at or after 17:30:00 New York time or on a day that is not a federal
@@ -233,6 +239,10 @@ QTRS_TEXT = re.compile(r"\d{1,3}")
 VALUE_TEXT = re.compile(r"-?\d{1,30}(?:\.\d{1,4})?")
 VERSION_TEXT = re.compile(r"([A-Za-z][A-Za-z0-9._-]*)/[A-Za-z0-9._-]+")
 CUSTOM_TAXONOMY = "custom"
+# The SEC rounds sub.accepted to the nearest minute, half up (shown on all 48 real zips against the reference times:
+# reference minus field is always in [-30 s, +29 s]), so the field agrees with a reference within that interval.
+ROUNDING_SECONDS = 30
+# Added to the field's reading: at least the half minute rounding can hide on the late side; 60 s leaves a margin.
 ACCEPTED_SLACK_SECONDS = 60
 # A num.txt row with more fields than the header is skipped only when it is a dimensional row whose quoted segments
 # value holds tabs (``rejoin_quoted_segments``); more than this share of a zip's rows stops the build.
@@ -247,7 +257,8 @@ WARM_UP_MONTHS = 15
 MIN_COMPARISONS_PER_QUARTER = 100
 ACCEPTANCE_CONFIRM_SHARE = 0.99
 MAX_EARLIER_SHARE = 0.001
-ACCEPTANCE_CLASSES = ("new_york_wall_time", "reads_utc", "later_other", "earlier")
+ACCEPTANCE_CLASSES = ("matches_minute_rounding", "reference_later_within_slack", "reference_later_beyond_slack",
+                      "reference_earlier", "reads_utc")
 ACCEPTED_BASES = ("fsds_unchecked", "fsds_checked", "reference", "later_listing")
 XBRL_INDEX_HEADER = "CIK|Company Name|Form Type|Date Filed|Filename"
 FORM_INDEX_HEADER = re.compile(r"Form Type +Company Name +CIK +Date Filed +File Name")
@@ -406,7 +417,8 @@ def definition(bound: str, first_quarter: str) -> dict[str, Any]:
     """What a store built under this window means; its hash identifies the rules."""
     return dict(parser_version=PARSER_VERSION, source="sec_financial_statement_data_sets",
                 first_quarter=first_quarter, upper_bound=bound, quarters=window_quarters(first_quarter, bound),
-                accepted=f"sub_accepted_as_new_york_wall_time_later_of_two_dst_readings_plus_{ACCEPTED_SLACK_SECONDS}s_"
+                accepted=f"sub_accepted_rounded_minute_as_new_york_wall_time_later_of_two_dst_readings_plus_"
+                         f"{ACCEPTED_SLACK_SECONDS}s_"
                          "later_of_two_zip_listings_later_reference_instant_when_compared",
                 public="later_of_earnings_calendar_public_instant_and_06_00_new_york_on_filed_date",
                 rule_fingerprint=rule_fingerprint(),
@@ -415,7 +427,8 @@ def definition(bound: str, first_quarter: str) -> dict[str, Any]:
                 kept_facts="segments_empty_and_coreg_empty_and_value_nonempty",
                 taxonomy="version_prefix_or_custom_when_version_is_an_accession", sub_fields_read=list(SUB_FIELDS_READ),
                 acceptance_check=dict(per="source_quarter", minimum=MIN_COMPARISONS_PER_QUARTER,
-                                      confirm_share=ACCEPTANCE_CONFIRM_SHARE, max_earlier_share=MAX_EARLIER_SHARE),
+                                      confirm_share=ACCEPTANCE_CONFIRM_SHARE, max_earlier_share=MAX_EARLIER_SHARE,
+                                      rounding_seconds=ROUNDING_SECONDS, classes=list(ACCEPTANCE_CLASSES)),
                 quarantine="from_public_instant_of_evidence_no_facts_from_then_on_listing_conflicts_no_earlier_than_"
                            f"later_zip_posting_quarter_end_plus_{FSDS_POSTING_LAG_DAYS}d_0600_new_york_"
                            "recorded_only_by_full_non_refuted_builds",
@@ -1214,32 +1227,43 @@ def reference_times(references: list[Path], wanted: set[str], end: datetime) -> 
     return found, summary
 
 
-def classify_acceptance(accepted_text: str, reference: datetime) -> str:
-    """How the stored reading of ``sub.accepted`` compares with the reference's UTC acceptance: ``new_york_wall_time``
-    (the reading holds: the reference lies between the New York reading and that reading plus the slack),
-    ``reads_utc`` (the field is the UTC clock), ``later_other`` (safe, unexplained) or ``earlier`` (the stored instant
-    would precede the real acceptance: unsafe)."""
+def reference_offset(accepted_text: str, reference: datetime) -> float:
+    """Reference minus the field read as New York wall time, in seconds, before any slack (of the two readings a
+    daylight-saving change allows, the one nearer the reference)."""
     match = ACCEPTED_TEXT.fullmatch(accepted_text)
     if match is None:
         raise ValueError(f"malformed accepted text: {accepted_text!r}")
     wall = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
-    stored = accepted_instant(wall)
-    earliest = min(wall.replace(tzinfo=NEW_YORK, fold=fold).astimezone(UTC) for fold in (0, 1))
-    if reference > stored:
-        return "earlier"
-    if earliest <= reference:
-        return "new_york_wall_time"
+    offsets = [(reference - wall.replace(tzinfo=NEW_YORK, fold=fold).astimezone(UTC)).total_seconds() for fold in (0, 1)]
+    return min(offsets, key=abs)
+
+
+def classify_acceptance(accepted_text: str, reference: datetime) -> str:
+    """How the field compares with the reference's UTC acceptance (see ``ACCEPTANCE_CLASSES`` in the module
+    docstring): measured as the reference minus the New York reading of the field, before any slack. Only
+    ``reference_later_beyond_slack`` means a stored instant would be early."""
+    match = ACCEPTED_TEXT.fullmatch(accepted_text)
+    if match is None:
+        raise ValueError(f"malformed accepted text: {accepted_text!r}")
+    wall = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+    if reference > accepted_instant(wall):
+        return "reference_later_beyond_slack"
+    offset = reference_offset(accepted_text, reference)
+    if -ROUNDING_SECONDS <= offset < ROUNDING_SECONDS:
+        return "matches_minute_rounding"
+    if offset >= ROUNDING_SECONDS:
+        return "reference_later_within_slack"
     if abs((wall.replace(tzinfo=UTC) - reference).total_seconds()) < ACCEPTED_SLACK_SECONDS:
         return "reads_utc"
-    return "later_other"
+    return "reference_earlier"
 
 
 def quarter_status(classes: Counter[str]) -> str:
     compared = sum(classes.values())
     if compared < MIN_COMPARISONS_PER_QUARTER:
         return "unchecked"
-    if (classes["new_york_wall_time"] / compared < ACCEPTANCE_CONFIRM_SHARE
-            or classes["earlier"] / compared > MAX_EARLIER_SHARE):
+    if (classes["matches_minute_rounding"] / compared < ACCEPTANCE_CONFIRM_SHARE
+            or classes["reference_later_beyond_slack"] / compared > MAX_EARLIER_SHARE):
         return "refuted"
     return "confirmed"
 
@@ -1248,6 +1272,7 @@ def acceptance_check(frame: pd.DataFrame, found: dict[str, datetime]) -> tuple[d
     """Per source quarter, the classes of the compared filings and the quarter's status, and the store's status; with
     the class of every compared accession. ``frame`` holds ``adsh``, ``accepted_text`` and ``source_file``."""
     per: dict[str, Counter[str]] = {q: Counter() for q in sorted(set(frame.source_file.str.removesuffix(".zip")))}
+    spans: dict[str, list[float]] = {}
     classes: dict[str, str] = {}
     for adsh, text, source in zip(frame.adsh, frame.accepted_text, frame.source_file):
         reference = found.get(adsh)
@@ -1255,9 +1280,15 @@ def acceptance_check(frame: pd.DataFrame, found: dict[str, datetime]) -> tuple[d
             continue
         kind = classify_acceptance(text, reference)
         classes[adsh] = kind
-        per[source.removesuffix(".zip")][kind] += 1
+        quarter = source.removesuffix(".zip")
+        per[quarter][kind] += 1
+        offset = reference_offset(text, reference)
+        span = spans.setdefault(quarter, [offset, offset])
+        span[0], span[1] = min(span[0], offset), max(span[1], offset)
     quarters = {q: dict(status=quarter_status(c), compared=sum(c.values()),
-                        classes={k: c[k] for k in ACCEPTANCE_CLASSES}) for q, c in per.items()}
+                        classes={k: c[k] for k in ACCEPTANCE_CLASSES},
+                        reference_minus_reading_seconds=[int(v) for v in spans[q]] if q in spans else None)
+                for q, c in per.items()}
     statuses = {entry["status"] for entry in quarters.values()}
     status = ("refuted" if "refuted" in statuses else "confirmed" if statuses == {"confirmed"} else "unchecked")
     return dict(status=status, quarters=quarters, compared=sum(q["compared"] for q in quarters.values())), classes
@@ -1387,6 +1418,10 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                 basis[adsh] = "reference"
             elif basis[adsh] == "fsds_unchecked":
                 basis[adsh] = "fsds_checked"
+        early = [adsh for adsh in classes if by_adsh[adsh].accepted_utc < found[adsh]]
+        if early:  # cannot happen after the correction above; checked because the reader relies on it
+            raise ValueError(f"{len(early)} compared filing(s) would keep a stored acceptance before the reference")
+        check["stored_never_before_reference"] = True
         counts: Counter[str] = Counter()
         readable: list[Listing] = []
         for listing in kept:
@@ -1394,7 +1429,7 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             if listing.public_utc > end:
                 counts["submissions_after_bound_after_correction"] += 1
                 continue
-            if classes.get(listing.adsh) == "earlier":
+            if classes.get(listing.adsh) == "reference_later_beyond_slack":
                 _note(evidence, str(listing.cik), f"accession {listing.adsh}: accepted {listing.accepted_text!r} read "
                                                   "as New York time precedes the reference acceptance",
                       listing.public_utc)

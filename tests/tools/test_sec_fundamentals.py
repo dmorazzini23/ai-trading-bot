@@ -132,7 +132,7 @@ def _reference(directory: Path, rows: dict[str, list[tuple[str, str]]]) -> Path:
     return directory
 
 
-AGREEING = {"1001": [(A1, "2025-08-05T20:05:00.000Z"), (A2, "2025-08-20T22:00:30.000Z"),
+AGREEING = {"1001": [(A1, "2025-08-05T20:05:00.000Z"), (A2, "2025-08-20T21:59:45.000Z"),  # rounded up to 18:00
                      (A3, "2025-11-04T21:00:00.000Z")],
             "1002": [(B1, "2025-08-08T13:00:00.000Z")]}
 
@@ -750,7 +750,8 @@ def test_taxonomies_and_custom_tags_are_classified_by_version(tmp_path, monkeypa
 def test_a_reference_store_confirms_the_new_york_reading_per_quarter(confirmed):
     manifest, _ = sf.read_manifest(confirmed)
     check = manifest["acceptance_check"]
-    assert check["status"] == "confirmed" and check["compared"] == 4
+    assert check["status"] == "confirmed" and check["compared"] == 4 and check["stored_never_before_reference"]
+    assert check["quarters"]["2025q3"]["reference_minus_reading_seconds"] == [-15, 0]
     assert {q: v["compared"] for q, v in check["quarters"].items()} == {"2025q3": 3, "2025q4": 1}
     assert manifest["quarantined"] == {} and check["references"][0]["bounded"] is True
     subs = pq.read_table(confirmed / "store" / "submissions.parquet").to_pandas().set_index("adsh")
@@ -776,10 +777,10 @@ def test_acceptance_thresholds_per_quarter(compared, earlier, utc, status):
     for i, adsh in enumerate(frame.adsh):
         found[adsh] = (datetime(2025, 8, 5, 20, 30, tzinfo=UTC) if i < earlier
                        else datetime(2025, 8, 5, 16, 5, tzinfo=UTC) if i < earlier + utc
-                       else datetime(2025, 8, 5, 20, 5, 30, tzinfo=UTC))
+                       else datetime(2025, 8, 5, 20, 4, 30, tzinfo=UTC) + pd.Timedelta(seconds=i % 60))  # rounding
     check, classes = sf.acceptance_check(frame, found)
     assert check["status"] == check["quarters"]["2025q3"]["status"] == status
-    assert Counter(classes.values())["earlier"] == earlier
+    assert Counter(classes.values())["reference_later_beyond_slack"] == earlier
 
 
 def test_one_bad_quarter_refutes_the_store():
@@ -845,11 +846,17 @@ def test_references_are_cut_at_the_bound_and_disagreeing_ones_give_the_later_ins
 
 
 @pytest.mark.parametrize(("accepted", "reference", "kind"), [
-    ("2025-08-05 16:05:00.0", "2025-08-05T20:05:00", "new_york_wall_time"),
-    ("2025-08-05 16:05:00", "2025-08-05T20:05:59", "new_york_wall_time"),  # truncated to the minute
-    ("2025-08-05 16:05:00.0", "2025-08-05T20:06:01", "earlier"),
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:05:00", "matches_minute_rounding"),
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:04:30", "matches_minute_rounding"),  # 16:04:30 rounds up to 16:05
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:05:29", "matches_minute_rounding"),  # 16:05:29 rounds down
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:04:29", "reference_earlier"),  # would have rounded to 16:04
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:05:30", "reference_later_within_slack"),  # would have rounded to 16:06
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:06:00", "reference_later_within_slack"),  # exactly the slack: not early
+    ("2025-08-05 16:05:00.0", "2025-08-05T20:06:01", "reference_later_beyond_slack"),  # the stored instant is early
     ("2025-08-05 16:05:00.0", "2025-08-05T16:05:00", "reads_utc"),
-    ("2025-08-05 16:05:00.0", "2025-08-05T18:00:00", "later_other"),
+    ("2025-08-05 16:05:00.0", "2025-08-05T18:00:00", "reference_earlier"),
+    ("2025-11-02 01:30:00.0", "2025-11-02T06:29:40", "matches_minute_rounding"),  # the repeated hour: second reading
+    ("2025-11-02 01:30:00.0", "2025-11-02T05:29:40", "matches_minute_rounding"),  # and the first
 ])
 def test_acceptance_classes(accepted, reference, kind):
     assert sf.classify_acceptance(accepted, datetime.fromisoformat(reference).replace(tzinfo=UTC)) == kind
@@ -1256,7 +1263,11 @@ def test_before_its_evidence_a_quarantined_company_is_read_at_the_fsds_time(tmp_
 
 
 def _fingerprint_with(monkeypatch, changed_day, minute):
+    """The pin before and after a change at one minute of one day; the grid is cut to 2020 to keep the test fast (the
+    pin's code path is the same)."""
     original = sf.public_instant
+    monkeypatch.setattr(sf, "RULE_GRID", (date(2020, 1, 1), date(2020, 12, 31)))
+    sf.rule_fingerprint.cache_clear()
 
     def changed(accepted):
         local = accepted.astimezone(NEW_YORK)
@@ -1284,6 +1295,8 @@ def test_the_behaviour_pin_sees_every_minute_of_special_days_but_not_of_ordinary
 
 
 def test_the_behaviour_pin_catches_a_cutoff_change(monkeypatch):
+    monkeypatch.setattr(sf, "RULE_GRID", (date(2020, 1, 1), date(2020, 12, 31)))
+    sf.rule_fingerprint.cache_clear()
     base = sf.rule_fingerprint()
     sf.rule_fingerprint.cache_clear()
     monkeypatch.setattr(sf.trial, "DISSEMINATION_CUTOFF", clock(17, 31))
@@ -1383,3 +1396,17 @@ def test_the_audit_counts_facts_whose_period_ends_long_after_their_filing(tmp_pa
     root = _zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + [far]))
     sf.build(root, bound=BOUND, first_quarter=FIRST)
     assert sf.audit(root)["duplicates_and_restatements"]["facts_period_end_over_a_year_after_acceptance"] == 1
+
+
+
+def test_a_quarter_of_minute_rounded_stamps_is_confirmed_and_never_stored_early():
+    """The real pattern: the field is the acceptance rounded to the nearest minute, half up, so the reference minus the
+    reading spreads evenly over -30 s to +29 s; every such quarter is confirmed, and reading plus slack is never early."""
+    frame = _frame(600)
+    found = {a: datetime(2025, 8, 5, 20, 4, 30, tzinfo=UTC) + pd.Timedelta(seconds=i % 60)
+             for i, a in enumerate(frame.adsh)}
+    check, classes = sf.acceptance_check(frame, found)
+    assert check["status"] == "confirmed" and set(classes.values()) == {"matches_minute_rounding"}
+    assert check["quarters"]["2025q3"]["reference_minus_reading_seconds"] == [-30, 29]
+    stored = sf.accepted_instant(datetime(2025, 8, 5, 16, 5))
+    assert all(stored >= reference for reference in found.values())
