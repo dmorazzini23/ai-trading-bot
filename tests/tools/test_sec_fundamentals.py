@@ -115,9 +115,33 @@ def _put(root: Path, name: str, data: bytes, **receipt) -> Path:
     return path
 
 
-def _zips(root: Path, q3=None, q4=None) -> Path:
-    _put(root, "fsds/2025q3.zip", q3 if q3 is not None else _zip_bytes(Q3_SUBS, Q3_NUMS))
-    _put(root, "fsds/2025q4.zip", q4 if q4 is not None else _zip_bytes(Q4_SUBS, Q4_NUMS))
+def _index_from_zip(data, quarter, extra=()):
+    """An xbrl.idx listing every filing of the zip filed inside ``quarter`` whose form is one the index check covers,
+    plus ``extra`` entries (cik, form, filed, accession)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            lines = archive.read("sub.txt").decode("utf-8").splitlines()
+    except (KeyError, UnicodeDecodeError, zipfile.BadZipFile):  # a deliberately broken zip: an empty index
+        lines = []
+    header = lines[0].split("\t") if lines else []
+    if not {"adsh", "cik", "form", "filed"} <= set(header):
+        lines, header = [], []
+    rows = [dict(zip(header, line.split("\t"))) for line in lines[1:] if line]
+    first, last = sf.quarter_first_day(*sf.parse_quarter(quarter)), sf.quarter_last_day(*sf.parse_quarter(quarter))
+    entries = [(r["cik"], r["form"], f"{r['filed'][:4]}-{r['filed'][4:6]}-{r['filed'][6:]}", r["adsh"]) for r in rows
+               if r["form"] in sf.MISSING_INDEX_FORMS
+               and first.strftime("%Y%m%d") <= r["filed"] <= last.strftime("%Y%m%d")]
+    return _xbrl_index(entries + list(extra))
+
+
+def _zips(root: Path, q3=None, q4=None, index=True, extra3=(), extra4=()) -> Path:
+    """The two quarter zips with their receipts and, unless ``index`` is false, an xbrl.idx for each that lists the
+    zip's own filings plus the given extra entries."""
+    for quarter, data, extra in (("2025q3", q3 if q3 is not None else _zip_bytes(Q3_SUBS, Q3_NUMS), extra3),
+                                 ("2025q4", q4 if q4 is not None else _zip_bytes(Q4_SUBS, Q4_NUMS), extra4)):
+        _put(root, f"fsds/{quarter}.zip", data)
+        if index:
+            _put(root, f"full-index/2025/QTR{quarter[-1]}/xbrl.idx", _index_from_zip(data, quarter, extra))
     return root
 
 
@@ -682,6 +706,9 @@ def test_a_zip_without_its_receipt_or_changed_since_is_refused(tmp_path):
     (lonely / "raw" / "fsds").mkdir(parents=True)
     for quarter in ("2025q3", "2025q4"):
         (lonely / "raw" / "fsds" / f"{quarter}.zip").write_bytes(_zip_bytes(Q3_SUBS, Q3_NUMS))
+        index = lonely / "raw" / "full-index" / "2025" / f"QTR{quarter[-1]}" / "xbrl.idx"
+        index.parent.mkdir(parents=True)
+        index.write_bytes(_xbrl_index([]))
     with pytest.raises(ValueError, match="without a receipt"):
         sf.build(lonely, bound=BOUND, first_quarter=FIRST)
 
@@ -697,7 +724,8 @@ def test_a_partial_window_builds_only_as_a_format_check_that_no_trial_can_read(t
     with pytest.raises(ValueError, match="format-check"):
         _load(root, date(2025, 12, 1), accept_unchecked_quarters=BOTH)
     _put(root, "full-index/2025/QTR3/xbrl.idx", _xbrl_index([("1001", "10-Q", "2025-08-05", A1)]))
-    assert sf.audit(root)["format_check"] is True
+    assert sf.audit(root, format_check=True)["format_check"] is True
+    assert not (root / "store").exists() and (root / "store-format-check" / "manifest.json").is_file()
 
 
 def test_a_zip_reposted_since_the_last_build_needs_an_explicit_recorded_rebuild(tmp_path):
@@ -893,7 +921,8 @@ def test_the_reader_returns_the_latest_and_first_values_known_at_the_cut(confirm
     assert revenue.latest_value_exact == Decimal("101.5") and revenue.latest_version == "us-gaap/2024"
     assert _fact(read, "Revenues", "2024-06-30").latest_value == 90
     assert read.acceptance_check == "confirmed" and len(read.store_sha256) == 64
-    assert set(read.files_read) == {"submissions.parquet", "facts/2025q3/b09.parquet", "facts/2025q4/b09.parquet"}
+    assert set(read.files_read) == {"submissions.parquet", "facts/2025q3/b09.parquet", "facts/2025q4/b09.parquet",
+                                    "index_missing.parquet"}
 
 
 def test_filings_that_disagree_at_the_same_instant_give_no_value(tmp_path, monkeypatch):
@@ -947,7 +976,7 @@ def test_coverage_is_decided_only_by_filings_visible_at_the_cut(confirmed):
     read = _load(confirmed, date(2025, 12, 1), ciks=("1001", "1003", "9999"), allow_uncovered=True)
     coverage = read.coverage.set_index("cik")
     assert coverage.loc["1003"].to_dict() == coverage.loc["9999"].to_dict() == dict(
-        status="no_filing_visible", filings_visible=0)
+        status="no_filing_visible", filings_visible=0, index_filings_missing=0, latest_may_be_stale=False)
     later = _load(confirmed, date(2025, 12, 20), ciks=("1003",))
     assert later.coverage.status.tolist() == ["visible"] and later.facts.ddate.tolist() == [date(2025, 11, 30)]
     with pytest.raises(ValueError):
@@ -1144,8 +1173,7 @@ def test_the_audit_counts_coverage_sizes_duplicates_units_and_scale(confirmed):
 
 
 def test_the_audit_refuses_an_index_without_its_receipt_header_or_end(confirmed):
-    (confirmed / "raw" / "full-index" / "2025" / "QTR3").mkdir(parents=True)
-    (confirmed / "raw" / "full-index" / "2025" / "QTR3" / "xbrl.idx").write_bytes(_xbrl_index([]))
+    (confirmed / "raw" / "full-index" / "2025" / "QTR3" / "xbrl.idx").write_bytes(_xbrl_index([]))  # not the receipt's
     with pytest.raises(ValueError, match="receipt"):
         sf.audit(confirmed)
     with pytest.raises(ValueError, match="header"):
@@ -1185,10 +1213,21 @@ def test_build_through_the_command_line_reads_references_from_the_config(tmp_pat
     config.write_text(json.dumps(dict(root=str(root), time_references=[str(_reference(tmp_path / "ref", AGREEING))])))
     assert sf.main(["--config", str(config), "--first-quarter", FIRST, "build"]) == 0
     assert sf.read_manifest(root)[0]["acceptance_check"]["status"] == "confirmed"
-    assert sf.main(["--config", str(config), "--first-quarter", FIRST, "audit"]) == 0  # no index file yet
+    assert sf.main(["--config", str(config), "--first-quarter", FIRST, "audit"]) == 0
     audit = json.loads((root / "audit" / "audit.json").read_text())
-    assert audit["coverage_totals"]["quarters_without_xbrl_index"] == ["2025q3", "2025q4"]
+    assert audit["coverage_totals"]["quarters_without_xbrl_index"] == [] and audit["quarters_below_coverage_floor"] == []
     assert audit["coverage_totals"]["fsds_not_in_xbrl_index"] == 0 and audit["coverage_totals"]["fsds_filings"] == 6
+
+
+def test_a_full_build_needs_every_index_and_an_audit_runs_without_one_on_a_format_check(tmp_path):
+    root = _zips(tmp_path / "root", index=False)
+    with pytest.raises(ValueError, match="xbrl.idx is not on disk"):
+        sf.build(root, bound=BOUND, first_quarter=FIRST)
+    sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True)
+    audit = sf.audit(root, format_check=True)
+    assert audit["coverage_totals"]["quarters_without_xbrl_index"] == ["2025q3", "2025q4"]
+    assert audit["coverage_totals"]["fsds_not_in_xbrl_index"] == 0
+    assert (root / "audit" / "audit-format-check.json").is_file()
 
 
 # --- the re-check's constructs: nothing returned depends on filings after the cut ---------------------------------
@@ -1201,7 +1240,8 @@ def test_files_read_do_not_depend_on_when_a_company_files(confirmed):
     assert later.files_read == never.files_read == {
         "submissions.parquet": later.files_read["submissions.parquet"],
         "facts/2025q3/b11.parquet": later.files_read["facts/2025q3/b11.parquet"],
-        "facts/2025q4/b11.parquet": later.files_read["facts/2025q4/b11.parquet"]}
+        "facts/2025q4/b11.parquet": later.files_read["facts/2025q4/b11.parquet"],
+        "index_missing.parquet": later.files_read["index_missing.parquet"]}
     assert later.facts.empty and never.facts.empty
     for ciks in (("1003",), ("1019",)):
         with pytest.raises(ValueError) as error:
@@ -1215,7 +1255,7 @@ def test_the_reader_exposes_only_cut_independent_attributes(confirmed):
     reader = sf.FundamentalsReader(confirmed, ciks=["1001", "1003"], tags=["Assets", "Revenues"])
     public = {name for name in vars(reader) if not name.startswith("_")}
     assert public == {"ciks", "tags", "manifest_sha256", "store_sha256", "definition_sha256", "definition",
-                      "upper_bound", "first_quarter", "unchecked_quarters_accepted"}
+                      "upper_bound", "first_quarter", "unchecked_quarters_accepted", "known_gaps_acknowledged"}
     assert not any(isinstance(getattr(reader, name), pd.DataFrame) for name in public)
     assert "quarantined" not in reader.definition and set(reader.files_read) >= {"facts/2025q4/b09.parquet"}
 
@@ -1355,7 +1395,7 @@ def test_a_format_check_can_be_limited_to_named_quarters(tmp_path):
         sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True, only_quarters=["2024q4"])
     assert sf.main(["--root", str(root), "--first-quarter", FIRST, "build", "--format-check", "--only-quarter",
                     "2025q4"]) == 0
-    manifest = sf.read_manifest(root, allow_format_check=True)[0]
+    manifest = sf.read_manifest(root, format_check=True)[0]
     assert manifest["quarters_built"] == ["2025q4"] and manifest["quarters_missing"] == ["2025q3"]
 
 
@@ -1391,11 +1431,21 @@ def test_a_qtrs_that_is_not_plain_digits_still_stops_the_build(tmp_path, monkeyp
                  bound=BOUND, first_quarter=FIRST)
 
 
-def test_the_audit_counts_facts_whose_period_ends_long_after_their_filing(tmp_path):
-    far = _num(A1, "Assets", "29230630", 0, "45491")  # kept (a valid date), but reported
-    root = _zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + [far]))
-    sf.build(root, bound=BOUND, first_quarter=FIRST)
-    assert sf.audit(root)["duplicates_and_restatements"]["facts_period_end_over_a_year_after_acceptance"] == 1
+def test_a_fact_whose_period_ends_long_after_its_filing_is_skipped_and_counted(tmp_path, monkeypatch):
+    monkeypatch.setattr(sf, "MAX_SKIPPED_FACT_SHARE", 1.0)
+    far = [_num(A1, "Assets", "29230630", 0, "45491"), _num(A1, "Assets", "20260831", 0, "1")]  # 2923; 391 days on
+    near = _num(A1, "Assets", "20260731", 0, "2")  # 360 days after acceptance: kept
+    root = _zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + far + [near]))
+    manifest = sf.build(root, bound=BOUND, first_quarter=FIRST)
+    q3 = manifest["counts"]["2025q3"]
+    assert q3["facts_skipped_period_end_after_acceptance"] == 2 and q3["facts_kept"] == 9
+    assert sf.audit(root)["duplicates_and_restatements"]["facts_period_end_over_a_year_after_acceptance"] == 0
+
+
+def test_too_many_far_dated_facts_stop_the_build(tmp_path):
+    far = _num(A1, "Assets", "29230630", 0, "45491")  # 1 in 12 rows
+    with pytest.raises(ValueError, match="period end long after acceptance"):
+        sf.build(_zips(tmp_path / "root", q3=_zip_bytes(Q3_SUBS, Q3_NUMS + [far])), bound=BOUND, first_quarter=FIRST)
 
 
 
@@ -1410,3 +1460,123 @@ def test_a_quarter_of_minute_rounded_stamps_is_confirmed_and_never_stored_early(
     assert check["quarters"]["2025q3"]["reference_minus_reading_seconds"] == [-30, 29]
     stored = sf.accepted_instant(datetime(2025, 8, 5, 16, 5))
     assert all(stored >= reference for reference in found.values())
+
+
+# --- after the real data: format checks apart, known gaps, index coverage, audit evidence --------------------------
+
+def test_a_format_check_never_replaces_the_readable_store(tmp_path, monkeypatch):
+    root = _build(tmp_path, monkeypatch)
+    pinned = sf.read_manifest(root)[0]["store_sha256"]
+    before = {p: p.read_bytes() for p in (root / "store").rglob("*") if p.is_file()}
+    sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True, only_quarters=["2025q3"])
+    assert {p: p.read_bytes() for p in (root / "store").rglob("*") if p.is_file()} == before
+    assert sf.read_manifest(root)[0]["store_sha256"] == pinned
+    assert _load(root, date(2025, 12, 1)).store_sha256 == pinned
+    assert sf.read_manifest(root, format_check=True)[0]["quarters_built"] == ["2025q3"]
+
+
+def test_a_build_refuses_to_replace_a_manifest_of_the_other_kind(tmp_path):
+    root = _zips(tmp_path / "root")
+    sf.build(root, bound=BOUND, first_quarter=FIRST, format_check=True)
+    (root / "store").mkdir()
+    (root / "store" / "manifest.json").write_text((root / "store-format-check" / "manifest.json").read_text())
+    with pytest.raises(ValueError, match="format-check manifest"):
+        sf.build(root, bound=BOUND, first_quarter=FIRST)
+
+
+@pytest.mark.parametrize("fields", [
+    [A1, "Assets", "us-gaap/2024", "20250630", "0", "USD", "", "", "5.0000", '"note', 'more"'],  # quoted footnote
+    [A1, "Assets", "us-gaap/2024", "20250630", "0", "USD", '"A=1', 'Sub"', "", "5.0000", ""],  # closes in coreg
+])
+def test_the_rejoin_rule_at_its_edges(tmp_path, monkeypatch, fields):
+    monkeypatch.setattr(sf, "MAX_QUOTED_TAB_SHARE", 1.0)
+    root = _zips(tmp_path / "root", q3=_bad_text_zip("num.txt", _tsv(sf.NUM_COLUMNS, Q3_NUMS) + _num_line(fields)))
+    if fields[6] == "":  # a non-dimensional fact: stops
+        with pytest.raises(ValueError, match="fields"):
+            sf.build(root, bound=BOUND, first_quarter=FIRST)
+    else:  # rejoined and dropped as dimensional: the kept facts are unchanged
+        assert sf.build(root, bound=BOUND, first_quarter=FIRST)["counts"]["2025q3"]["facts_kept"] == 8
+
+
+def test_offsets_at_the_class_edges():
+    base = datetime(2025, 8, 5, 20, 5, tzinfo=UTC)
+    got = {s: sf.classify_acceptance("2025-08-05 16:05:00.0", base + pd.Timedelta(seconds=s))
+           for s in (-31, -30, 29, 30, 60, 61)}
+    assert got[-30] == got[29] == "matches_minute_rounding" and got[30] == got[60] == "reference_later_within_slack"
+    assert got[61] == "reference_later_beyond_slack" and got[-31] == "reference_earlier"
+
+
+GAP = dict(forms=["10-K", "10-Q"], affected_from="2025-07-01", missing="synthetic", effect="synthetic")
+MISSING_10Q = ("1001", "10-Q", "2025-09-10", "0000001001-25-000088")  # in the index, in no zip
+
+
+def _gap_store(tmp_path, monkeypatch, known=True):
+    if known:
+        monkeypatch.setitem(sf.KNOWN_GAPS, "2025q3", GAP)
+    return _gap_build(tmp_path, monkeypatch, [MISSING_10Q, ("9999", "10-Q", "2025-08-12", "0000009999-25-000001")])
+
+
+def _gap_build(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(sf, "MIN_COMPARISONS_PER_QUARTER", 1)
+    root = _zips(tmp_path / "root", extra3=extra)
+    sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=[_reference(tmp_path / "ref", AGREEING)])
+    return root
+
+
+def test_a_new_low_coverage_quarter_stops_a_full_build_until_it_is_a_known_gap(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match=r"\['2025q3'\].*KNOWN_GAPS"):
+        _gap_store(tmp_path, monkeypatch, known=False)
+    sf.build(tmp_path / "root", bound=BOUND, first_quarter=FIRST, format_check=True)  # a format check records it only
+    assert sf.read_manifest(tmp_path / "root", format_check=True)[0]["quarters_below_coverage_floor"] == ["2025q3"]
+
+
+def test_a_known_gap_must_be_acknowledged_and_is_returned_with_every_later_cut(tmp_path, monkeypatch):
+    root = _gap_store(tmp_path, monkeypatch)
+    manifest = sf.read_manifest(root)[0]
+    assert manifest["quarters_below_coverage_floor"] == ["2025q3"] and manifest["outputs"]["index_missing.parquet"]["rows"] == 2
+    assert manifest["known_gaps"]["2025q3"]["measured"]["10-Q"] == dict(found=2, entries=4, share=0.5)
+    with pytest.raises(ValueError, match="acknowledge_known_gaps"):
+        _load(root, date(2025, 12, 1))
+    with pytest.raises(ValueError, match="acknowledge_known_gaps"):
+        _load(root, date(2025, 12, 1), acknowledge_known_gaps=["2025q3", "2016q3"])
+    read = _load(root, date(2025, 12, 1), acknowledge_known_gaps=["2025q3"])
+    assert [g["quarter"] for g in read.known_gaps] == ["2025q3"] and read.known_gaps[0]["affected_from"] == "2025-07-01"
+    reader = sf.FundamentalsReader(root, ciks=["1001"], tags=TAGS, acknowledge_known_gaps=["2025q3"])
+    assert reader.known_gaps_acknowledged == ("2025q3",)
+
+
+def test_missing_index_filings_are_counted_only_once_public_at_the_cut(tmp_path, monkeypatch):
+    root = _gap_store(tmp_path, monkeypatch)
+    options = dict(acknowledge_known_gaps=["2025q3"], allow_uncovered=True)
+    cuts = {date(2025, 9, 10): (0, False), date(2025, 9, 11): (1, True), date(2025, 12, 1): (1, False)}
+    for cut, (missing, stale) in cuts.items():  # filed 09-10: counted from midnight after; A3 (11-04) supersedes it
+        row = _load(root, cut, ciks=("1001",), **options).coverage.iloc[0]
+        assert (row.index_filings_missing, row.latest_may_be_stale) == (missing, stale), cut
+    never = _load(root, date(2025, 8, 12), ciks=("9999",), **options).coverage.iloc[0]
+    assert (never.status, never.index_filings_missing) == ("no_filing_visible", 0)  # filed 08-12: not yet at its start
+    later = _load(root, date(2025, 8, 13), ciks=("9999",), **options).coverage.iloc[0]
+    assert (later.status, later.index_filings_missing, later.latest_may_be_stale) == ("no_filing_visible", 1, True)
+
+
+def test_the_acceptance_check_reports_forms_and_the_largest_margin_before_correction(confirmed):
+    check = sf.read_manifest(confirmed)[0]["acceptance_check"]
+    assert check["by_form"]["10-Q"] == dict(compared=3, filings=5) and check["by_form"]["10-Q/A"]["compared"] == 1
+    assert check["quarters"]["2025q3"]["largest_reference_minus_stored_seconds"] == -60  # A1 and B1 exact: -60 s
+    assert check["quarters"]["2025q4"]["largest_reference_minus_stored_seconds"] == -60
+
+
+def test_the_audit_reports_the_qtrs_histogram_and_the_build_coverage(confirmed):
+    result = sf.audit(confirmed)
+    assert result["qtrs_histogram"] == {0: 6, 1: 6}
+    assert result["quarters_below_coverage_floor"] == [] and result["index_coverage"]["2025q3"]["10-Q"]["share"] == 1.0
+
+
+def test_unknown_quarter_names_are_refused_by_the_reader(confirmed):
+    with pytest.raises(ValueError, match="does not hold"):
+        _load(confirmed, date(2025, 12, 1), accept_unchecked_quarters=["2016q3"])
+
+
+def test_the_rule_pin_covers_the_production_range():
+    assert sf.RULE_GRID == (date(2013, 12, 1), date(2026, 1, 31))
+    assert sf.RULE_GRID[0] < sf.window_start(sf.DEFAULT_FIRST_QUARTER).date() - pd.Timedelta(days=30)
+    assert sf.RULE_GRID[1] >= sf.bound_end(sf.DEFAULT_UPPER_BOUND).date() + pd.Timedelta(days=30)

@@ -28,9 +28,13 @@ checkout, holds everything; the private config file may name ``root`` and ``time
   is never logged, written, or put into an error message. To fetch two quarters for a format check, run fetch twice
   with narrow windows (``--first-quarter 2014q1 --upper-bound 2014-03-31`` and ``--first-quarter 2025q4``); receipts
   are kept by file name, so a later full fetch keeps them.
-* ``build`` (no network): the planned zips into ``<root>/store/``. Every quarter of the window must be on disk, unless
-  ``--format-check``: then the quarters on disk are built, the manifest says ``format_check`` and lists the quarters
-  missing, and the reader refuses the store (only ``audit`` reads it). Streaming: each zip is opened once, hashed
+* ``build`` (no network): the planned zips into ``<root>/store/``. Every quarter of the window must be on disk with
+  its ``xbrl.idx``, unless ``--format-check``: then the quarters on disk are built into the separate
+  ``<root>/store-format-check/`` (never into ``store/``, so a readable store is never replaced), the manifest says
+  ``format_check`` and lists the quarters missing, and no reader opens it (only ``audit --format-check`` does). Each
+  quarter's ``xbrl.idx`` is compared with the zips: the 10-K and 10-Q coverage is recorded, a quarter below
+  ``COVERAGE_FLOOR`` that is not in ``KNOWN_GAPS`` stops a full build, and the index entries of ``MISSING_INDEX_FORMS``
+  that are in no zip are stored (``index_missing.parquet``: CIK, form, filing date, accession). Streaming: each zip is opened once, hashed
   through that same descriptor and checked against its receipt and against the last build's hash, and its tables are
   read as streams of the archive. ``sub.txt`` (a few thousand filings) is read whole; ``num.txt`` is read row by row
   into ``FACT_BUCKETS`` CIK buckets, each flushed to its own Parquet file every ``DEFAULT_BUCKET_ROWS`` rows, so at most
@@ -65,7 +69,9 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   ``reference_later_within_slack`` (+30 s up to the slack: a disagreement, but the stored instant is still not early),
   ``reference_later_beyond_slack`` (the stored instant would precede the real acceptance: unsafe), ``reads_utc`` (the
   field is the UTC clock) and ``reference_earlier`` (any other: a disagreement on the safe side). A compared filing whose
-  reference instant is later than the stored one takes the reference instant (``accepted_basis`` ``reference``), so
+  reference instant is later than the stored one takes the reference instant (``accepted_basis`` ``reference``; the
+  other bases are ``fsds_checked``, ``fsds_unchecked`` and ``later_listing``: an accession listed in two zips whose later
+  listing reads a later acceptance), so
   after the check no compared filing's stored acceptance precedes its reference; the build verifies that per quarter.
   A quarter is ``confirmed`` when at least ``MIN_COMPARISONS_PER_QUARTER`` of its filings were compared, at least
   ``ACCEPTANCE_CONFIRM_SHARE`` of them match the minute rounding and at most ``MAX_EARLIER_SHARE`` were beyond the
@@ -80,7 +86,9 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   filing date is on or before the bound; any other is dropped and only counted. An accession listed in two zips is kept
   from the earlier zip; its two listings are compared field by field (``conflicts`` in the manifest).
 * Kept facts: ``num.txt`` rows with empty ``segments`` (no dimensions) and empty ``coreg`` (the consolidated entity)
-  and a nonempty value; the others are counted per zip. Kept per fact: CIK, accession, taxonomy (the version's prefix,
+  and a nonempty value, less two kinds of data error skipped and counted per zip under ``MAX_SKIPPED_FACT_SHARE``: a
+  ``qtrs`` above 999, and a period end more than ``MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS`` after the filing's
+  acceptance (not an as-filed amount); the others are counted per zip. Kept per fact: CIK, accession, taxonomy (the version's prefix,
   such as ``us-gaap`` or ``ifrs``, or ``custom`` when the version is an accession: a company's own tag), tag, version,
   ``ddate`` (period end, rounded to a month end by the SEC), ``qtrs`` (duration in quarters, 0 for an instant), unit,
   value (exact, four decimals) and the line in ``num.txt``. The filing's fields (form, acceptance and public instants,
@@ -102,6 +110,13 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   unreliable). Residual risk of this choice: before the evidence instant, a quarantined company's uncompared filings
   are read at the stored FSDS reading, which for this company was shown wrong once; every compared filing is
   corrected, and the per-quarter cap of ``MAX_EARLIER_SHARE`` early readings bounds how often that reading is wrong.
+
+Known gaps: the SEC's 2016q3 zip lacks many 10-K and 10-Q filings that its index lists (``KNOWN_GAPS``). A reader
+must name every known gap of the store in ``acknowledge_known_gaps`` (decided once, before any cut); every result whose
+cut is on or after a gap's ``affected_from`` returns its record, and coverage reports per company the index entries
+missing from the store that were filed by the cut (``index_filings_missing``; an entry counts from midnight New York
+after its filing date, when it was certainly public) and whether one of them is newer than the company's latest
+visible filing (``latest_may_be_stale``). This also covers the scattered misses of other quarters.
 
 Reading: ``FundamentalsReader(root, ciks=..., tags=...)`` checks the manifest against the running code (schema,
 definition with ``rule_fingerprint``, the hash of this file) and reads, once each and hashed from the same bytes it
@@ -129,8 +144,8 @@ Seams left for later work, not done here: mapping CIKs to the licensed price fil
 derived from year-to-date values; ratios; any special handling of IFRS filers (their facts are stored as filed, under
 their own taxonomy).
 
-FORMAT ASSUMPTIONS, checked on the 2014q1 and 2025q4 zips (the full-index layouts are not yet checked on a real
-file); each fails loudly if wrong:
+FORMAT ASSUMPTIONS, checked on all 48 real zips of 2014q1-2025q4 and their xbrl.idx files (form.idx not yet seen on
+a real file); each fails loudly if wrong:
 ``FSDS_MEMBERS`` and ``FSDS_OPTIONAL_MEMBERS``, ``SUB_COLUMNS``, ``NUM_COLUMNS`` (with ``segments``: older eras may lack
 it), ``TAG_COLUMNS``, ``PRE_COLUMNS``, tab-separated UTF-8 without quoting and with a header row, ``ACCEPTED_TEXT``,
 ``YYYYMMDD`` dates, ``FY_TEXT``, ``FP_TEXT``, ``VALUE_TEXT``, ``QTRS_TEXT``, ``VERSION_TEXT``, every ``num.txt``
@@ -251,6 +266,11 @@ MAX_QUOTED_TAB_SHARE = 0.0001
 # period) is a data error in that one fact: it is skipped and counted (``facts_skipped_qtrs_over_999``), never
 # repaired; more than this share of a zip's rows stops the build. A qtrs that is not all digits still stops it.
 MAX_SKIPPED_FACT_SHARE = 0.0001
+# A kept fact whose period ends more than this many days after its filing's acceptance (as the zip reads it) cannot be
+# an as-filed amount: it is a tagging error (real files hold period ends in 2201 and 2923). It is skipped and counted
+# (``facts_skipped_period_end_after_acceptance``) under the same cap as the qtrs rule, never repaired, so a trial that
+# takes a company's latest period end is never led to one.
+MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS = 366
 FACT_BUCKETS = 16
 DEFAULT_BUCKET_ROWS = 20_000
 WARM_UP_MONTHS = 15
@@ -275,6 +295,28 @@ SCALE_JUMP = 900.0
 AUDIT_EXAMPLES = 20
 
 RAW_DIR, PLAN_DIR, STORE_DIR, AUDIT_DIR, TMP_DIR, REJECTED_DIR = "raw", "plan", "store", "audit", "tmp", "rejected"
+FORMAT_CHECK_DIR = "store-format-check"  # a format check never writes into store/
+INDEX_MISSING_FILE = "index_missing.parquet"
+# Coverage against xbrl.idx (index entries found in any zip) below this share for a form flags the quarter; a full
+# build refuses a flagged quarter that is not a known gap, so a new gap cannot pass silently.
+COVERAGE_FLOOR = 0.98
+COVERAGE_FORMS = ("10-K", "10-Q")
+# Index entries of these forms missing from every zip are stored (index data, public on their filing date) so the
+# reader can say which companies' values may be stale.
+MISSING_INDEX_FORMS = ("10-K", "10-K/A", "10-Q", "10-Q/A", "10-KT", "10-KT/A", "10-QT", "10-QT/A", "20-F", "20-F/A",
+                       "40-F", "40-F/A")
+# Gaps in the SEC's data set, measured against xbrl.idx and recorded here (the definition hashes them). A reader must
+# acknowledge each one it reads past; every result whose cut is on or after ``affected_from`` returns the record.
+KNOWN_GAPS: dict[str, dict[str, Any]] = {
+    "2016q3": dict(
+        forms=["10-K", "10-Q"], affected_from="2016-07-01",
+        missing="10-K and 10-Q filings listed in the EDGAR xbrl.idx of 2016 QTR3, most of them filed in September 2016, "
+                "are in no FSDS zip (measured coverage in the manifest's known_gaps)",
+        effect="a company's latest values can be stale from the missing filing's date on; first-reported values for "
+               "periods that a missing filing first reported come from a later filing's comparative column, at every "
+               "later cut; coverage reports the missing index entries per company")}
+INDEX_MISSING_SCHEMA = pa.schema([("cik", pa.int64()), ("form", pa.string()), ("filed", pa.date32()),
+                                  ("accession", pa.string()), ("index_quarter", pa.string())])
 RECEIVED_FILE, FETCH_LOCK, LOCK_FILE, MANIFEST_FILE = "received.jsonl", "fetch.lock", "fundamentals.lock", "manifest.json"
 SUBMISSIONS_FILE, FACTS_DIR, QUARANTINE_FILE = "submissions.parquet", "facts", "quarantine.jsonl"
 CONFIG_KEYS = {"root", "time_references"}
@@ -433,7 +475,12 @@ def definition(bound: str, first_quarter: str) -> dict[str, Any]:
                            f"later_zip_posting_quarter_end_plus_{FSDS_POSTING_LAG_DAYS}d_0600_new_york_"
                            "recorded_only_by_full_non_refuted_builds",
                 buckets=FACT_BUCKETS,
-                warm_up_months=WARM_UP_MONTHS, reader_key=FACT_KEY)
+                warm_up_months=WARM_UP_MONTHS, reader_key=FACT_KEY,
+                facts_skipped=dict(qtrs_over=999, period_end_after_acceptance_days=MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS,
+                                   max_share=MAX_SKIPPED_FACT_SHARE),
+                index=dict(coverage_floor=COVERAGE_FLOOR, coverage_forms=list(COVERAGE_FORMS),
+                           missing_forms=list(MISSING_INDEX_FORMS), missing_visible_from="midnight_new_york_after_filed"),
+                known_gaps={q: KNOWN_GAPS[q] for q in window_quarters(first_quarter, bound) if q in KNOWN_GAPS})
 
 
 def definition_hash(bound: str, first_quarter: str) -> str:
@@ -1049,7 +1096,8 @@ def rejoin_quoted_segments(row: list[str], segments: int, width: int) -> list[st
     return row[:segments] + ["\t".join(row[segments:close + 1])] + row[close + 1:]
 
 
-def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[str, int], dropped: dict[str, str],
+def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[str, tuple[int, int]],
+                dropped: dict[str, str],
                 out: Path, counts: Counter[str], bucket_rows: int) -> tuple[dict[int, int], list[str]]:
     """Stream ``num.txt`` into ``FACT_BUCKETS`` files by CIK (each written to a partial file, then moved), flushing a
     bucket every ``bucket_rows`` rows. Returns the rows per bucket and the header."""
@@ -1077,8 +1125,8 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
                 row = rejoined
             counts["num_rows"] += 1
             adsh = row[i_adsh]
-            cik = kept.get(adsh)
-            if cik is None:
+            filing = kept.get(adsh)
+            if filing is None:
                 reason = dropped.get(adsh)
                 if reason is None:
                     raise ValueError(f"{label}/num.txt line {line}: accession {adsh!r} is not in the zip's sub.txt")
@@ -1107,6 +1155,10 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             day = days.get(ddate)
             if day is None:
                 day = days[ddate] = _day(ddate, f"{label}/num.txt line {line} ddate")
+            cik, accepted_day = filing
+            if day.toordinal() > accepted_day + MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS:
+                counts["facts_skipped_period_end_after_acceptance"] += 1
+                continue
             bucket = cik % FACT_BUCKETS
             buffer = buffers[bucket]
             for name, item in zip(names, (cik, adsh, taxonomy, tag, version, day, int(qtrs), uom, value, line)):
@@ -1123,10 +1175,11 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
     if quoted > MAX_QUOTED_TAB_SHARE * counts["num_rows"]:
         raise ValueError(f"{label}/num.txt: {quoted} of {counts['num_rows']} rows hold a quoted segments value with tabs, "
                          f"more than {MAX_QUOTED_TAB_SHARE:.2%}; the layout is not the one this build reads")
-    skipped = counts["facts_skipped_qtrs_over_999"]
+    skipped = counts["facts_skipped_qtrs_over_999"] + counts["facts_skipped_period_end_after_acceptance"]
     if skipped > MAX_SKIPPED_FACT_SHARE * counts["num_rows"]:
-        raise ValueError(f"{label}/num.txt: {skipped} of {counts['num_rows']} rows have a qtrs above 999, more than "
-                         f"{MAX_SKIPPED_FACT_SHARE:.2%}; that is not a stray data error")
+        raise ValueError(f"{label}/num.txt: {skipped} of {counts['num_rows']} rows were skipped as data errors (a qtrs "
+                         f"above 999 or a period end long after acceptance), more than {MAX_SKIPPED_FACT_SHARE:.2%}; "
+                         "that is not a stray data error")
     for partial, target in zip(partials, targets):
         os.replace(partial, target)
     counts["facts_kept"] += sum(written.values())
@@ -1137,6 +1190,7 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
 class ZipRead:
     kept: list[Listing]
     relisted: list[Listing]
+    listed: set[str]
     counts: Counter[str]
     sha256: str
     rows: dict[int, int]
@@ -1172,9 +1226,10 @@ def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: st
                 raw.close()
                 headers[member] = header
             kept, relisted, dropped, headers["sub.txt"] = read_submissions(archive, label, quarter, bound, seen, counts)
-            rows, headers["num.txt"] = write_facts(archive, label, quarter, {k.adsh: k.cik for k in kept}, dropped,
+            rows, headers["num.txt"] = write_facts(archive, label, quarter, {k.adsh: (k.cik, k.accepted_utc.date().toordinal()) for k in kept}, dropped,
                                                    out, counts, bucket_rows)
-    return ZipRead(kept, relisted, counts, sha, rows, headers)
+    listed = {k.adsh for k in kept} | {k.adsh for k in relisted} | set(dropped)
+    return ZipRead(kept, relisted, listed, counts, sha, rows, headers)
 
 
 def _reference_rows(path: Path) -> tuple[list[Any], list[Any]]:
@@ -1268,16 +1323,25 @@ def quarter_status(classes: Counter[str]) -> str:
     return "confirmed"
 
 
-def acceptance_check(frame: pd.DataFrame, found: dict[str, datetime]) -> tuple[dict[str, Any], dict[str, str]]:
-    """Per source quarter, the classes of the compared filings and the quarter's status, and the store's status; with
-    the class of every compared accession. ``frame`` holds ``adsh``, ``accepted_text`` and ``source_file``."""
-    per: dict[str, Counter[str]] = {q: Counter() for q in sorted(set(frame.source_file.str.removesuffix(".zip")))}
+def acceptance_check(frame: pd.DataFrame, found: dict[str, datetime],
+                     quarters_built: Iterable[str] = ()) -> tuple[dict[str, Any], dict[str, str]]:
+    """Per source quarter (every built quarter, one without filings included), the classes of the compared filings and
+    the quarter's status, and the store's status; with the class of every compared accession. ``frame`` holds
+    ``adsh``, ``accepted_text``, ``source_file`` and optionally ``form``."""
+    names = set(frame.source_file.str.removesuffix(".zip")) | set(quarters_built)
+    per: dict[str, Counter[str]] = {q: Counter() for q in sorted(names)}
     spans: dict[str, list[float]] = {}
+    margins: dict[str, float] = {}
     classes: dict[str, str] = {}
-    for adsh, text, source in zip(frame.adsh, frame.accepted_text, frame.source_file):
+    forms = frame.form if "form" in frame else pd.Series([""] * len(frame), index=frame.index)
+    by_form: dict[str, Counter[str]] = {}
+    for adsh, text, source, form in zip(frame.adsh, frame.accepted_text, frame.source_file, forms):
+        tally = by_form.setdefault(str(form), Counter())
+        tally["filings"] += 1
         reference = found.get(adsh)
         if reference is None:
             continue
+        tally["compared"] += 1
         kind = classify_acceptance(text, reference)
         classes[adsh] = kind
         quarter = source.removesuffix(".zip")
@@ -1285,13 +1349,18 @@ def acceptance_check(frame: pd.DataFrame, found: dict[str, datetime]) -> tuple[d
         offset = reference_offset(text, reference)
         span = spans.setdefault(quarter, [offset, offset])
         span[0], span[1] = min(span[0], offset), max(span[1], offset)
+        wall = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+        margin = (reference - accepted_instant(wall)).total_seconds()  # before any correction; at most -31 s if safe
+        margins[quarter] = max(margins.get(quarter, margin), margin)
     quarters = {q: dict(status=quarter_status(c), compared=sum(c.values()),
                         classes={k: c[k] for k in ACCEPTANCE_CLASSES},
-                        reference_minus_reading_seconds=[int(v) for v in spans[q]] if q in spans else None)
+                        reference_minus_reading_seconds=[int(v) for v in spans[q]] if q in spans else None,
+                        largest_reference_minus_stored_seconds=int(margins[q]) if q in margins else None)
                 for q, c in per.items()}
     statuses = {entry["status"] for entry in quarters.values()}
     status = ("refuted" if "refuted" in statuses else "confirmed" if statuses == {"confirmed"} else "unchecked")
-    return dict(status=status, quarters=quarters, compared=sum(q["compared"] for q in quarters.values())), classes
+    return dict(status=status, quarters=quarters, compared=sum(q["compared"] for q in quarters.values()),
+                by_form={f: dict(sorted(c.items())) for f, c in sorted(by_form.items())}), classes
 
 
 def store_hash(definition_sha: str, outputs: dict[str, dict[str, Any]], quarantined: dict[str, Any],
@@ -1339,7 +1408,7 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
         raise ValueError("bucket_rows must be positive")
     references = list(time_references or [])
     root = trial.outside_every_checkout(root)
-    raw, out = root / RAW_DIR, root / STORE_DIR
+    raw, out = root / RAW_DIR, root / (FORMAT_CHECK_DIR if format_check else STORE_DIR)
     quarters = window_quarters(first_quarter, bound)
     end = bound_end(bound)
     with _lock(root / LOCK_FILE, "build or audit"), _lock(raw / FETCH_LOCK, "fetch or build"):
@@ -1356,8 +1425,16 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                              "first, or build with --format-check (never readable by a trial)")
         if not present:
             raise ValueError("no quarter zip of the window is on disk")
+        without_index = [q for q in present if not (raw / index_name(q)).is_file()]
+        if without_index and not format_check:
+            raise ValueError(f"xbrl.idx is not on disk for {len(without_index)} quarter(s) (e.g. {without_index[0]}); a "
+                             "full build compares every quarter with its index: run fetch first")
         previous = _previous_manifest(out)
+        if previous and bool(previous.get("format_check")) != format_check:
+            raise ValueError(f"{out} holds a {'format-check' if previous.get('format_check') else 'full'} manifest; this "
+                             "build would replace it with the other kind: refused")
         seen: set[str] = set()
+        listed: set[str] = set()
         kept: list[Listing] = []
         relisted: list[Listing] = []
         per_zip: dict[str, dict[str, int]] = {}
@@ -1370,6 +1447,7 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                               previous_sha=(previous.get("sources") or {}).get(name),
                               accept_changed=accept_changed_sources)
             seen.update(k.adsh for k in result.kept)
+            listed |= result.listed
             kept.extend(result.kept)
             relisted.extend(result.relisted)
             per_zip[quarter] = dict(sorted(result.counts.items()))
@@ -1384,6 +1462,16 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             LOGGER.info("SEC_FUNDAMENTALS_BUILT_QUARTER", extra=dict(quarter=quarter, facts=sum(result.rows.values()),
                                                                       filings=len(result.kept)))
         changed = [s["file"] for s in sources if (previous.get("sources") or {}).get(s["file"], s["sha256"]) != s["sha256"]]
+        coverage, missing_rows = index_against_store(raw, receipts, [q for q in present if q not in without_index],
+                                                     listed)
+        flagged = [q for q, forms in coverage.items()
+                   if any(v["share"] is not None and v["share"] < COVERAGE_FLOOR for v in forms.values())]
+        unknown_gaps = [q for q in flagged if q not in KNOWN_GAPS]
+        if unknown_gaps and not format_check:
+            raise ValueError(f"quarter(s) {unknown_gaps} cover less than {COVERAGE_FLOOR:.0%} of their 10-K or 10-Q "
+                             "index entries and are not known gaps: investigate, then record them in KNOWN_GAPS")
+        if unknown_gaps:
+            LOGGER.warning("SEC_FUNDAMENTALS_UNKNOWN_GAP", extra=dict(quarters=",".join(unknown_gaps)))
         by_adsh = {k.adsh: k for k in kept}
         basis = dict.fromkeys(by_adsh, "fsds_unchecked")
         evidence: dict[str, tuple[str, datetime]] = {}
@@ -1407,9 +1495,10 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
         if conflicts:
             LOGGER.warning("SEC_FUNDAMENTALS_LISTING_CONFLICTS", extra=dict(conflicts=len(conflicts)))
         frame = pd.DataFrame(dict(adsh=[k.adsh for k in kept], accepted_text=[k.accepted_text for k in kept],
+                                  form=[k.form for k in kept],
                                   source_file=[f"{k.quarter}.zip" for k in kept]))
         found, reference_summary = reference_times(references, set(by_adsh), end)
-        check, classes = acceptance_check(frame, found)
+        check, classes = acceptance_check(frame, found, present)
         check.update(reference_summary)
         for adsh, kind in classes.items():
             listing = by_adsh[adsh]
@@ -1462,6 +1551,12 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
         pq.write_table(table, partial, compression="zstd")
         os.replace(partial, out / SUBMISSIONS_FILE)
         outputs[SUBMISSIONS_FILE] = dict(sha256=digest(out / SUBMISSIONS_FILE), rows=table.num_rows)
+        missing_table = pa.Table.from_pylist(missing_rows, schema=INDEX_MISSING_SCHEMA).sort_by(
+            [("cik", "ascending"), ("filed", "ascending"), ("accession", "ascending")])
+        partial = out / f".{INDEX_MISSING_FILE}.partial"
+        pq.write_table(missing_table, partial, compression="zstd")
+        os.replace(partial, out / INDEX_MISSING_FILE)
+        outputs[INDEX_MISSING_FILE] = dict(sha256=digest(out / INDEX_MISSING_FILE), rows=missing_table.num_rows)
         definition_sha = definition_hash(bound, first_quarter)
         totals = sum((Counter(c) for c in per_zip.values()), Counter()) + counts
         manifest = dict(
@@ -1471,6 +1566,8 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             built_at_utc=datetime.now(UTC).strftime(STAMP), code_sha256=code_hashes(), pyarrow_version=pa.__version__,
             bucket_rows=bucket_rows, sources={s["file"]: s["sha256"] for s in sources}, source_details=sources,
             sources_changed=changed, accept_changed_sources=accept_changed_sources, headers_seen=headers,
+            index_coverage=coverage, quarters_below_coverage_floor=flagged, quarters_without_xbrl_index=without_index,
+            known_gaps={q: dict(KNOWN_GAPS[q], measured=coverage.get(q)) for q in present if q in KNOWN_GAPS},
             outputs=outputs, store_sha256=store_hash(definition_sha, outputs, quarantined, check, format_check),
             quarantined=quarantined, quarantine_not_recorded={} if record else candidates, conflicts=conflicts,
             acceptance_check=check,
@@ -1488,16 +1585,25 @@ def _note(evidence: dict[str, tuple[str, datetime]], cik: str, reason: str, when
 
 # --- read -----------------------------------------------------------------------------------------------------------
 
-def read_manifest(root: Path, *, allow_format_check: bool = False) -> tuple[dict[str, Any], str]:
-    """The store's manifest and the SHA-256 of its bytes, refused unless its bound passes ``check_upper_bound``, its
-    schema, parser version, definition (with the rule fingerprint) and code hash are those of the running code (else:
-    rerun build), its own ``store_sha256`` verifies, and it is not a format-check build (unless asked: audit only)."""
-    data = (root.resolve() / STORE_DIR / MANIFEST_FILE).read_bytes()
+def _directory(root: Path, format_check: bool) -> Path:
+    return root.resolve() / (FORMAT_CHECK_DIR if format_check else STORE_DIR)
+
+
+def read_manifest(root: Path, *, format_check: bool = False) -> tuple[dict[str, Any], str]:
+    """The manifest of ``store/`` (or, with ``format_check``, of the separate format-check directory, which only
+    ``audit`` reads) and the SHA-256 of its bytes, refused unless it is of the kind asked, its bound passes
+    ``check_upper_bound``, its schema, parser version, definition (with the rule fingerprint) and code hash are those of
+    the running code (else: rerun build), and its own ``store_sha256`` verifies."""
+    path = _directory(root, format_check) / MANIFEST_FILE
+    if not path.is_file() and not format_check and (_directory(root, True) / MANIFEST_FILE).is_file():
+        raise ValueError("this root holds only a format-check build of part of the window; it is never read by a trial")
+    data = path.read_bytes()
     manifest: dict[str, Any] = json.loads(data)
     if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("parser_version") != PARSER_VERSION:
         raise ValueError(f"the store manifest is not a {MANIFEST_SCHEMA} / {PARSER_VERSION} manifest; rerun build")
-    if manifest.get("format_check") and not allow_format_check:
-        raise ValueError("this store is a format-check build of part of the window; it is never read by a trial")
+    if bool(manifest.get("format_check")) != format_check:
+        raise ValueError("this store is a format-check build of part of the window; it is never read by a trial"
+                         if manifest.get("format_check") else "a full store's manifest sits in the format-check place")
     first = str(manifest.get("first_quarter"))
     bound = check_upper_bound(str(manifest.get("upper_bound")), first)
     if manifest.get("definition_sha256") != definition_hash(bound, first) or manifest.get("definition") != definition(
@@ -1516,7 +1622,7 @@ def read_manifest(root: Path, *, allow_format_check: bool = False) -> tuple[dict
 
 def _verified(root: Path, manifest: dict[str, Any], name: str) -> bytes:
     """A stored file's bytes, read once and refused unless their hash is the manifest's."""
-    data = (root.resolve() / STORE_DIR / name).read_bytes()
+    data = (_directory(root, bool(manifest.get("format_check"))) / name).read_bytes()
     if hashlib.sha256(data).hexdigest() != manifest["outputs"][name]["sha256"]:
         raise ValueError(f"{name} is not the file the build wrote (sha256 differs); rerun build")
     return data
@@ -1528,7 +1634,9 @@ class FundamentalsRead:
     hashes a trial pins."""
 
     facts: pd.DataFrame
-    coverage: pd.DataFrame  # cik, status (COVERAGE_STATUSES), filings_visible
+    # cik, status (COVERAGE_STATUSES), filings_visible, index_filings_missing (xbrl.idx entries of MISSING_INDEX_FORMS
+    # filed by the cut that are in no zip), latest_may_be_stale (one of them is newer than the latest visible filing)
+    coverage: pd.DataFrame
     as_of_utc: datetime
     history_complete_from_utc: datetime
     store_sha256: str
@@ -1536,6 +1644,7 @@ class FundamentalsRead:
     definition_sha256: str
     acceptance_check: str
     unchecked_quarters_accepted: tuple[str, ...]
+    known_gaps: tuple[dict[str, Any], ...]  # the acknowledged gaps whose effect has begun by the cut
     files_read: dict[str, str]
 
 
@@ -1574,7 +1683,8 @@ class FundamentalsReader:
     whole window, so it never depends on the cut."""
 
     def __init__(self, root: Path, *, ciks: Iterable[str | int], tags: Iterable[str], include_custom: bool = False,
-                 accept_unchecked_quarters: Iterable[str] = (), expected_store_sha256: str | None = None):
+                 accept_unchecked_quarters: Iterable[str] = (), acknowledge_known_gaps: Iterable[str] = (),
+                 expected_store_sha256: str | None = None):
         self.ciks = sorted({str(int(str(c))) for c in ciks}, key=int)
         self.tags = sorted({str(t) for t in tags})
         if not self.ciks or not self.tags:
@@ -1591,6 +1701,18 @@ class FundamentalsReader:
         if refuted:
             raise ValueError(f"the acceptance-time reading of this store is refuted in {refuted}; it is never read")
         accepted = {str(q) for q in accept_unchecked_quarters}
+        if sorted(accepted - set(quarters)):
+            raise ValueError(f"accept_unchecked_quarters names quarters this store does not hold: "
+                             f"{sorted(accepted - set(quarters))}")
+        gaps = manifest["definition"]["known_gaps"]
+        acknowledged = {str(q) for q in acknowledge_known_gaps}
+        if sorted(acknowledged - set(gaps)) or sorted(set(gaps) - acknowledged):
+            raise ValueError(f"this store has known gaps {sorted(gaps)} (see KNOWN_GAPS: what is missing and how it "
+                             f"affects later values); name each in acknowledge_known_gaps to read it, and only those "
+                             f"(given {sorted(acknowledged)})")
+        self.known_gaps_acknowledged = tuple(sorted(acknowledged))
+        self._gaps = tuple(dict(quarter=q, **gaps[q], measured=(manifest.get("known_gaps") or {}).get(q, {}).get(
+            "measured")) for q in sorted(gaps))
         unchecked = sorted(q for q, status in quarters.items() if status == "unchecked")
         if sorted(set(unchecked) - accepted):
             raise ValueError(f"the acceptance-time reading of quarters {sorted(set(unchecked) - accepted)} was not "
@@ -1617,6 +1739,12 @@ class FundamentalsReader:
                 files_read[name] = manifest["outputs"][name]["sha256"]
                 tables.append(table.set_column(table.schema.get_field_index("value"), "value_text",
                                                table.column("value").cast(pa.string())))
+        index = pq.read_table(pa.BufferReader(_verified(root, manifest, INDEX_MISSING_FILE)),
+                              filters=[("cik", "in", numbers)], columns=["cik", "filed"]).to_pandas()
+        files_read[INDEX_MISSING_FILE] = manifest["outputs"][INDEX_MISSING_FILE]["sha256"]
+        visible_from = [_new_york_midnight(day + timedelta(days=1)) for day in index.filed]
+        self._index_missing = pd.DataFrame(dict(cik=index.cik.astype(str), visible_from=pd.to_datetime(
+            visible_from, utc=True) if visible_from else pd.Series([], dtype="datetime64[ns, UTC]")))
         self._files_read = files_read
         schema = pa.schema([f if f.name != "value" else pa.field("value_text", pa.string())
                             for f in FACT_SCHEMA if f.name in READ_COLUMNS])
@@ -1653,8 +1781,15 @@ class FundamentalsReader:
         held = {c for c, e in self._quarantined.items() if pd.Timestamp(e["effective_from_utc"]) <= stamp}
         statuses = ["quarantined" if c in held else "visible" if counts.get(c, 0) else "no_filing_visible"
                     for c in self.ciks]
-        coverage = pd.DataFrame(dict(cik=self.ciks, status=statuses,
-                                     filings_visible=[int(counts.get(c, 0)) for c in self.ciks]))
+        latest = visible.groupby("cik").public_utc.max()
+        known = self._index_missing[self._index_missing.visible_from <= stamp]  # filed by the cut, so public then
+        missing = known.groupby("cik").size()
+        newest = known.groupby("cik").visible_from.max()
+        coverage = pd.DataFrame(dict(
+            cik=self.ciks, status=statuses, filings_visible=[int(counts.get(c, 0)) for c in self.ciks],
+            index_filings_missing=[int(missing.get(c, 0)) for c in self.ciks],
+            latest_may_be_stale=[bool(c in newest.index and (c not in latest.index or newest[c] > latest[c]))
+                                 for c in self.ciks]))
         refused = coverage[coverage.status != "visible"]
         if len(refused) and not allow_uncovered:
             none = refused[refused.status == "no_filing_visible"].cik.tolist()
@@ -1674,16 +1809,20 @@ class FundamentalsReader:
                                 store_sha256=self.store_sha256, manifest_sha256=self.manifest_sha256,
                                 definition_sha256=self.definition_sha256, acceptance_check=self._acceptance,
                                 unchecked_quarters_accepted=self.unchecked_quarters_accepted,
+                                known_gaps=tuple(g for g in self._gaps
+                                                 if cutoff >= _new_york_midnight(date.fromisoformat(g["affected_from"]))),
                                 files_read=self.files_read)
 
 
 def load_fundamentals(as_of: date | datetime, *, root: Path, ciks: Iterable[str | int], tags: Iterable[str],
                       include_custom: bool = False, allow_uncovered: bool = False,
-                      accept_unchecked_quarters: Iterable[str] = (), allow_incomplete_history: bool = False,
+                      accept_unchecked_quarters: Iterable[str] = (), acknowledge_known_gaps: Iterable[str] = (),
+                      allow_incomplete_history: bool = False,
                       expected_store_sha256: str | None = None) -> FundamentalsRead:
     """One cut: ``FundamentalsReader(...).as_of(as_of)``. For many cuts, keep one ``FundamentalsReader``."""
     reader = FundamentalsReader(root, ciks=ciks, tags=tags, include_custom=include_custom,
                                 accept_unchecked_quarters=accept_unchecked_quarters,
+                                acknowledge_known_gaps=acknowledge_known_gaps,
                                 expected_store_sha256=expected_store_sha256)
     return reader.as_of(as_of, allow_uncovered=allow_uncovered, allow_incomplete_history=allow_incomplete_history)
 
@@ -1735,6 +1874,32 @@ def parse_index(text: str, kind: str, label: str) -> Iterator[IndexEntry]:
             raise ValueError(f"{label} line {number}: CIK {cik!r}, date {filed!r}, form {form!r} or file {filename!r} "
                              "is malformed")
         yield IndexEntry(str(int(cik)), form, filed, match.group(2))
+
+
+def index_name(quarter: str) -> str:
+    year, number = parse_quarter(quarter)
+    return f"full-index/{year}/QTR{number}/xbrl.idx"
+
+
+def index_against_store(raw: Path, receipts: dict[str, dict[str, Any]], quarters: list[str],
+                        listed: set[str]) -> tuple[dict[str, dict[str, dict[str, Any]]], list[dict[str, Any]]]:
+    """Per quarter and ``COVERAGE_FORMS`` form, the ``xbrl.idx`` entries found in any zip; and every entry of
+    ``MISSING_INDEX_FORMS`` found in none (one index file in memory at a time)."""
+    coverage: dict[str, dict[str, dict[str, Any]]] = {}
+    missing: list[dict[str, Any]] = []
+    for quarter in quarters:
+        tally = {form: [0, 0] for form in COVERAGE_FORMS}
+        for entry in _index_entries(raw, index_name(quarter), receipts, "xbrl_index"):
+            found = entry.accession in listed
+            if entry.form in tally:
+                tally[entry.form][0] += found
+                tally[entry.form][1] += 1
+            if entry.form in MISSING_INDEX_FORMS and not found:
+                missing.append(dict(cik=int(entry.cik), form=entry.form, filed=date.fromisoformat(entry.filed),
+                                    accession=entry.accession, index_quarter=quarter))
+        coverage[quarter] = {form: dict(found=a, entries=b, share=round(a / b, 6) if b else None)
+                             for form, (a, b) in tally.items()}
+    return coverage, missing
 
 
 def _index_entries(raw: Path, name: str, receipts: dict[str, dict[str, Any]], kind: str) -> list[IndexEntry]:
@@ -1792,7 +1957,7 @@ def cross_filing_checks(frame: pd.DataFrame, examples: dict[str, list[Any]], cou
         flagged[["cik", "tag", "ddate", "qtrs", "uom"]].astype(str).values.tolist()[:AUDIT_EXAMPLES])
 
 
-def audit(root: Path) -> dict[str, Any]:
+def audit(root: Path, *, format_check: bool = False) -> dict[str, Any]:
     """Coverage, sizes, duplicates, restatements, units and scale into ``audit/audit.json``; no network. Reads a
     format-check build too (its quarters only). A quarter whose ``xbrl.idx`` is not on disk is listed
     (``quarters_without_xbrl_index``) and left out of the coverage comparison. Memory: one index file, or one CIK bucket of one quarter, or one CIK
@@ -1800,7 +1965,7 @@ def audit(root: Path) -> dict[str, Any]:
     root = trial.outside_every_checkout(root)
     raw = root / RAW_DIR
     with _lock(root / LOCK_FILE, "build or audit"):
-        manifest, manifest_sha = read_manifest(root, allow_format_check=True)
+        manifest, manifest_sha = read_manifest(root, format_check=format_check)
         receipts = read_receipts(raw / RECEIVED_FILE)
         quarters = manifest["quarters_built"]
         submissions = pq.read_table(pa.BufferReader(_verified(root, manifest, SUBMISSIONS_FILE)),
@@ -1850,6 +2015,7 @@ def audit(root: Path) -> dict[str, Any]:
         flagged = [q for q in quarters if (size_ratio[q] or 1) < 0.75 or (filing_ratio[q] or 1) < 0.75]
         counts: Counter[str] = Counter()
         units: Counter[str] = Counter()
+        durations: Counter[int] = Counter()
         tag_units: dict[str, Counter[str]] = {tag: Counter() for tag in AUDIT_TAGS}
         examples: dict[str, list[Any]] = {"restated_by_about_1000x": [], "adjacent_period_jumps_over_900x": []}
         accepted = submissions[["adsh", "accepted_utc"]]
@@ -1866,6 +2032,8 @@ def audit(root: Path) -> dict[str, Any]:
                     pc.greater(grouped.column("value_count_distinct"), 1)).as_py() or 0
                 for row in table.group_by(["uom"]).aggregate([("uom", "count")]).to_pylist():
                     units[str(row["uom"])] += int(row["uom_count"])
+                for row in table.group_by(["qtrs"]).aggregate([("qtrs", "count")]).to_pylist():
+                    durations[int(row["qtrs"])] += int(row["qtrs_count"])
                 dated = table.select(["adsh", "ddate"]).join(accepted_days, "adsh", join_type="inner")
                 ends = pc.cast(dated.column("ddate"), pa.int32())  # days since 1970: no year range limit
                 limit = pc.add(pc.cast(dated.column("accepted_day"), pa.int32()), 366)
@@ -1884,12 +2052,16 @@ def audit(root: Path) -> dict[str, Any]:
             upper_bound=manifest["upper_bound"], first_quarter=manifest["first_quarter"],
             headers_seen=manifest["headers_seen"], coverage_by_quarter_and_form=coverage, coverage_totals=totals,
             quarter_sizes=quarter_sizes, quarters_below_three_quarters_of_neighbours=flagged,
+            index_coverage=manifest.get("index_coverage"),  # entries found in any zip, as the build measured them
+            quarters_below_coverage_floor=manifest.get("quarters_below_coverage_floor"),
+            known_gaps=manifest.get("known_gaps"), qtrs_histogram=dict(sorted(durations.items())),
+            index_entries_missing=manifest["outputs"][INDEX_MISSING_FILE]["rows"],
             excluded_facts={k: v for k, v in manifest["totals"].items() if k.startswith("facts_") and k != "facts_kept"},
             acceptance_check=manifest["acceptance_check"], quarantined=manifest.get("quarantined") or {},
             conflicts=len(manifest.get("conflicts") or []), duplicates_and_restatements=dict(sorted(counts.items())),
             examples=examples, units=dict(units.most_common(50)),
             audit_tag_units_other_than_expected=unexpected_units, audit_tags=AUDIT_TAGS)
-        write_json(root / AUDIT_DIR / "audit.json", result)
+        write_json(root / AUDIT_DIR / ("audit-format-check.json" if format_check else "audit.json"), result)
     return result
 
 
@@ -1929,7 +2101,8 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
                           help="build the quarters on disk only; the store is marked and never read by a trial")
     building.add_argument("--only-quarter", action="append", default=[],
                           help="with --format-check: build only this quarter (repeat)")
-    modes.add_parser("audit", allow_abbrev=False, help="coverage, sizes, duplicates, units and scale")
+    auditing = modes.add_parser("audit", allow_abbrev=False, help="coverage, sizes, duplicates, units and scale")
+    auditing.add_argument("--format-check", action="store_true", help="audit the format-check store instead")
     lifting = modes.add_parser("lift-quarantine", allow_abbrev=False, help="lift a company's quarantine (recorded)")
     lifting.add_argument("--cik", required=True)
     lifting.add_argument("--reason", required=True)
@@ -1966,7 +2139,7 @@ def main(argv: list[str] | None = None, *, transport: Transport = urllib_transpo
         lift_quarantine(root, args.cik, args.reason)
         LOGGER.info("SEC_FUNDAMENTALS_QUARANTINE_LIFTED", extra=dict(cik=str(int(args.cik))))
         return 0
-    result = audit(root)
+    result = audit(root, format_check=args.format_check)
     LOGGER.info("SEC_FUNDAMENTALS_AUDITED", extra=dict(flagged=len(result["quarters_below_three_quarters_of_neighbours"])))
     return 0
 
