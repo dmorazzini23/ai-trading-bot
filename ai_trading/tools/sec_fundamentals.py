@@ -88,7 +88,8 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
 * Kept facts: ``num.txt`` rows with empty ``segments`` (no dimensions) and empty ``coreg`` (the consolidated entity)
   and a nonempty value, less two kinds of data error skipped and counted per zip under ``MAX_SKIPPED_FACT_SHARE``: a
   ``qtrs`` above 999, and a period end more than ``MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS`` after the filing's
-  acceptance (not an as-filed amount); the others are counted per zip. Kept per fact: CIK, accession, taxonomy (the version's prefix,
+  acceptance (not an as-filed amount); the others are counted per zip. The skipped rows are written, for inspection
+  only, to ``<root>/audit/skipped_facts.parquet`` (never read by the reader, not part of the store hash). Kept per fact: CIK, accession, taxonomy (the version's prefix,
   such as ``us-gaap`` or ``ifrs``, or ``custom`` when the version is an accession: a company's own tag), tag, version,
   ``ddate`` (period end, rounded to a month end by the SEC), ``qtrs`` (duration in quarters, 0 for an instant), unit,
   value (exact, four decimals) and the line in ``num.txt``. The filing's fields (form, acceptance and public instants,
@@ -116,7 +117,14 @@ must name every known gap of the store in ``acknowledge_known_gaps`` (decided on
 cut is on or after a gap's ``affected_from`` returns its record, and coverage reports per company the index entries
 missing from the store that were filed by the cut (``index_filings_missing``; an entry counts from midnight New York
 after its filing date, when it was certainly public) and whether one of them is newer than the company's latest
-visible filing (``latest_may_be_stale``). This also covers the scattered misses of other quarters.
+visible filing (``latest_may_be_stale``). This also covers the scattered misses of other quarters. Results carry
+the gap's record only (quarter, forms, dates, prose); its measured whole-quarter coverage stays in the manifest and the
+audit, because inside the quarter it would count filings made after the cut. Each known gap also pins a
+``minimum_share`` per form just under what was measured, and a full build refuses a quarter that has got worse. Residual,
+accepted: the SEC can grant a filing date earlier than the acceptance (a filing-date adjustment under Regulation S-T);
+the index then lists the filing under that earlier date, and ``index_filings_missing`` and ``latest_may_be_stale`` can
+show up to that many days early for it. They are coverage flags, never values; a stricter rule would need acceptance
+times, which ``xbrl.idx`` does not carry.
 
 Reading: ``FundamentalsReader(root, ciks=..., tags=...)`` checks the manifest against the running code (schema,
 definition with ``rule_fingerprint``, the hash of this file) and reads, once each and hashed from the same bytes it
@@ -271,6 +279,13 @@ MAX_SKIPPED_FACT_SHARE = 0.0001
 # (``facts_skipped_period_end_after_acceptance``) under the same cap as the qtrs rule, never repaired, so a trial that
 # takes a company's latest period end is never led to one.
 MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS = 366
+# The skipped rows are written, for inspection only, to <root>/audit/skipped_facts.parquet (never read by the reader,
+# not part of the store hash); this many per zip and reason at most, far above what the cap lets through.
+MAX_SKIPPED_ROWS_KEPT = 10_000
+SKIPPED_FACTS_SCHEMA = pa.schema([("quarter", pa.string()), ("line", pa.int64()), ("reason", pa.string()),
+                                  ("adsh", pa.string()), ("tag", pa.string()), ("version", pa.string()),
+                                  ("ddate", pa.string()), ("qtrs", pa.string()), ("uom", pa.string()),
+                                  ("value", pa.string())])
 FACT_BUCKETS = 16
 DEFAULT_BUCKET_ROWS = 20_000
 WARM_UP_MONTHS = 15
@@ -310,6 +325,8 @@ MISSING_INDEX_FORMS = ("10-K", "10-K/A", "10-Q", "10-Q/A", "10-KT", "10-KT/A", "
 KNOWN_GAPS: dict[str, dict[str, Any]] = {
     "2016q3": dict(
         forms=["10-K", "10-Q"], affected_from="2016-07-01",
+        # just under the coverage measured on the posted zip (10-K 0.627, 10-Q 0.933): a worse re-post stops a build
+        minimum_share={"10-K": 0.60, "10-Q": 0.90},
         missing="10-K and 10-Q filings listed in the EDGAR xbrl.idx of 2016 QTR3, most of them filed in September 2016, "
                 "are in no FSDS zip (measured coverage in the manifest's known_gaps)",
         effect="a company's latest values can be stale from the missing filing's date on; first-reported values for "
@@ -1097,10 +1114,16 @@ def rejoin_quoted_segments(row: list[str], segments: int, width: int) -> list[st
 
 
 def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[str, tuple[int, int]],
-                dropped: dict[str, str],
-                out: Path, counts: Counter[str], bucket_rows: int) -> tuple[dict[int, int], list[str]]:
+                dropped: dict[str, str], out: Path, counts: Counter[str], bucket_rows: int,
+                skipped: list[dict[str, Any]] | None = None) -> tuple[dict[int, int], list[str]]:
     """Stream ``num.txt`` into ``FACT_BUCKETS`` files by CIK (each written to a partial file, then moved), flushing a
-    bucket every ``bucket_rows`` rows. Returns the rows per bucket and the header."""
+    bucket every ``bucket_rows`` rows. Rows skipped as data errors are appended to ``skipped`` for inspection (at most
+    ``MAX_SKIPPED_ROWS_KEPT`` per zip). Returns the rows per bucket and the header."""
+    def keep_skipped(reason: str, line: int, row: list[str]) -> None:
+        if skipped is not None and counts[f"facts_skipped_{reason}"] <= MAX_SKIPPED_ROWS_KEPT:
+            skipped.append(dict(quarter=quarter, line=line, reason=reason,
+                                **{name: row[index[name]] for name in ("adsh", "tag", "version", "ddate", "qtrs", "uom",
+                                                                       "value")}))
     reader, index, raw, header = _table(archive, "num.txt", NUM_COLUMNS, label)
     width = len(NUM_COLUMNS)
     i_adsh, i_tag, i_version, i_ddate, i_qtrs, i_uom, i_segments, i_coreg, i_value = (
@@ -1145,6 +1168,7 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             tag, version, uom, qtrs, ddate = row[i_tag], row[i_version], row[i_uom], row[i_qtrs], row[i_ddate]
             if len(qtrs) > 3 and qtrs.isascii() and qtrs.isdigit():
                 counts["facts_skipped_qtrs_over_999"] += 1
+                keep_skipped("qtrs_over_999", line, row)
                 continue
             failed = [name for name, ok in (("value", VALUE_TEXT.fullmatch(value)), ("qtrs", QTRS_TEXT.fullmatch(qtrs)),
                                             ("tag", tag), ("version", version), ("uom", uom)) if not ok]
@@ -1158,6 +1182,7 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             cik, accepted_day = filing
             if day.toordinal() > accepted_day + MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS:
                 counts["facts_skipped_period_end_after_acceptance"] += 1
+                keep_skipped("period_end_after_acceptance", line, row)
                 continue
             bucket = cik % FACT_BUCKETS
             buffer = buffers[bucket]
@@ -1175,9 +1200,9 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
     if quoted > MAX_QUOTED_TAB_SHARE * counts["num_rows"]:
         raise ValueError(f"{label}/num.txt: {quoted} of {counts['num_rows']} rows hold a quoted segments value with tabs, "
                          f"more than {MAX_QUOTED_TAB_SHARE:.2%}; the layout is not the one this build reads")
-    skipped = counts["facts_skipped_qtrs_over_999"] + counts["facts_skipped_period_end_after_acceptance"]
-    if skipped > MAX_SKIPPED_FACT_SHARE * counts["num_rows"]:
-        raise ValueError(f"{label}/num.txt: {skipped} of {counts['num_rows']} rows were skipped as data errors (a qtrs "
+    errors = counts["facts_skipped_qtrs_over_999"] + counts["facts_skipped_period_end_after_acceptance"]
+    if errors > MAX_SKIPPED_FACT_SHARE * counts["num_rows"]:
+        raise ValueError(f"{label}/num.txt: {errors} of {counts['num_rows']} rows were skipped as data errors (a qtrs "
                          f"above 999 or a period end long after acceptance), more than {MAX_SKIPPED_FACT_SHARE:.2%}; "
                          "that is not a stray data error")
     for partial, target in zip(partials, targets):
@@ -1198,7 +1223,8 @@ class ZipRead:
 
 
 def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: str, seen: set[str], out: Path,
-             bucket_rows: int, *, previous_sha: str | None = None, accept_changed: bool = False) -> ZipRead:
+             bucket_rows: int, *, previous_sha: str | None = None, accept_changed: bool = False,
+             skipped: list[dict[str, Any]] | None = None) -> ZipRead:
     """One zip: opened once, hashed through that descriptor and checked against its receipt and against the hash the
     last build read (before anything is written), then read from the same descriptor (what is hashed is parsed)."""
     label = f"{quarter}.zip"
@@ -1226,8 +1252,9 @@ def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: st
                 raw.close()
                 headers[member] = header
             kept, relisted, dropped, headers["sub.txt"] = read_submissions(archive, label, quarter, bound, seen, counts)
-            rows, headers["num.txt"] = write_facts(archive, label, quarter, {k.adsh: (k.cik, k.accepted_utc.date().toordinal()) for k in kept}, dropped,
-                                                   out, counts, bucket_rows)
+            filings = {k.adsh: (k.cik, k.accepted_utc.date().toordinal()) for k in kept}
+            rows, headers["num.txt"] = write_facts(archive, label, quarter, filings, dropped, out, counts, bucket_rows,
+                                                   skipped)
     listed = {k.adsh for k in kept} | {k.adsh for k in relisted} | set(dropped)
     return ZipRead(kept, relisted, listed, counts, sha, rows, headers)
 
@@ -1441,11 +1468,12 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
         sources: list[dict[str, Any]] = []
         outputs: dict[str, dict[str, Any]] = {}
         headers: dict[str, dict[str, list[str]]] = {}
+        skipped: list[dict[str, Any]] = []
         for quarter in present:
             name = f"fsds/{quarter}.zip"
             result = read_zip(raw / name, receipts.get(name), quarter, bound, seen, out, bucket_rows,
                               previous_sha=(previous.get("sources") or {}).get(name),
-                              accept_changed=accept_changed_sources)
+                              accept_changed=accept_changed_sources, skipped=skipped)
             seen.update(k.adsh for k in result.kept)
             listed |= result.listed
             kept.extend(result.kept)
@@ -1462,6 +1490,11 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             LOGGER.info("SEC_FUNDAMENTALS_BUILT_QUARTER", extra=dict(quarter=quarter, facts=sum(result.rows.values()),
                                                                       filings=len(result.kept)))
         changed = [s["file"] for s in sources if (previous.get("sources") or {}).get(s["file"], s["sha256"]) != s["sha256"]]
+        side = root / AUDIT_DIR / ("skipped_facts-format-check.parquet" if format_check else "skipped_facts.parquet")
+        side.parent.mkdir(parents=True, exist_ok=True)
+        partial = side.with_name(f".{side.name}.partial")
+        pq.write_table(pa.Table.from_pylist(skipped, schema=SKIPPED_FACTS_SCHEMA), partial, compression="zstd")
+        os.replace(partial, side)
         coverage, missing_rows = index_against_store(raw, receipts, [q for q in present if q not in without_index],
                                                      listed)
         flagged = [q for q, forms in coverage.items()
@@ -1472,6 +1505,14 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                              "index entries and are not known gaps: investigate, then record them in KNOWN_GAPS")
         if unknown_gaps:
             LOGGER.warning("SEC_FUNDAMENTALS_UNKNOWN_GAP", extra=dict(quarters=",".join(unknown_gaps)))
+        worse = [(q, form, v["share"], floor) for q in coverage if q in KNOWN_GAPS
+                 for form, floor in KNOWN_GAPS[q].get("minimum_share", {}).items()
+                 if (v := coverage[q].get(form, {})).get("share") is not None and v["share"] < floor]
+        if worse and not format_check:
+            raise ValueError(f"known gap(s) got worse than their recorded floor (quarter, form, share, floor): {worse}; "
+                             "find out why before updating KNOWN_GAPS")
+        if worse:
+            LOGGER.warning("SEC_FUNDAMENTALS_KNOWN_GAP_WORSE", extra=dict(gaps=len(worse)))
         by_adsh = {k.adsh: k for k in kept}
         basis = dict.fromkeys(by_adsh, "fsds_unchecked")
         evidence: dict[str, tuple[str, datetime]] = {}
@@ -1567,6 +1608,7 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             bucket_rows=bucket_rows, sources={s["file"]: s["sha256"] for s in sources}, source_details=sources,
             sources_changed=changed, accept_changed_sources=accept_changed_sources, headers_seen=headers,
             index_coverage=coverage, quarters_below_coverage_floor=flagged, quarters_without_xbrl_index=without_index,
+            skipped_facts_file=str(side.relative_to(root)), skipped_facts_rows=len(skipped),
             known_gaps={q: dict(KNOWN_GAPS[q], measured=coverage.get(q)) for q in present if q in KNOWN_GAPS},
             outputs=outputs, store_sha256=store_hash(definition_sha, outputs, quarantined, check, format_check),
             quarantined=quarantined, quarantine_not_recorded={} if record else candidates, conflicts=conflicts,
@@ -1711,8 +1753,10 @@ class FundamentalsReader:
                              f"affects later values); name each in acknowledge_known_gaps to read it, and only those "
                              f"(given {sorted(acknowledged)})")
         self.known_gaps_acknowledged = tuple(sorted(acknowledged))
-        self._gaps = tuple(dict(quarter=q, **gaps[q], measured=(manifest.get("known_gaps") or {}).get(q, {}).get(
-            "measured")) for q in sorted(gaps))
+        # The record only: quarter, forms, dates and prose. The measured whole-quarter counts stay in the manifest and
+        # the audit, because at a cut inside the quarter they would count filings made after it.
+        self._gaps = tuple(dict(quarter=q, **{k: v for k, v in gaps[q].items() if k != "minimum_share"})
+                           for q in sorted(gaps))
         unchecked = sorted(q for q, status in quarters.items() if status == "unchecked")
         if sorted(set(unchecked) - accepted):
             raise ValueError(f"the acceptance-time reading of quarters {sorted(set(unchecked) - accepted)} was not "

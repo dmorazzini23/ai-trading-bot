@@ -1440,6 +1440,10 @@ def test_a_fact_whose_period_ends_long_after_its_filing_is_skipped_and_counted(t
     q3 = manifest["counts"]["2025q3"]
     assert q3["facts_skipped_period_end_after_acceptance"] == 2 and q3["facts_kept"] == 9
     assert sf.audit(root)["duplicates_and_restatements"]["facts_period_end_over_a_year_after_acceptance"] == 0
+    side = pq.read_table(root / "audit" / "skipped_facts.parquet").to_pylist()
+    assert [(r["reason"], r["ddate"], r["value"]) for r in side] == [
+        ("period_end_after_acceptance", "29230630", "45491"), ("period_end_after_acceptance", "20260831", "1")]
+    assert manifest["skipped_facts_rows"] == 2 and "audit/skipped_facts.parquet" not in manifest["outputs"]
 
 
 def test_too_many_far_dated_facts_stop_the_build(tmp_path):
@@ -1541,6 +1545,7 @@ def test_a_known_gap_must_be_acknowledged_and_is_returned_with_every_later_cut(t
         _load(root, date(2025, 12, 1), acknowledge_known_gaps=["2025q3", "2016q3"])
     read = _load(root, date(2025, 12, 1), acknowledge_known_gaps=["2025q3"])
     assert [g["quarter"] for g in read.known_gaps] == ["2025q3"] and read.known_gaps[0]["affected_from"] == "2025-07-01"
+    assert set(read.known_gaps[0]) == {"quarter", "forms", "affected_from", "missing", "effect"}  # no measured figure
     reader = sf.FundamentalsReader(root, ciks=["1001"], tags=TAGS, acknowledge_known_gaps=["2025q3"])
     assert reader.known_gaps_acknowledged == ("2025q3",)
 
@@ -1580,3 +1585,36 @@ def test_the_rule_pin_covers_the_production_range():
     assert sf.RULE_GRID == (date(2013, 12, 1), date(2026, 1, 31))
     assert sf.RULE_GRID[0] < sf.window_start(sf.DEFAULT_FIRST_QUARTER).date() - pd.Timedelta(days=30)
     assert sf.RULE_GRID[1] >= sf.bound_end(sf.DEFAULT_UPPER_BOUND).date() + pd.Timedelta(days=30)
+
+
+
+# --- the last re-check: no measured figure in results, a floor per known gap -----------------------------------------
+
+def test_a_cut_inside_the_gap_quarter_gets_no_whole_quarter_figure(tmp_path, monkeypatch):
+    root = _gap_store(tmp_path, monkeypatch)
+    read = _load(root, date(2025, 7, 2), acknowledge_known_gaps=["2025q3"], allow_uncovered=True)
+    assert read.known_gaps and "measured" not in read.known_gaps[0]
+    assert "10-Q" not in json.dumps(read.known_gaps[0].get("measured"))  # nothing counts the 10-Q filed 09-10
+    assert sf.read_manifest(root)[0]["known_gaps"]["2025q3"]["measured"]["10-Q"]["entries"] == 4  # kept for the audit
+
+
+def test_a_known_gap_that_gets_worse_than_its_floor_stops_a_full_build(tmp_path, monkeypatch):
+    monkeypatch.setitem(sf.KNOWN_GAPS, "2025q3", dict(GAP, minimum_share={"10-Q": 0.6}))  # measured share is 0.5
+    with pytest.raises(ValueError, match="worse than their recorded floor"):
+        _gap_build(tmp_path, monkeypatch, [MISSING_10Q, ("9999", "10-Q", "2025-08-12", "0000009999-25-000001")])
+    sf.build(tmp_path / "root", bound=BOUND, first_quarter=FIRST, format_check=True)  # a format check records it only
+    monkeypatch.setitem(sf.KNOWN_GAPS, "2025q3", dict(GAP, minimum_share={"10-Q": 0.5}))
+    assert sf.build(tmp_path / "root", bound=BOUND, first_quarter=FIRST)["quarters_below_coverage_floor"] == ["2025q3"]
+
+
+def test_a_plain_fact_dated_years_after_its_filing_is_skipped(tmp_path, monkeypatch):
+    """A non-dimensional fact with a future period end, as a maturity table tagged with future contexts would be."""
+    monkeypatch.setattr(sf, "MAX_SKIPPED_FACT_SHARE", 1.0)
+    nums = Q4_NUMS + [_num(A3, "LongTermDebt", "20300930", 0, "500")]
+    root = _build(tmp_path, monkeypatch, q4=_zip_bytes(Q4_SUBS, nums))
+    assert sf.read_manifest(root)[0]["counts"]["2025q4"]["facts_skipped_period_end_after_acceptance"] == 1
+
+
+def test_the_2016q3_gap_record_pins_floors_just_under_the_measured_coverage():
+    gap = sf.KNOWN_GAPS["2016q3"]
+    assert gap["minimum_share"] == {"10-K": 0.60, "10-Q": 0.90} and gap["affected_from"] == "2016-07-01"
