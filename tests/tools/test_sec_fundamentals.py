@@ -212,22 +212,23 @@ def test_the_upper_bound_must_precede_2026_and_the_holdout():
 
 def test_the_default_plan_lists_96_files_on_one_host_and_nothing_after_2025(tmp_path):
     result = sf.plan(tmp_path / "root")
-    assert result["files"] == 96 and result["files_by_kind"] == dict(fsds=48, xbrl_index=48)
+    assert result["files"] == 97 and result["files_by_kind"] == dict(fsds=48, notes_supplement=1, xbrl_index=48)
     assert result["hosts"] == ["www.sec.gov"] and result["network_used"] is False
     assert result["quarters"][0] == "2014q1" and result["latest_quarter"] == "2025q4"
     urls = [row["url"] for row in result["planned"]]
-    assert all("2026" not in url for url in urls) and len(set(urls)) == 96
+    assert all("2026" not in url for url in urls) and len(set(urls)) == 97
+    assert "https://www.sec.gov/files/dera/data/financial-statement-notes-data-sets/2016q3_notes.zip" in urls
     assert not any(url.endswith("form.idx") for url in urls)
     assert "https://www.sec.gov/files/dera/data/financial-statement-data-sets/2014q1.zip" in urls
     assert "https://www.sec.gov/Archives/edgar/full-index/2025/QTR4/xbrl.idx" in urls
-    assert result["statuses"] == {"missing": 96} and result["requests_to_fetch"] == 96
+    assert result["statuses"] == {"missing": 97} and result["requests_to_fetch"] == 97
     assert result["size_figures_from_scoping_report_mb"]["fsds_2014q1_to_2025q4_total"] == 4347.5
-    assert len(json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["planned"]) == 96
+    assert len(json.loads((tmp_path / "root" / "plan" / "plan.json").read_text())["planned"]) == 97
 
 
 def test_form_index_is_planned_only_for_the_quarters_asked(tmp_path):
     result = sf.plan(tmp_path / "root", form_index_quarters=["2019q2", "2024q4"])
-    assert result["files"] == 98 and result["files_by_kind"]["form_index"] == 2
+    assert result["files"] == 99 and result["files_by_kind"]["form_index"] == 2
     with pytest.raises(ValueError, match="outside the window"):
         sf.plan(tmp_path / "root", form_index_quarters=["2026q1"])
 
@@ -338,7 +339,7 @@ def test_two_narrow_fetches_give_the_two_quarters_of_a_format_check(tmp_path):
     assert sorted(u.rsplit("/", 3)[-1] if u.endswith("zip") else u.split("full-index/")[1] for u, _ in sec.calls) == [
         "2014/QTR1/xbrl.idx", "2014q1.zip", "2025/QTR4/xbrl.idx", "2025q4.zip"]
     plan = sf.plan(tmp_path / "root")
-    assert plan["statuses"] == {"missing": 92, "on_disk": 4}
+    assert plan["statuses"] == {"missing": 93, "on_disk": 4}
 
 
 @pytest.mark.parametrize("status", [403, 429])
@@ -1618,3 +1619,53 @@ def test_a_plain_fact_dated_years_after_its_filing_is_skipped(tmp_path, monkeypa
 def test_the_2016q3_gap_record_pins_floors_just_under_the_measured_coverage():
     gap = sf.KNOWN_GAPS["2016q3"]
     assert gap["minimum_share"] == {"10-K": 0.60, "10-Q": 0.90} and gap["affected_from"] == "2016-07-01"
+
+
+
+# --- supplementary Notes source: plan and fetch ----------------------------------------------------------------------
+
+NOTES_URL = "https://www.sec.gov/files/dera/data/financial-statement-notes-data-sets/2016q3_notes.zip"
+
+
+def test_only_the_declared_notes_url_is_planned_and_allowed():
+    assert [f.name for f in sf.planned_files("2016q3", "2016-09-30") if f.kind == "notes_supplement"] == [
+        "notes/2016q3_notes.zip"]
+    assert not [f for f in sf.planned_files("2016q4", "2016-12-31") if f.kind == "notes_supplement"]
+    sf.check_url(NOTES_URL, "2016-09-30")
+    for url in (NOTES_URL.replace("2016q3", "2016q4"), NOTES_URL.replace("2016q3", "2026q1"),
+                NOTES_URL + "?x=1", NOTES_URL.replace("https", "http")):
+        with pytest.raises(ValueError):
+            sf.check_url(url, "2025-12-31")
+    with pytest.raises(ValueError):
+        sf.check_url(NOTES_URL, "2016-09-29")  # the quarter is not over by the bound
+
+
+def _notes_zip(members=None, extra=None):
+    names = members if members is not None else sf.NOTES_MEMBERS
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name in list(names) + list(extra or ()):
+            archive.writestr(name, "header\n")
+    return buffer.getvalue()
+
+
+def test_a_notes_body_must_hold_the_eight_tables(tmp_path):
+    good = tmp_path / "good.zip"
+    good.write_bytes(_notes_zip(extra=["readme.htm", "2016q3_notes-metadata.json"]))
+    sf.check_body("notes_supplement", good)
+    for body in (_notes_zip(members=sf.NOTES_MEMBERS[:-1]), _notes_zip(extra=["other.tsv"]), b"<html>"):
+        bad = tmp_path / "bad.zip"
+        bad.write_bytes(body)
+        with pytest.raises(ValueError):
+            sf.check_body("notes_supplement", bad)
+
+
+def test_the_fetch_asks_the_notes_url_with_a_receipt_like_every_other_file(tmp_path):
+    def body(url):
+        return _notes_zip(extra=["readme.htm"]) if "notes" in url else _body(url)
+    sec = FakeSEC(default=lambda url: (200, body(url)))
+    sf.fetch(tmp_path / "root", _fetcher(sec), bound="2016-09-30", first_quarter="2016q3")
+    assert [u for u, _ in sec.calls if "notes" in u] == [NOTES_URL]
+    receipt = sf.read_receipts(tmp_path / "root" / "raw" / sf.RECEIVED_FILE)["notes/2016q3_notes.zip"]
+    data = (tmp_path / "root" / "raw" / "notes" / "2016q3_notes.zip").read_bytes()
+    assert receipt["sha256"] == hashlib.sha256(data).hexdigest() and receipt["url"] == NOTES_URL

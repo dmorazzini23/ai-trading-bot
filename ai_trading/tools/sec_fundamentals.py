@@ -223,7 +223,7 @@ FSDS_URL = "https://www.sec.gov/files/dera/data/financial-statement-data-sets/{q
 INDEX_URL = "https://www.sec.gov/Archives/edgar/full-index/{year}/QTR{number}/{name}"
 FSDS_URL_SHAPE = re.compile(r"https://www\.sec\.gov/files/dera/data/financial-statement-data-sets/(\d{4})q([1-4])\.zip")
 INDEX_URL_SHAPE = re.compile(r"https://www\.sec\.gov/Archives/edgar/full-index/(\d{4})/QTR([1-4])/(?:xbrl|form)\.idx")
-KINDS = ("fsds", "xbrl_index", "form_index")
+KINDS = ("fsds", "xbrl_index", "form_index", "notes_supplement")
 DEFAULT_REQUESTS_PER_SECOND = 2.0
 MAX_REQUESTS_PER_SECOND = 5.0  # half the SEC's published limit of 10 per second
 STOP_STATUSES = (403, 429)
@@ -233,7 +233,16 @@ BACKOFF_SECONDS = 30.0
 MAX_CONSECUTIVE_NOT_FOUND = 3
 REQUEST_TIMEOUT_SECONDS = 120.0
 CHUNK_BYTES = 1 << 20
-MAX_BYTES = {"fsds": 600 << 20, "xbrl_index": 300 << 20, "form_index": 300 << 20}
+MAX_BYTES = {"fsds": 600 << 20, "xbrl_index": 300 << 20, "form_index": 300 << 20, "notes_supplement": 1 << 30}
+# Supplementary sources, each declared once here (the definition hashes them): the SEC's Financial Statement and Notes
+# data set for a quarter whose FSDS zip lacks filings the quarter's index lists. Only the URL given is ever asked.
+SUPPLEMENTS: dict[str, dict[str, Any]] = {
+    "2016q3_notes": dict(
+        quarter="2016q3", url="https://www.sec.gov/files/dera/data/financial-statement-notes-data-sets/2016q3_notes.zip",
+        name="notes/2016q3_notes.zip", source="sec_financial_statement_and_notes_data_set",
+        why="fills the 2016q3 known gap: filings that the quarter's xbrl.idx lists and no FSDS zip holds")}
+NOTES_MEMBERS = ("sub.tsv", "num.tsv", "pre.tsv", "ren.tsv", "tag.tsv", "dim.tsv", "cal.tsv", "txt.tsv")
+NOTES_OPTIONAL_MEMBER = re.compile(r"readme\.htm|\d{4}q[1-4]_notes-metadata\.json")
 # From the scoping report (sizes read on the SEC listing page on 2026-12-10, not by this tool); index sizes unknown.
 SCOPING_SIZES_MB = {"fsds_2014q1_to_2025q4_total": 4347.5, "fsds_2016q1_to_2025q4_total": 3673.7,
                     "fsds_2025q1": 121.85, "fsds_2025q2": 75.32, "fsds_2025q3": 121.92, "fsds_2025q4": 62.78}
@@ -534,8 +543,8 @@ class PlannedFile:
 
 
 def planned_files(first_quarter: str, bound: str, form_index_quarters: Iterable[str] = ()) -> list[PlannedFile]:
-    """One FSDS zip and one ``xbrl.idx`` per quarter of the window, and ``form.idx`` for the quarters asked (each must
-    be in the window); every URL checked."""
+    """One FSDS zip and one ``xbrl.idx`` per quarter of the window, ``form.idx`` for the quarters asked (each must be
+    in the window), and each declared supplement (``SUPPLEMENTS``) whose quarter is in the window; every URL checked."""
     quarters = window_quarters(first_quarter, bound)
     with_form = set(form_index_quarters)
     outside = sorted(with_form - set(quarters))
@@ -549,18 +558,25 @@ def planned_files(first_quarter: str, bound: str, form_index_quarters: Iterable[
         for kind, name in kinds:
             files.append(PlannedFile(kind, quarter, INDEX_URL.format(year=year, number=number, name=name),
                                      f"full-index/{year}/QTR{number}/{name}"))
+        for supplement in SUPPLEMENTS.values():
+            if supplement["quarter"] == quarter:
+                files.append(PlannedFile("notes_supplement", quarter, supplement["url"], supplement["name"]))
     for planned in files:
         check_url(planned.url, bound)
     return files
 
 
 def check_url(url: str, bound: str) -> None:
-    """Only the planned URL shapes on ``SEC_HOST`` over https, for a quarter that ends on or before ``bound`` and lies
-    before 2026, whatever the bound says."""
+    """Only the planned URL shapes on ``SEC_HOST`` over https, or a supplement's exact declared URL, for a quarter that
+    ends on or before ``bound`` and lies before 2026, whatever the bound says."""
     match = FSDS_URL_SHAPE.fullmatch(url) or INDEX_URL_SHAPE.fullmatch(url)
-    if match is None:
+    supplement = next((s for s in SUPPLEMENTS.values() if s["url"] == url), None)  # an exact declared URL only
+    if match is not None:
+        year, number = int(match.group(1)), int(match.group(2))
+    elif supplement is not None:
+        year, number = parse_quarter(str(supplement["quarter"]))
+    else:
         raise ValueError(f"not a planned SEC file URL: {url}")
-    year, number = int(match.group(1)), int(match.group(2))
     last = quarter_last_day(year, number).isoformat()
     if not last < HOLDOUT_YEAR_START or not last <= bound:
         raise ValueError(f"{url} covers a quarter ending {last}, after the upper bound {bound} or in 2026; refused")
@@ -762,10 +778,13 @@ def check_body(kind: str, path: Path) -> None:
     tables, or an index that is text, not an HTML page. Whether a body was cut short is decided by the transport (a
     declared length against the bytes received, or a broken connection), not by its last byte: an index may end
     without a newline, and ``parse_index`` checks its last line like every other."""
-    if kind == "fsds":
+    if kind in ("fsds", "notes_supplement"):
         try:
             with zipfile.ZipFile(path) as archive:
-                check_members(archive.namelist(), path.name)
+                if kind == "fsds":
+                    check_members(archive.namelist(), path.name)
+                else:
+                    check_notes_members(archive.namelist(), path.name)
         except zipfile.BadZipFile as error:
             raise ValueError(f"not a zip archive: {error}") from None
         return
@@ -781,6 +800,14 @@ def check_members(names: list[str], label: str) -> None:
     if unexpected or absent or len(set(names)) != len(names):
         raise ValueError(f"{label} must hold {', '.join(FSDS_MEMBERS)} (and optionally {', '.join(FSDS_OPTIONAL_MEMBERS)}) "
                          f"once each; unexpected {unexpected}, absent {absent}")
+
+
+def check_notes_members(names: list[str], label: str) -> None:
+    unexpected = sorted(n for n in set(names) - set(NOTES_MEMBERS) if not NOTES_OPTIONAL_MEMBER.fullmatch(n))
+    absent = sorted(set(NOTES_MEMBERS) - set(names))
+    if unexpected or absent or len(set(names)) != len(names):
+        raise ValueError(f"{label} must hold {', '.join(NOTES_MEMBERS)} (and optionally readme.htm and a metadata "
+                         f"file) once each; unexpected {unexpected}, absent {absent}")
 
 
 def _verify_receipt(path: Path, receipt: dict[str, Any] | None, label: str) -> str:
