@@ -116,8 +116,10 @@ Supplementary fill (``SUPPLEMENTS``): the SEC's Financial Statement and Notes da
 its exact URL and fetched like every file. A build that finds it on disk measures, on the filings the quarter's FSDS
 zip also holds, that a fixed selection of its rows (``NOTES_STATEMENT_CODES`` and the constants beside it: no
 dimensions, no co-registrant, top precision rank, shown on a statement) reproduces the FSDS facts on the reader's key and
-value within ``MAX_FILL_KEY_MISMATCH_SHARE`` with no value differing, and refuses the fill otherwise (the measurement is
-in the manifest). It then keeps only filings that the quarter's index lists, that no FSDS zip holds and that the Notes
+value within ``MAX_FILL_KEY_MISMATCH_SHARE`` with no value differing, pooled and in every slice (``fill_slices``:
+form group and filing month; a slice the fill feeds with fewer than ``MIN_FILL_SLICE_FACTS`` compared facts refuses the
+fill), and refuses the fill otherwise. The measurement, per slice, and the classes of the facts found on one side
+only (statement, taxonomy, duration, own tag; no identifiers) are in the manifest. It then keeps only filings that the quarter's index lists, that no FSDS zip holds and that the Notes
 file holds, under the same rules as any filing (acceptance read and checked the same way, public instant by the same
 rule, the same kept-fact rules); their facts are a separate partition and every filed filing and fact names its source
 (``source_kind``, ``*_source``). A reader leaves filled data out unless it names the supplement in
@@ -284,6 +286,10 @@ NOTES_STATEMENT_CODES = ("BS", "IS", "CF", "EQ", "CI", "UN")
 # differs; at least MIN_FILL_OVERLAP_FACTS facts must be compared.
 MAX_FILL_KEY_MISMATCH_SHARE = 0.001
 MIN_FILL_OVERLAP_FACTS = 10_000
+# The same limits hold in every slice (fill_slices: form group and filing month) with at least this many compared
+# facts; a slice holding filings to fill that has fewer refuses the fill (it cannot pass by being empty).
+MIN_FILL_SLICE_FACTS = 1_000
+MAX_MISMATCHES_CLASSIFIED = 10_000  # one-sided facts classified per build, far above what the limits let through
 NOTES_OPTIONAL_MEMBER = re.compile(r"readme\.htm|\d{4}q[1-4]_notes-metadata\.json")
 # From the scoping report (sizes read on the SEC listing page on 2026-12-10, not by this tool); index sizes unknown.
 SCOPING_SIZES_MB = {"fsds_2014q1_to_2025q4_total": 4347.5, "fsds_2016q1_to_2025q4_total": 3673.7,
@@ -558,7 +564,10 @@ def definition(bound: str, first_quarter: str) -> dict[str, Any]:
                 notes_selection=dict(no_dimensions=NOTES_NO_DIMENSIONS, coreg="empty", iprx="0",
                                      statement_codes=list(NOTES_STATEMENT_CODES), cover_page="CP_under_menucat_S",
                                      max_key_mismatch_share=MAX_FILL_KEY_MISMATCH_SHARE, value_differences=0,
-                                     min_overlap_facts=MIN_FILL_OVERLAP_FACTS))
+                                     min_overlap_facts=MIN_FILL_OVERLAP_FACTS,
+                                     slices="form_10K_10Q_other_and_filing_month_each_held_to_the_same_limits",
+                                     min_slice_facts=MIN_FILL_SLICE_FACTS,
+                                     small_slice="refuses_the_fill_when_it_holds_filings_to_fill"))
 
 
 def definition_hash(bound: str, first_quarter: str) -> str:
@@ -1388,10 +1397,13 @@ def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: st
     return ZipRead(kept, relisted, listed, counts, sha, rows, headers)
 
 
-def _strict_rows(archive: zipfile.ZipFile, member: str, columns: tuple[str, ...], label: str,
-                 counts: Counter[str]) -> Iterator[tuple[dict[str, int], list[str]]]:
-    """Every row of a Notes table with its column positions; a row of the wrong width stops the build."""
-    reader, index, raw, _ = _table(archive, member, columns, label)
+def _strict_rows(archive: zipfile.ZipFile, member: str, columns: tuple[str, ...], label: str, counts: Counter[str],
+                 headers: dict[str, list[str]] | None = None) -> Iterator[tuple[dict[str, int], list[str]]]:
+    """Every row of a Notes table with its column positions (the header, as found, recorded in ``headers``); a row of
+    the wrong width stops the build."""
+    reader, index, raw, header = _table(archive, member, columns, label)
+    if headers is not None:
+        headers[member] = header
     with raw:
         for line, row in _rows(reader, f"{label}/{member}", counts):
             if len(row) != len(columns):
@@ -1399,28 +1411,52 @@ def _strict_rows(archive: zipfile.ZipFile, member: str, columns: tuple[str, ...]
             yield index, row
 
 
-def notes_presentation(archive: zipfile.ZipFile, label: str, accessions: set[str], counts: Counter[str]) -> set[int]:
+def notes_presentation(archive: zipfile.ZipFile, label: str, accessions: set[str], counts: Counter[str],
+                       headers: dict[str, list[str]]) -> tuple[set[int], set[int]]:
     """The (accession, tag, version) keys, hashed, that the given filings present on a line of a primary or
-    unclassified statement, or on a cover-page line of a report the renderer files under Statements."""
+    unclassified statement, or on a cover-page line of a report the renderer files under Statements; and the
+    (accession, report) pairs, hashed, filed under Statements."""
     statements_menu: set[int] = set()
-    for index, row in _strict_rows(archive, "ren.tsv", NOTES_REN_COLUMNS, label, counts):
+    for index, row in _strict_rows(archive, "ren.tsv", NOTES_REN_COLUMNS, label, counts, headers):
         if row[index["adsh"]] in accessions and row[index["menucat"]] == "S":
             statements_menu.add(hash((row[index["adsh"]], row[index["report"]])))
     presented: set[int] = set()
-    for index, row in _strict_rows(archive, "pre.tsv", NOTES_PRE_COLUMNS, label, counts):
+    for index, row in _strict_rows(archive, "pre.tsv", NOTES_PRE_COLUMNS, label, counts, headers):
         adsh, stmt = row[index["adsh"]], row[index["stmt"]]
         if adsh in accessions and (stmt in NOTES_STATEMENT_CODES or (
                 stmt == "CP" and hash((adsh, row[index["report"]])) in statements_menu)):
             presented.add(hash((adsh, row[index["tag"]], row[index["version"]])))
-    return presented
+    return presented, statements_menu
 
 
-def notes_equivalence(archive: zipfile.ZipFile, label: str, out: Path, quarter: str, overlap: dict[str, int],
-                      presented: set[int], counts: Counter[str]) -> dict[str, Any]:
-    """The selection measured on the filings both sets hold (``overlap``: accession to its acceptance day): the
-    store's facts of those filings, as just built from the FSDS zip of ``quarter``, against the facts the selection
-    yields from the Notes file under the same kept-fact rules, on the reader's key and the exact value."""
-    store: dict[int, Decimal] = {}
+def fill_slices(form: str, filed: date) -> tuple[str, str]:
+    """The two slices a filing is measured in: its form group (10-K with 10-KT, 10-Q with 10-QT, and every other form,
+    amendments included, pooled as ``other``) and its filing month."""
+    group = "10-K" if form in ("10-K", "10-KT") else "10-Q" if form in ("10-Q", "10-QT") else "other"
+    return f"form:{group}", f"month:{filed.strftime('%Y-%m')}"
+
+
+def _slice_verdict(tally: Counter[str], has_candidates: bool) -> str:
+    """``pass`` or ``fail`` against the limits when at least MIN_FILL_SLICE_FACTS facts were compared; below that,
+    ``too_small``, which refuses the fill when the slice holds filings to fill (it cannot pass by being empty) and is
+    only recorded otherwise (``too_small_no_candidates``)."""
+    compared = tally["store_facts"]
+    if compared < MIN_FILL_SLICE_FACTS:
+        return "too_small" if has_candidates else "too_small_no_candidates"
+    within = (tally["value_differs"] == 0 and tally["store_only"] <= MAX_FILL_KEY_MISMATCH_SHARE * compared
+              and tally["notes_only"] <= MAX_FILL_KEY_MISMATCH_SHARE * compared)
+    return "pass" if within else "fail"
+
+
+def notes_equivalence(archive: zipfile.ZipFile, label: str, out: Path, quarter: str,
+                      overlap: dict[str, tuple[int, tuple[str, str]]], presented: set[int], statements_menu: set[int],
+                      candidate_slices: set[str], counts: Counter[str]) -> dict[str, Any]:
+    """The selection measured on the filings both sets hold (``overlap``: accession to its acceptance day and its two
+    slices): the store's facts of those filings, as just built from the FSDS zip of ``quarter``, against the facts the
+    selection yields from the Notes file under the same kept-fact rules, on the key (accession, tag, version, period
+    end, duration, unit) and the exact value; pooled and per slice (``fill_slices``), each held to the same limits. The
+    facts found on one side only are classified (statement, taxonomy, duration, own tag) without identifiers."""
+    store: dict[int, tuple[Decimal, tuple[str, str]]] = {}
     wanted = pa.array(sorted(overlap), pa.string())
     for bucket in range(FACT_BUCKETS):
         table = pq.read_table(out / bucket_name(quarter, bucket),
@@ -1429,36 +1465,95 @@ def notes_equivalence(archive: zipfile.ZipFile, label: str, out: Path, quarter: 
         values = table.column("value").cast(pa.string()).to_pylist()
         for adsh, tag, version, ddate, qtrs, uom, value in zip(*(table.column(c).to_pylist() for c in (
                 "adsh", "tag", "version", "ddate", "qtrs", "uom")), values):
-            store[hash((adsh, tag, version, ddate.strftime("%Y%m%d"), int(qtrs), uom))] = Decimal(value)
-    reproduced = extra = differing = 0
+            store[hash((adsh, tag, version, ddate.strftime("%Y%m%d"), int(qtrs), uom))] = (Decimal(value),
+                                                                                          overlap[adsh][1])
+    tallies: dict[str, Counter[str]] = {}
+    for _, slices in store.values():
+        for name in ("all",) + slices:
+            tallies.setdefault(name, Counter())["store_facts"] += 1
+    extras: list[tuple[str, str, str, int]] = []
     for index, row in _strict_rows(archive, "num.tsv", NOTES_NUM_COLUMNS, label, counts):
         adsh = row[index["adsh"]]
-        day = overlap.get(adsh)
-        if day is None or row[index["dimh"]] != NOTES_NO_DIMENSIONS or row[index["coreg"]] or not row[index["value"]]:
+        filing = overlap.get(adsh)
+        if filing is None or row[index["dimh"]] != NOTES_NO_DIMENSIONS or row[index["coreg"]] or not row[index["value"]]:
             continue
         tag, version, qtrs, ddate = row[index["tag"]], row[index["version"]], row[index["qtrs"]], row[index["ddate"]]
         if row[index["iprx"]] != "0" or hash((adsh, tag, version)) not in presented:
             continue
         if not QTRS_TEXT.fullmatch(qtrs) or not YYYYMMDD.fullmatch(ddate):
             continue  # the build stops or skips such a row under the kept-fact rules; it is never stored
-        if _day(ddate, label).toordinal() > day + MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS:
+        if _day(ddate, label).toordinal() > filing[0] + MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS:
             continue
-        key = hash((adsh, tag, version, ddate, int(qtrs), row[index["uom"]]))
-        value = store.pop(key, None)
-        if value is None:
-            extra += 1
+        stored = store.pop(hash((adsh, tag, version, ddate, int(qtrs), row[index["uom"]])), None)
+        names = ("all",) + filing[1]
+        if stored is None:
+            for name in names:
+                tallies.setdefault(name, Counter())["notes_only"] += 1
+            if len(extras) < MAX_MISMATCHES_CLASSIFIED:
+                extras.append((adsh, tag, version, int(qtrs)))
             continue
-        reproduced += 1
-        differing += Decimal(row[index["value"]]) != value
-    compared = reproduced + len(store)
-    result = dict(overlap_filings=len(overlap), store_facts=compared, reproduced=reproduced, store_only=len(store),
-                  notes_only=extra, value_differs=differing,
-                  store_only_share=round(len(store) / compared, 6) if compared else None,
-                  notes_only_share=round(extra / compared, 6) if compared else None)
+        for name in names:
+            tallies[name]["reproduced"] += 1
+            tallies[name]["value_differs"] += Decimal(row[index["value"]]) != stored[0]
+    for _, slices in store.values():  # what is left is in the store only
+        for name in ("all",) + slices:
+            tallies[name]["store_only"] += 1
+    missing = _store_only_identities(out, quarter, wanted, set(store)) if store else []
+    for name in candidate_slices:  # a slice the fill feeds is recorded even with nothing to compare in it
+        tallies.setdefault(name, Counter())
+    by_slice = {name: dict(sorted(t.items()), verdict=_slice_verdict(t, name in candidate_slices))
+                for name, t in sorted(tallies.items()) if name != "all"}
+    pooled = tallies.get("all", Counter())
+    compared = pooled["store_facts"]
+    result: dict[str, Any] = dict(
+        overlap_filings=len(overlap), store_facts=compared, reproduced=pooled["reproduced"],
+        store_only=pooled["store_only"], notes_only=pooled["notes_only"], value_differs=pooled["value_differs"],
+        store_only_share=round(pooled["store_only"] / compared, 6) if compared else None,
+        notes_only_share=round(pooled["notes_only"] / compared, 6) if compared else None, slices=by_slice,
+        mismatch_classes=_mismatch_classes(archive, label, counts, extras, missing, statements_menu))
     result["within_tolerance"] = bool(
-        compared >= MIN_FILL_OVERLAP_FACTS and differing == 0
-        and len(store) <= MAX_FILL_KEY_MISMATCH_SHARE * compared and extra <= MAX_FILL_KEY_MISMATCH_SHARE * compared)
+        compared >= MIN_FILL_OVERLAP_FACTS and _slice_verdict(pooled, True) == "pass"
+        and all(entry["verdict"] in ("pass", "too_small_no_candidates") for entry in by_slice.values())
+        and all(name in by_slice and by_slice[name]["verdict"] == "pass" for name in candidate_slices))
     return result
+
+
+def _store_only_identities(out: Path, quarter: str, wanted: pa.Array, keys: set[int]) -> list[tuple[str, str, str, int]]:
+    """The (accession, tag, version, duration) of the store facts left unmatched, found again by their hashed key."""
+    found = []
+    for bucket in range(FACT_BUCKETS):
+        table = pq.read_table(out / bucket_name(quarter, bucket), columns=["adsh", "tag", "version", "ddate", "qtrs", "uom"])
+        table = table.filter(pc.is_in(table.column("adsh"), wanted))
+        for adsh, tag, version, ddate, qtrs, uom in zip(*(table.column(c).to_pylist() for c in table.column_names)):
+            if hash((adsh, tag, version, ddate.strftime("%Y%m%d"), int(qtrs), uom)) in keys:
+                found.append((adsh, tag, version, int(qtrs)))
+    return found[:MAX_MISMATCHES_CLASSIFIED]
+
+
+def _mismatch_classes(archive: zipfile.ZipFile, label: str, counts: Counter[str], extras: list[tuple[str, str, str, int]],
+                      missing: list[tuple[str, str, str, int]], statements_menu: set[int]) -> list[dict[str, Any]]:
+    """Counts of the one-sided facts by side, the statements their tag is shown on in the Notes file (``CP:S`` a
+    cover-page line under the Statements menu; ``none`` when not shown), taxonomy, duration and whether the tag is the
+    company's own; no identifiers."""
+    wanted = {(a, t, v) for a, t, v, _ in extras + missing}
+    shown: dict[tuple[str, str, str], set[str]] = {key: set() for key in wanted}
+    if wanted:
+        accessions = {a for a, _, _ in wanted}
+        for index, row in _strict_rows(archive, "pre.tsv", NOTES_PRE_COLUMNS, label, Counter()):
+            adsh = row[index["adsh"]]
+            key = (adsh, row[index["tag"]], row[index["version"]])
+            if adsh in accessions and key in shown:
+                stmt = row[index["stmt"]] or "none"
+                menu = ":S" if hash((adsh, row[index["report"]])) in statements_menu else ""
+                shown[key].add(stmt + menu if stmt in ("CP", "none") else stmt)
+    tally: Counter[tuple[str, str, str, int, bool]] = Counter()
+    for side, rows in (("notes_only", extras), ("store_only", missing)):
+        for adsh, tag, version, qtrs in rows:
+            custom = bool(ACCESSION.fullmatch(version))
+            taxonomy = CUSTOM_TAXONOMY if custom else version.split("/")[0]
+            tally[(side, "+".join(sorted(shown[(adsh, tag, version)])) or "none", taxonomy, qtrs, custom)] += 1
+    return [dict(side=side, statements=statements, taxonomy=taxonomy, qtrs=qtrs, custom=custom, facts=n)
+            for (side, statements, taxonomy, qtrs, custom), n in sorted(tally.items(), key=lambda item: -item[1])]
 
 
 @dataclass
@@ -1491,9 +1586,14 @@ def read_notes(path: Path, receipt: dict[str, Any] | None, key: str, supplement:
         in_quarter = {a: listing for a, listing in fsds.items() if listing.quarter == quarter}
         kept, _, dropped, headers["sub.tsv"] = read_submissions(
             archive, label, key, bound, set(), counts, layout=NOTES_LAYOUT, only=candidates, compare=in_quarter)
-        overlap = {a: in_quarter[a].accepted_utc.date().toordinal() for a in dropped if a in in_quarter}
-        presented = notes_presentation(archive, label, {k.adsh for k in kept} | set(overlap), counts)
-        equivalence = notes_equivalence(archive, label, out, quarter, overlap, presented, counts)
+        overlap = {a: (in_quarter[a].accepted_utc.date().toordinal(), fill_slices(in_quarter[a].form,
+                                                                                    in_quarter[a].filed))
+                   for a in dropped if a in in_quarter}
+        candidate_slices = {name for k in kept for name in fill_slices(k.form, k.filed)}
+        presented, statements_menu = notes_presentation(archive, label, {k.adsh for k in kept} | set(overlap), counts,
+                                                        headers)
+        equivalence = notes_equivalence(archive, label, out, quarter, overlap, presented, statements_menu,
+                                        candidate_slices, counts)
         if not equivalence["within_tolerance"]:
             raise ValueError(f"{label}: the selection does not reproduce the FSDS facts of the filings both sets hold "
                              f"within tolerance ({equivalence}); the fill is refused")
@@ -2052,9 +2152,12 @@ class FundamentalsReader:
                 if not (fills.get(q) and fills[q]["supplement"] in included and fills[q]["remaining_missing"] == 0)}
         acknowledged = {str(q) for q in acknowledge_known_gaps}
         if sorted(acknowledged - set(gaps)) or sorted(set(gaps) - acknowledged):
+            fillable = sorted({str(fills[q]["supplement"]) for q in gaps if fills.get(q)} - included)
             raise ValueError(f"this store has known gaps {sorted(gaps)} for this reader (see KNOWN_GAPS: what is missing "
-                             f"and how it affects later values); name each in acknowledge_known_gaps to read it, and "
-                             f"only those (given {sorted(acknowledged)})")
+                             f"and how it affects later values). Either name each in acknowledge_known_gaps to read "
+                             f"without what is missing, and only those (given {sorted(acknowledged)})"
+                             + (f", or include the fill with include_supplements={fillable}" if fillable else "")
+                             + "; the choice is the trial's and is shown in every result")
         self.known_gaps_acknowledged = tuple(sorted(acknowledged))
         # The record only: quarter, forms, dates and prose, and the fill if this reader includes it. The measured
         # whole-quarter counts stay in the manifest and the audit, because at a cut inside the quarter they would count
