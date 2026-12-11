@@ -1256,7 +1256,8 @@ def test_the_reader_exposes_only_cut_independent_attributes(confirmed):
     reader = sf.FundamentalsReader(confirmed, ciks=["1001", "1003"], tags=["Assets", "Revenues"])
     public = {name for name in vars(reader) if not name.startswith("_")}
     assert public == {"ciks", "tags", "manifest_sha256", "store_sha256", "definition_sha256", "definition",
-                      "upper_bound", "first_quarter", "unchecked_quarters_accepted", "known_gaps_acknowledged"}
+                      "upper_bound", "first_quarter", "unchecked_quarters_accepted", "known_gaps_acknowledged",
+                      "supplements_included"}
     assert not any(isinstance(getattr(reader, name), pd.DataFrame) for name in public)
     assert "quarantined" not in reader.definition and set(reader.files_read) >= {"facts/2025q4/b09.parquet"}
 
@@ -1669,3 +1670,156 @@ def test_the_fetch_asks_the_notes_url_with_a_receipt_like_every_other_file(tmp_p
     receipt = sf.read_receipts(tmp_path / "root" / "raw" / sf.RECEIVED_FILE)["notes/2016q3_notes.zip"]
     data = (tmp_path / "root" / "raw" / "notes" / "2016q3_notes.zip").read_bytes()
     assert receipt["sha256"] == hashlib.sha256(data).hexdigest() and receipt["url"] == NOTES_URL
+
+
+# --- filling a known gap from a Notes zip --------------------------------------------------------------------------
+
+M1 = "0000001001-25-000088"  # a 10-Q the quarter's index lists and no FSDS zip holds: filled from the Notes zip
+X1 = "0000001009-25-000001"  # in the Notes zip but not missing from the store: never filled
+NO_DIM = "0x00000000"
+TEST_SUPPLEMENT = dict(quarter="2025q3", url="https://www.sec.gov/files/dera/data/financial-statement-notes-data-sets/"
+                       "2025q3_notes.zip", name="notes/2025q3_notes.zip", source="synthetic", fills="synthetic",
+                       why="synthetic")
+FILL_GAP = dict(forms=["10-K", "10-Q"], affected_from="2025-07-01", missing="synthetic", effect="synthetic",
+                minimum_share={"10-Q": 0.6}, supplement="2025q3_notes", minimum_share_filled={"10-Q": 0.98})
+
+
+def _notes_num(adsh, tag, ddate, qtrs, value, dimh=NO_DIM, iprx="0", version="us-gaap/2024", uom="USD", coreg=""):
+    return dict(adsh=adsh, tag=tag, version=version, ddate=ddate, qtrs=qtrs, uom=uom, dimh=dimh, iprx=iprx,
+                value=value, coreg=coreg)
+
+
+def _notes_bytes(subs, nums, pres, rens, num_columns=None):
+    contents = {"sub.tsv": _tsv(sf.NOTES_SUB_COLUMNS, subs),
+                "num.tsv": _tsv(num_columns or sf.NOTES_NUM_COLUMNS, nums),
+                "pre.tsv": _tsv(sf.NOTES_PRE_COLUMNS, pres), "ren.tsv": _tsv(sf.NOTES_REN_COLUMNS, rens)}
+    contents |= {member: _tsv(columns, []) for member, columns in sf.NOTES_OTHER_COLUMNS.items()}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in contents.items():
+            archive.writestr(zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0)), text)
+    return buffer.getvalue()
+
+
+NOTES_SUBS = [dict(Q3_SUBS[2]),  # B1: in the FSDS zip too
+              _sub(M1, "1001", "10-Q", "2025-09-10 10:00:00.0", "20250910", period="20250831", fp="Q3"),
+              _sub(X1, "1009", "10-Q", "2025-08-15 10:00:00.0", "20250815")]
+NOTES_NUMS = [_notes_num(B1, "Assets", "20250630", 0, "7"),
+              _notes_num(B1, "Assets", "20250630", 0, "7.1", iprx="1"),  # a lower-precision duplicate: left out
+              _notes_num(B1, "Assets", "20250630", 0, "3", dimh="0x7cda0000000000000000000000000000"),  # dimensional
+              _notes_num(B1, "LeaseNoteDetail", "20250630", 0, "9"),  # shown only in a details report: left out
+              _notes_num(M1, "Revenues", "20250630", 1, "100.9"), _notes_num(M1, "Inventory", "20250831", 0, "55"),
+              _notes_num(M1, "Inventory", "20250831", 0, "55.2", iprx="1"),
+              _notes_num(X1, "Assets", "20250630", 0, "11")]
+NOTES_PRES = [dict(adsh=B1, report="2", line="1", stmt="BS", inpth="0", tag="Assets", version="us-gaap/2024"),
+              dict(adsh=B1, report="9", line="1", stmt="", inpth="0", tag="LeaseNoteDetail", version="us-gaap/2024"),
+              dict(adsh=M1, report="4", line="1", stmt="IS", inpth="0", tag="Revenues", version="us-gaap/2024"),
+              dict(adsh=M1, report="2", line="3", stmt="BS", inpth="0", tag="Inventory", version="us-gaap/2024"),
+              dict(adsh=X1, report="2", line="1", stmt="BS", inpth="0", tag="Assets", version="us-gaap/2024")]
+NOTES_RENS = [dict(adsh=a, report=r, menucat=m) for a, r, m in ((B1, "2", "S"), (B1, "9", "D"), (M1, "2", "S"),
+                                                                (M1, "4", "S"), (X1, "2", "S"))]
+
+
+def _fill_root(tmp_path, monkeypatch, notes=None, with_notes=True, refs=None, gap=FILL_GAP):
+    """The two test quarters with 2025q3 a known gap whose index lists M1, a supplement declared for it, and (unless
+    ``with_notes`` is false) the Notes zip on disk with its receipt."""
+    monkeypatch.setitem(sf.SUPPLEMENTS, "2025q3_notes", TEST_SUPPLEMENT)
+    monkeypatch.setitem(sf.KNOWN_GAPS, "2025q3", gap)
+    monkeypatch.setattr(sf, "MIN_FILL_OVERLAP_FACTS", 1)
+    monkeypatch.setattr(sf, "MIN_COMPARISONS_PER_QUARTER", 1)
+    root = _zips(tmp_path / "root", extra3=[("1001", "10-Q", "2025-09-10", M1)])
+    if with_notes:
+        _put(root, "notes/2025q3_notes.zip", notes if notes is not None else _notes_bytes(
+            NOTES_SUBS, NOTES_NUMS, NOTES_PRES, NOTES_RENS))
+    references = [_reference(tmp_path / "ref", refs)] if refs else []
+    sf.build(root, bound=BOUND, first_quarter=FIRST, time_references=references)
+    return root
+
+
+FILL = dict(include_supplements=["2025q3_notes"], tags=TAGS | {"Inventory"})
+UNFILLED = dict(acknowledge_known_gaps=["2025q3"], accept_unchecked_quarters=BOTH)
+
+
+def test_without_the_notes_file_the_gap_is_reported_exactly_as_before(tmp_path, monkeypatch):
+    root = _fill_root(tmp_path, monkeypatch, with_notes=False)
+    manifest = sf.read_manifest(root)[0]
+    assert manifest["supplements_applied"] == {} and manifest["known_gaps"]["2025q3"]["filled"] is None
+    assert manifest["quarters_below_coverage_floor"] == ["2025q3"]
+    with pytest.raises(ValueError, match="acknowledge_known_gaps"):
+        _load(root, date(2025, 9, 11), accept_unchecked_quarters=BOTH)
+    with pytest.raises(ValueError, match="does not hold"):
+        _load(root, date(2025, 9, 11), include_supplements=["2025q3_notes"], **UNFILLED)
+    row = _load(root, date(2025, 9, 11), **UNFILLED).coverage.iloc[0]
+    assert (row.index_filings_missing, row.latest_may_be_stale) == (1, True)
+
+
+def test_the_fill_takes_only_missing_index_filings_and_measures_the_selection_on_the_overlap(tmp_path, monkeypatch):
+    root = _fill_root(tmp_path, monkeypatch)
+    manifest = sf.read_manifest(root)[0]
+    applied = manifest["supplements_applied"]["2025q3_notes"]
+    assert applied["filings_filled"] == 1 and applied["facts_filled"] == 2 and applied["candidates"] == 1
+    assert applied["equivalence"] == dict(overlap_filings=1, store_facts=1, reproduced=1, store_only=0, notes_only=0,
+                                          value_differs=0, store_only_share=0.0, notes_only_share=0.0,
+                                          within_tolerance=True)
+    assert applied["overlap_fields_differing"] == {}
+    subs = pq.read_table(root / "store" / "submissions.parquet").to_pandas().set_index("adsh")
+    assert subs.source_kind[M1] == "2025q3_notes" and subs.source_kind[B1] == "fsds" and X1 not in subs.index
+    assert list(subs.index).count(B1) == 1  # in both sets: kept once, from the FSDS
+    assert manifest["index_coverage"]["2025q3"]["10-Q"]["share"] < 0.98  # the FSDS alone
+    assert manifest["index_coverage_filled"]["2025q3"]["10-Q"]["share"] == 1.0
+    assert manifest["known_gaps"]["2025q3"]["filled"]["remaining_missing"] == 0
+    missing = pq.read_table(root / "store" / "index_missing.parquet").to_pylist()
+    assert [(r["accession"], r["filled_by"]) for r in missing] == [(M1, "2025q3_notes")]
+
+
+def test_the_reader_leaves_the_fill_out_unless_named_and_then_dates_it_like_any_filing(tmp_path, monkeypatch):
+    root = _fill_root(tmp_path, monkeypatch)
+    plain = _load(root, date(2025, 9, 11), tags=TAGS | {"Inventory"}, **UNFILLED)  # default: as if no fill
+    assert plain.supplements_included == () and plain.coverage.iloc[0].index_filings_missing == 1
+    assert _fact(plain, "Revenues", "2025-06-30").latest_adsh == A2
+    assert plain.facts[plain.facts.tag == "Inventory"].empty and plain.known_gaps[0]["quarter"] == "2025q3"
+    with pytest.raises(ValueError, match="acknowledge_known_gaps"):  # fully filled and included: no gap remains
+        _load(root, date(2025, 9, 11), acknowledge_known_gaps=["2025q3"], accept_unchecked_quarters=BOTH, **FILL)
+    options = dict(accept_unchecked_quarters=["2025q3", "2025q4", "2025q3_notes"], **FILL)
+    before = _load(root, date(2025, 9, 10), **options)  # M1 was accepted at 10:00 on 09-10: not public at midnight
+    assert _fact(before, "Revenues", "2025-06-30").latest_adsh == A2 and before.facts[before.facts.tag == "Inventory"].empty
+    after = _load(root, date(2025, 9, 11), **options)
+    revenue = _fact(after, "Revenues", "2025-06-30")
+    assert (revenue.latest_adsh, revenue.latest_value, revenue.latest_source) == (M1, 100.9, "2025q3_notes")
+    assert (revenue.first_adsh, revenue.first_source, revenue.filings_reporting) == (A1, "fsds", 3)
+    inventory = _fact(after, "Inventory", "2025-08-31", qtrs=0)
+    assert (inventory.first_adsh, inventory.first_value, inventory.first_source) == (M1, 55, "2025q3_notes")
+    assert after.supplements_included == ("2025q3_notes",) and after.known_gaps == ()
+    assert after.coverage.iloc[0].index_filings_missing == 0
+    assert "facts/2025q3_notes/b09.parquet" in after.files_read and "facts/2025q3_notes/b09.parquet" not in plain.files_read
+    late = _load(root, date(2025, 12, 1), **options)  # A3 (11-04) restates it later, as for any filing
+    assert _fact(late, "Revenues", "2025-06-30").latest_adsh == A3
+    assert _fact(late, "Inventory", "2025-08-31", qtrs=0).first_adsh == M1  # still the first to report it
+
+
+def test_the_acceptance_check_covers_filled_filings(tmp_path, monkeypatch):
+    refs = {"1001": AGREEING["1001"] + [(M1, "2025-09-10T14:00:10.000Z")], "1002": AGREEING["1002"]}
+    root = _fill_root(tmp_path, monkeypatch, refs=refs)
+    check = sf.read_manifest(root)[0]["acceptance_check"]
+    assert check["quarters"]["2025q3_notes"]["compared"] == 1 and check["quarters"]["2025q3_notes"]["status"] == "confirmed"
+    subs = pq.read_table(root / "store" / "submissions.parquet").to_pandas().set_index("adsh")
+    assert subs.accepted_basis[M1] == "fsds_checked" and subs.public_utc[M1] == pd.Timestamp("2025-09-10T14:01:00Z")
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (dict(nums=[_notes_num(B1, "Assets", "20250630", 0, "8")] + NOTES_NUMS[1:]), "within tolerance"),  # a value differs
+    (dict(nums=NOTES_NUMS + [_notes_num(B1, "Liabilities", "20250630", 0, "4")],
+          pres=NOTES_PRES + [dict(adsh=B1, report="2", line="2", stmt="BS", inpth="0", tag="Liabilities",
+                                  version="us-gaap/2024")]), "within tolerance"),  # an extra fact the FSDS lacks
+    (dict(num_columns=sf.NOTES_NUM_COLUMNS[:-1]), "header"),
+])
+def test_a_notes_file_that_does_not_reproduce_the_fsds_is_refused(tmp_path, monkeypatch, change, message):
+    notes = _notes_bytes(NOTES_SUBS, change.get("nums", NOTES_NUMS), change.get("pres", NOTES_PRES), NOTES_RENS,
+                         num_columns=change.get("num_columns"))
+    with pytest.raises(ValueError, match=message):
+        _fill_root(tmp_path, monkeypatch, notes=notes)
+
+
+def test_a_filled_gap_is_held_to_its_filled_floor(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="worse than their recorded floor"):
+        _fill_root(tmp_path, monkeypatch, gap=dict(FILL_GAP, minimum_share_filled={"10-Q": 1.01}))

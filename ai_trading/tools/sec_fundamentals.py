@@ -112,6 +112,19 @@ The rules, fixed by ``PARSER_VERSION`` and recorded in ``definition``:
   are read at the stored FSDS reading, which for this company was shown wrong once; every compared filing is
   corrected, and the per-quarter cap of ``MAX_EARLIER_SHARE`` early readings bounds how often that reading is wrong.
 
+Supplementary fill (``SUPPLEMENTS``): the SEC's Financial Statement and Notes data set for a gap quarter, declared with
+its exact URL and fetched like every file. A build that finds it on disk measures, on the filings the quarter's FSDS
+zip also holds, that a fixed selection of its rows (``NOTES_STATEMENT_CODES`` and the constants beside it: no
+dimensions, no co-registrant, top precision rank, shown on a statement) reproduces the FSDS facts on the reader's key and
+value within ``MAX_FILL_KEY_MISMATCH_SHARE`` with no value differing, and refuses the fill otherwise (the measurement is
+in the manifest). It then keeps only filings that the quarter's index lists, that no FSDS zip holds and that the Notes
+file holds, under the same rules as any filing (acceptance read and checked the same way, public instant by the same
+rule, the same kept-fact rules); their facts are a separate partition and every filed filing and fact names its source
+(``source_kind``, ``*_source``). A reader leaves filled data out unless it names the supplement in
+``include_supplements`` (decided once): a registered trial then states the choice, and a store read without it gives
+what the FSDS alone holds. With the fill included and nothing of the gap left missing, the gap no longer needs
+acknowledging; otherwise it does. A build without the supplementary file reports the gap exactly as before.
+
 Known gaps: the SEC's 2016q3 zip lacks many 10-K and 10-Q filings that its index lists (``KNOWN_GAPS``). A reader
 must name every known gap of the store in ``acknowledge_known_gaps`` (decided once, before any cut); every result whose
 cut is on or after a gap's ``affected_from`` returns its record, and coverage reports per company the index entries
@@ -239,9 +252,38 @@ MAX_BYTES = {"fsds": 600 << 20, "xbrl_index": 300 << 20, "form_index": 300 << 20
 SUPPLEMENTS: dict[str, dict[str, Any]] = {
     "2016q3_notes": dict(
         quarter="2016q3", url="https://www.sec.gov/files/dera/data/financial-statement-notes-data-sets/2016q3_notes.zip",
+        fills="index entries of MISSING_INDEX_FORMS for the quarter that are in no FSDS zip and are in this file",
         name="notes/2016q3_notes.zip", source="sec_financial_statement_and_notes_data_set",
         why="fills the 2016q3 known gap: filings that the quarter's xbrl.idx lists and no FSDS zip holds")}
 NOTES_MEMBERS = ("sub.tsv", "num.tsv", "pre.tsv", "ren.tsv", "tag.tsv", "dim.tsv", "cal.tsv", "txt.tsv")
+# The Notes tables (MUST BE VERIFIED on each new file; checked on the 2016q3 file): sub.tsv is sub.txt plus four float
+# columns; num.tsv keys facts by a dimension hash (no dimensions: NOTES_NO_DIMENSIONS) and a precision rank iprx.
+NOTES_SUB_COLUMNS = ("adsh", "cik", "name", "sic", "countryba", "stprba", "cityba", "zipba", "bas1", "bas2", "baph",
+                     "countryma", "stprma", "cityma", "zipma", "mas1", "mas2", "countryinc", "stprinc", "ein", "former",
+                     "changed", "afs", "wksi", "fye", "form", "period", "fy", "fp", "filed", "accepted", "prevrpt",
+                     "detail", "instance", "nciks", "aciks", "pubfloatusd", "floatdate", "floataxis", "floatmems")
+NOTES_NUM_COLUMNS = ("adsh", "tag", "version", "ddate", "qtrs", "uom", "dimh", "iprx", "value", "footnote", "footlen",
+                     "dimn", "coreg", "durp", "datp", "dcml")
+NOTES_PRE_COLUMNS = ("adsh", "report", "line", "stmt", "inpth", "tag", "version", "prole", "plabel", "negating")
+NOTES_REN_COLUMNS = ("adsh", "report", "rfile", "menucat", "shortname", "longname", "roleuri", "parentroleuri",
+                     "parentreport", "ultparentrpt")
+NOTES_OTHER_COLUMNS = {
+    "tag.tsv": ("tag", "version", "custom", "abstract", "datatype", "iord", "crdr", "tlabel", "doc"),
+    "dim.tsv": ("dimhash", "segments", "segt"),
+    "cal.tsv": ("adsh", "grp", "arc", "negative", "ptag", "pversion", "ctag", "cversion"),
+    "txt.tsv": ("adsh", "tag", "version", "ddate", "qtrs", "iprx", "lang", "dcml", "durp", "datp", "dimh", "dimn", "coreg",
+                "escaped", "srclen", "txtlen", "footnote", "footlen", "context", "value")}
+NOTES_NO_DIMENSIONS = "0x00000000"
+# The selection that reproduces the FSDS from the Notes (measured on the filings both 2016q3 sets hold): a fact with no
+# dimensions, no co-registrant, a value and the top precision rank (iprx 0), presented on a line of a primary statement
+# or an unclassified statement (stmt in NOTES_STATEMENT_CODES), or on a cover-page line of a report the renderer files
+# under Statements (stmt CP, menucat S). Facts shown only under notes, details, tables or policies are left out.
+NOTES_STATEMENT_CODES = ("BS", "IS", "CF", "EQ", "CI", "UN")
+# Every build re-measures the selection on the filings both sets hold and refuses the fill unless, against the FSDS
+# facts of those filings, at most this share is missing from the selection, at most this share is extra, and no value
+# differs; at least MIN_FILL_OVERLAP_FACTS facts must be compared.
+MAX_FILL_KEY_MISMATCH_SHARE = 0.001
+MIN_FILL_OVERLAP_FACTS = 10_000
 NOTES_OPTIONAL_MEMBER = re.compile(r"readme\.htm|\d{4}q[1-4]_notes-metadata\.json")
 # From the scoping report (sizes read on the SEC listing page on 2026-12-10, not by this tool); index sizes unknown.
 SCOPING_SIZES_MB = {"fsds_2014q1_to_2025q4_total": 4347.5, "fsds_2016q1_to_2025q4_total": 3673.7,
@@ -336,13 +378,16 @@ KNOWN_GAPS: dict[str, dict[str, Any]] = {
         forms=["10-K", "10-Q"], affected_from="2016-07-01",
         # just under the coverage measured on the posted zip (10-K 0.627, 10-Q 0.933): a worse re-post stops a build
         minimum_share={"10-K": 0.60, "10-Q": 0.90},
+        # filled from the Notes data set (SUPPLEMENTS), the quarter is held to the general floor instead
+        supplement="2016q3_notes", minimum_share_filled={"10-K": COVERAGE_FLOOR, "10-Q": COVERAGE_FLOOR},
         missing="10-K and 10-Q filings listed in the EDGAR xbrl.idx of 2016 QTR3, most of them filed in September 2016, "
                 "are in no FSDS zip (measured coverage in the manifest's known_gaps)",
         effect="a company's latest values can be stale from the missing filing's date on; first-reported values for "
                "periods that a missing filing first reported come from a later filing's comparative column, at every "
                "later cut; coverage reports the missing index entries per company")}
 INDEX_MISSING_SCHEMA = pa.schema([("cik", pa.int64()), ("form", pa.string()), ("filed", pa.date32()),
-                                  ("accession", pa.string()), ("index_quarter", pa.string())])
+                                  ("accession", pa.string()), ("index_quarter", pa.string()),
+                                  ("filled_by", pa.string())])  # the supplement that filled the entry, or empty
 RECEIVED_FILE, FETCH_LOCK, LOCK_FILE, MANIFEST_FILE = "received.jsonl", "fetch.lock", "fundamentals.lock", "manifest.json"
 SUBMISSIONS_FILE, FACTS_DIR, QUARANTINE_FILE = "submissions.parquet", "facts", "quarantine.jsonl"
 CONFIG_KEYS = {"root", "time_references"}
@@ -354,14 +399,15 @@ SUBMISSION_SCHEMA = pa.schema([
     ("cik", pa.int64()), ("adsh", pa.string()), ("form", pa.string()), ("accepted_text", pa.string()),
     ("accepted_utc", TIMESTAMP), ("accepted_basis", pa.string()), ("public_utc", TIMESTAMP), ("filed", pa.date32()),
     ("period", pa.date32()), ("fy", pa.int32()), ("fp", pa.string()), ("source_file", pa.string()),
-    ("source_sha256", pa.string()), ("source_line", pa.int64())])
+    ("source_sha256", pa.string()), ("source_line", pa.int64()),
+    ("source_kind", pa.string())])  # "fsds", or the supplement (SUPPLEMENTS) the filing was filled from
 FACT_SCHEMA = pa.schema([
     ("cik", pa.int64()), ("adsh", pa.string()), ("taxonomy", pa.string()), ("tag", pa.string()),
     ("version", pa.string()), ("custom", pa.bool_()), ("ddate", pa.date32()), ("qtrs", pa.int32()),
     ("uom", pa.string()), ("value", VALUE_TYPE), ("source_line", pa.int64())])
 FACT_KEY = ["cik", "taxonomy", "tag", "ddate", "qtrs", "uom"]
 READ_COLUMNS = ["cik", "adsh", "taxonomy", "tag", "version", "ddate", "qtrs", "uom", "value"]
-FILING_FIELDS = ["adsh", "form", "accepted_utc", "public_utc", "accepted_basis", "fy", "fp", "period"]
+FILING_FIELDS = ["adsh", "form", "accepted_utc", "public_utc", "accepted_basis", "fy", "fp", "period", "source_kind"]
 
 
 # --- window ---------------------------------------------------------------------------------------------------------
@@ -506,7 +552,13 @@ def definition(bound: str, first_quarter: str) -> dict[str, Any]:
                                    max_share=MAX_SKIPPED_FACT_SHARE),
                 index=dict(coverage_floor=COVERAGE_FLOOR, coverage_forms=list(COVERAGE_FORMS),
                            missing_forms=list(MISSING_INDEX_FORMS), missing_visible_from="midnight_new_york_after_filed"),
-                known_gaps={q: KNOWN_GAPS[q] for q in window_quarters(first_quarter, bound) if q in KNOWN_GAPS})
+                known_gaps={q: KNOWN_GAPS[q] for q in window_quarters(first_quarter, bound) if q in KNOWN_GAPS},
+                supplements={k: v for k, v in SUPPLEMENTS.items() if v["quarter"] in window_quarters(first_quarter,
+                                                                                                   bound)},
+                notes_selection=dict(no_dimensions=NOTES_NO_DIMENSIONS, coreg="empty", iprx="0",
+                                     statement_codes=list(NOTES_STATEMENT_CODES), cover_page="CP_under_menucat_S",
+                                     max_key_mismatch_share=MAX_FILL_KEY_MISMATCH_SHARE, value_differences=0,
+                                     min_overlap_facts=MIN_FILL_OVERLAP_FACTS))
 
 
 def definition_hash(bound: str, first_quarter: str) -> str:
@@ -1030,27 +1082,47 @@ class Listing:
         return (self.cik, self.form, self.filed, self.period, self.fy, self.fp)
 
 
+@dataclass(frozen=True)
+class Layout:
+    """Where a source zip keeps its filings and facts: the FSDS (``sub.txt``, ``num.txt`` with ``segments``) or the
+    Notes data set (``sub.tsv``, ``num.tsv`` with a dimension hash and a precision rank)."""
+
+    sub_member: str
+    sub_columns: tuple[str, ...]
+    num_member: str
+    num_columns: tuple[str, ...]
+    notes: bool
+
+
+FSDS_LAYOUT = Layout("sub.txt", SUB_COLUMNS, "num.txt", NUM_COLUMNS, False)
+NOTES_LAYOUT = Layout("sub.tsv", NOTES_SUB_COLUMNS, "num.tsv", NOTES_NUM_COLUMNS, True)
+
+
 def read_submissions(archive: zipfile.ZipFile, label: str, quarter: str, bound: str, seen: set[str],
-                     counts: Counter[str]) -> tuple[list[Listing], list[Listing], dict[str, str], list[str]]:
-    """The zip's ``sub.txt``: kept listings, listings of accessions an earlier zip kept (compared later), the accessions
-    dropped with their reason (``after_bound`` or ``in_earlier_file``), and the header. Only ``SUB_FIELDS_READ`` are
-    read."""
-    reader, index, raw, header = _table(archive, "sub.txt", SUB_COLUMNS, label)
-    width, end = len(SUB_COLUMNS), bound_end(bound)
+                     counts: Counter[str], *, layout: Layout = FSDS_LAYOUT, only: set[str] | None = None,
+                     compare: dict[str, Listing] | None = None,
+                     ) -> tuple[list[Listing], list[Listing], dict[str, str], list[str]]:
+    """The zip's submissions table: kept listings, listings of accessions an earlier zip kept (compared later), the
+    accessions dropped with their reason (``after_bound``, ``in_earlier_file`` or, outside ``only``, ``not_filled``),
+    and the header. Every row is parsed and checked; only ``SUB_FIELDS_READ`` are read. A row outside ``only`` whose
+    accession is in ``compare`` has its fields compared with that listing (``overlap_fields_differing_<field>``)."""
+    member = layout.sub_member
+    reader, index, raw, header = _table(archive, member, layout.sub_columns, label)
+    width, end = len(layout.sub_columns), bound_end(bound)
     kept: list[Listing] = []
     relisted: list[Listing] = []
     dropped: dict[str, str] = {}
     listed: set[str] = set()
     with raw:
-        for line, row in _rows(reader, f"{label}/sub.txt", counts):
-            where = f"{label}/sub.txt line {line}"
+        for line, row in _rows(reader, f"{label}/{member}", counts):
+            where = f"{label}/{member} line {line}"
             if len(row) != width:
                 raise ValueError(f"{where}: {len(row)} fields, the header has {width}")
             adsh, cik, form = row[index["adsh"]], row[index["cik"]], row[index["form"]]
             if not ACCESSION.fullmatch(adsh) or not CIK_TEXT.fullmatch(cik) or int(cik) == 0 or not form.strip():
                 raise ValueError(f"{where}: accession {adsh!r}, cik {cik!r} or form {form!r} is malformed")
             if adsh in listed:
-                raise ValueError(f"{where}: accession {adsh} is listed twice in sub.txt")
+                raise ValueError(f"{where}: accession {adsh} is listed twice in {member}")
             listed.add(adsh)
             counts["submissions_read"] += 1
             accepted_text = row[index["accepted"]]
@@ -1065,6 +1137,14 @@ def read_submissions(archive: zipfile.ZipFile, label: str, quarter: str, bound: 
             listing = Listing(adsh, int(cik), form, accepted_text, accepted, filing_public_instant(accepted, filed),
                               filed, _day(period, f"{where} period") if period else None, int(fy) if fy else None, fp,
                               quarter, line)
+            if only is not None and adsh not in only:
+                dropped[adsh] = "not_filled"
+                counts["submissions_not_filled"] += 1
+                if compare is not None and adsh in compare:
+                    counts["overlap_filings"] += 1
+                    for name in _differs(compare[adsh], listing):
+                        counts[f"overlap_fields_differing_{name}"] += 1
+                continue
             if adsh in seen:
                 dropped[adsh] = "in_earlier_file"
                 counts["submissions_in_earlier_file"] += 1
@@ -1118,7 +1198,7 @@ def row_shape(row: list[str], index: dict[str, int]) -> dict[str, Any]:
     every digit written as 9, the period end, duration and unit, the version's kind (an accession or its taxonomy
     prefix), the tag's length, and whether ``segments`` and ``coreg`` are empty."""
     def field(name: str) -> str:
-        return row[index[name]] if index[name] < len(row) else "<missing>"
+        return row[index[name]] if name in index and index[name] < len(row) else ""
     version = field("version")
     return dict(fields=len(row), value=re.sub(r"\d", "9", field("value"))[:24], qtrs=field("qtrs")[:8],
                 ddate=field("ddate")[:10], uom=field("uom")[:16],
@@ -1142,7 +1222,8 @@ def rejoin_quoted_segments(row: list[str], segments: int, width: int) -> list[st
 
 def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[str, tuple[int, int]],
                 dropped: dict[str, str], out: Path, counts: Counter[str], bucket_rows: int,
-                skipped: list[dict[str, Any]] | None = None) -> tuple[dict[int, int], list[str]]:
+                skipped: list[dict[str, Any]] | None = None, *, layout: Layout = FSDS_LAYOUT,
+                presented: set[int] | None = None) -> tuple[dict[int, int], list[str]]:
     """Stream ``num.txt`` into ``FACT_BUCKETS`` files by CIK (each written to a partial file, then moved), flushing a
     bucket every ``bucket_rows`` rows. Rows skipped as data errors are appended to ``skipped`` for inspection (at most
     ``MAX_SKIPPED_ROWS_KEPT`` per zip). Returns the rows per bucket and the header."""
@@ -1151,10 +1232,13 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             skipped.append(dict(quarter=quarter, line=line, reason=reason,
                                 **{name: row[index[name]] for name in ("adsh", "tag", "version", "ddate", "qtrs", "uom",
                                                                        "value")}))
-    reader, index, raw, header = _table(archive, "num.txt", NUM_COLUMNS, label)
-    width = len(NUM_COLUMNS)
-    i_adsh, i_tag, i_version, i_ddate, i_qtrs, i_uom, i_segments, i_coreg, i_value = (
-        index[name] for name in ("adsh", "tag", "version", "ddate", "qtrs", "uom", "segments", "coreg", "value"))
+    member = layout.num_member
+    reader, index, raw, header = _table(archive, member, layout.num_columns, label)
+    width = len(layout.num_columns)
+    i_adsh, i_tag, i_version, i_ddate, i_qtrs, i_uom, i_coreg, i_value = (
+        index[name] for name in ("adsh", "tag", "version", "ddate", "qtrs", "uom", "coreg", "value"))
+    i_dimensions = index["dimh" if layout.notes else "segments"]
+    i_rank = index["iprx"] if layout.notes else -1
     days: dict[str, date] = {}
     taxonomies: dict[str, str] = {}
     names = ("cik", "adsh", "taxonomy", "tag", "version", "ddate", "qtrs", "uom", "value", "line")
@@ -1165,11 +1249,11 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
     targets[0].parent.mkdir(parents=True, exist_ok=True)
     with raw, contextlib.ExitStack() as stack:
         writers = [stack.enter_context(pq.ParquetWriter(p, FACT_SCHEMA, compression="zstd")) for p in partials]
-        for line, row in _rows(reader, f"{label}/num.txt", counts):
+        for line, row in _rows(reader, f"{label}/{member}", counts):
             if len(row) != width:
-                rejoined = rejoin_quoted_segments(row, i_segments, width)
+                rejoined = None if layout.notes else rejoin_quoted_segments(row, i_dimensions, width)
                 if rejoined is None:
-                    raise ValueError(f"{label}/num.txt line {line}: {len(row)} fields, the header has {width}; shape "
+                    raise ValueError(f"{label}/{member} line {line}: {len(row)} fields, the header has {width}; shape "
                                      f"{row_shape(row, index)}")
                 counts["num_rows_quoted_segments_with_tabs"] += 1
                 row = rejoined
@@ -1179,10 +1263,11 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             if filing is None:
                 reason = dropped.get(adsh)
                 if reason is None:
-                    raise ValueError(f"{label}/num.txt line {line}: accession {adsh!r} is not in the zip's sub.txt")
+                    raise ValueError(f"{label}/{member} line {line}: accession {adsh!r} is not in the zip's "
+                                     f"{layout.sub_member}")
                 counts[f"facts_{reason}"] += 1
                 continue
-            if row[i_segments]:
+            if (row[i_dimensions] != NOTES_NO_DIMENSIONS) if layout.notes else row[i_dimensions]:
                 counts["facts_dimensional"] += 1
                 continue
             if row[i_coreg]:
@@ -1193,6 +1278,13 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
                 counts["facts_value_empty"] += 1
                 continue
             tag, version, uom, qtrs, ddate = row[i_tag], row[i_version], row[i_uom], row[i_qtrs], row[i_ddate]
+            if layout.notes:  # the selection that reproduces the FSDS (NOTES_STATEMENT_CODES)
+                if row[i_rank] != "0":
+                    counts["facts_lower_precision_duplicate"] += 1
+                    continue
+                if presented is None or hash((adsh, tag, version)) not in presented:
+                    counts["facts_not_on_statements"] += 1
+                    continue
             if len(qtrs) > 3 and qtrs.isascii() and qtrs.isdigit():
                 counts["facts_skipped_qtrs_over_999"] += 1
                 keep_skipped("qtrs_over_999", line, row)
@@ -1200,12 +1292,12 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
             failed = [name for name, ok in (("value", VALUE_TEXT.fullmatch(value)), ("qtrs", QTRS_TEXT.fullmatch(qtrs)),
                                             ("tag", tag), ("version", version), ("uom", uom)) if not ok]
             if failed:
-                raise ValueError(f"{label}/num.txt line {line}: {', '.join(failed)} malformed; shape "
+                raise ValueError(f"{label}/{member} line {line}: {', '.join(failed)} malformed; shape "
                                  f"{row_shape(row, index)}")
-            taxonomy = _taxonomy(version, adsh, taxonomies, counts, f"{label}/num.txt line {line}")
+            taxonomy = _taxonomy(version, adsh, taxonomies, counts, f"{label}/{member} line {line}")
             day = days.get(ddate)
             if day is None:
-                day = days[ddate] = _day(ddate, f"{label}/num.txt line {line} ddate")
+                day = days[ddate] = _day(ddate, f"{label}/{member} line {line} ddate")
             cik, accepted_day = filing
             if day.toordinal() > accepted_day + MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS:
                 counts["facts_skipped_period_end_after_acceptance"] += 1
@@ -1225,11 +1317,11 @@ def write_facts(archive: zipfile.ZipFile, label: str, quarter: str, kept: dict[s
                 written[bucket] += len(buffer["cik"])
     quoted = counts["num_rows_quoted_segments_with_tabs"]
     if quoted > MAX_QUOTED_TAB_SHARE * counts["num_rows"]:
-        raise ValueError(f"{label}/num.txt: {quoted} of {counts['num_rows']} rows hold a quoted segments value with tabs, "
+        raise ValueError(f"{label}/{member}: {quoted} of {counts['num_rows']} rows hold a quoted segments value with tabs, "
                          f"more than {MAX_QUOTED_TAB_SHARE:.2%}; the layout is not the one this build reads")
     errors = counts["facts_skipped_qtrs_over_999"] + counts["facts_skipped_period_end_after_acceptance"]
     if errors > MAX_SKIPPED_FACT_SHARE * counts["num_rows"]:
-        raise ValueError(f"{label}/num.txt: {errors} of {counts['num_rows']} rows were skipped as data errors (a qtrs "
+        raise ValueError(f"{label}/{member}: {errors} of {counts['num_rows']} rows were skipped as data errors (a qtrs "
                          f"above 999 or a period end long after acceptance), more than {MAX_SKIPPED_FACT_SHARE:.2%}; "
                          "that is not a stray data error")
     for partial, target in zip(partials, targets):
@@ -1249,13 +1341,12 @@ class ZipRead:
     headers: dict[str, list[str]]
 
 
-def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: str, seen: set[str], out: Path,
-             bucket_rows: int, *, previous_sha: str | None = None, accept_changed: bool = False,
-             skipped: list[dict[str, Any]] | None = None) -> ZipRead:
-    """One zip: opened once, hashed through that descriptor and checked against its receipt and against the hash the
-    last build read (before anything is written), then read from the same descriptor (what is hashed is parsed)."""
-    label = f"{quarter}.zip"
-    counts: Counter[str] = Counter()
+@contextmanager
+def verified_archive(path: Path, receipt: dict[str, Any] | None, label: str, previous_sha: str | None,
+                     accept_changed: bool) -> Iterator[tuple[zipfile.ZipFile, str]]:
+    """A zip opened once, hashed through that descriptor and checked against its receipt and against the hash the last
+    build read (before anything is written); the archive is then read from the same descriptor (what is hashed is
+    parsed)."""
     if receipt is None:
         raise ValueError(f"{label} is on disk without a receipt; a file the fetch did not write is refused")
     with path.open("rb") as stream:
@@ -1272,18 +1363,144 @@ def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: st
         except zipfile.BadZipFile as error:
             raise ValueError(f"{label} is not a zip archive: {error}") from None
         with archive:
-            check_members(archive.namelist(), label)
-            headers = {}
-            for member, columns in (("tag.txt", TAG_COLUMNS), ("pre.txt", PRE_COLUMNS)):
-                _, _, raw, header = _table(archive, member, columns, label)
-                raw.close()
-                headers[member] = header
-            kept, relisted, dropped, headers["sub.txt"] = read_submissions(archive, label, quarter, bound, seen, counts)
-            filings = {k.adsh: (k.cik, k.accepted_utc.date().toordinal()) for k in kept}
-            rows, headers["num.txt"] = write_facts(archive, label, quarter, filings, dropped, out, counts, bucket_rows,
-                                                   skipped)
+            yield archive, sha
+
+
+def read_zip(path: Path, receipt: dict[str, Any] | None, quarter: str, bound: str, seen: set[str], out: Path,
+             bucket_rows: int, *, previous_sha: str | None = None, accept_changed: bool = False,
+             skipped: list[dict[str, Any]] | None = None) -> ZipRead:
+    """One zip: opened once, hashed through that descriptor and checked against its receipt and against the hash the
+    last build read (before anything is written), then read from the same descriptor (what is hashed is parsed)."""
+    label = f"{quarter}.zip"
+    counts: Counter[str] = Counter()
+    with verified_archive(path, receipt, label, previous_sha, accept_changed) as (archive, sha):
+        check_members(archive.namelist(), label)
+        headers = {}
+        for member, columns in (("tag.txt", TAG_COLUMNS), ("pre.txt", PRE_COLUMNS)):
+            _, _, raw, header = _table(archive, member, columns, label)
+            raw.close()
+            headers[member] = header
+        kept, relisted, dropped, headers["sub.txt"] = read_submissions(archive, label, quarter, bound, seen, counts)
+        filings = {k.adsh: (k.cik, k.accepted_utc.date().toordinal()) for k in kept}
+        rows, headers["num.txt"] = write_facts(archive, label, quarter, filings, dropped, out, counts, bucket_rows,
+                                               skipped)
     listed = {k.adsh for k in kept} | {k.adsh for k in relisted} | set(dropped)
     return ZipRead(kept, relisted, listed, counts, sha, rows, headers)
+
+
+def _strict_rows(archive: zipfile.ZipFile, member: str, columns: tuple[str, ...], label: str,
+                 counts: Counter[str]) -> Iterator[tuple[dict[str, int], list[str]]]:
+    """Every row of a Notes table with its column positions; a row of the wrong width stops the build."""
+    reader, index, raw, _ = _table(archive, member, columns, label)
+    with raw:
+        for line, row in _rows(reader, f"{label}/{member}", counts):
+            if len(row) != len(columns):
+                raise ValueError(f"{label}/{member} line {line}: {len(row)} fields, the header has {len(columns)}")
+            yield index, row
+
+
+def notes_presentation(archive: zipfile.ZipFile, label: str, accessions: set[str], counts: Counter[str]) -> set[int]:
+    """The (accession, tag, version) keys, hashed, that the given filings present on a line of a primary or
+    unclassified statement, or on a cover-page line of a report the renderer files under Statements."""
+    statements_menu: set[int] = set()
+    for index, row in _strict_rows(archive, "ren.tsv", NOTES_REN_COLUMNS, label, counts):
+        if row[index["adsh"]] in accessions and row[index["menucat"]] == "S":
+            statements_menu.add(hash((row[index["adsh"]], row[index["report"]])))
+    presented: set[int] = set()
+    for index, row in _strict_rows(archive, "pre.tsv", NOTES_PRE_COLUMNS, label, counts):
+        adsh, stmt = row[index["adsh"]], row[index["stmt"]]
+        if adsh in accessions and (stmt in NOTES_STATEMENT_CODES or (
+                stmt == "CP" and hash((adsh, row[index["report"]])) in statements_menu)):
+            presented.add(hash((adsh, row[index["tag"]], row[index["version"]])))
+    return presented
+
+
+def notes_equivalence(archive: zipfile.ZipFile, label: str, out: Path, quarter: str, overlap: dict[str, int],
+                      presented: set[int], counts: Counter[str]) -> dict[str, Any]:
+    """The selection measured on the filings both sets hold (``overlap``: accession to its acceptance day): the
+    store's facts of those filings, as just built from the FSDS zip of ``quarter``, against the facts the selection
+    yields from the Notes file under the same kept-fact rules, on the reader's key and the exact value."""
+    store: dict[int, Decimal] = {}
+    wanted = pa.array(sorted(overlap), pa.string())
+    for bucket in range(FACT_BUCKETS):
+        table = pq.read_table(out / bucket_name(quarter, bucket),
+                              columns=["adsh", "tag", "version", "ddate", "qtrs", "uom", "value"])
+        table = table.filter(pc.is_in(table.column("adsh"), wanted))
+        values = table.column("value").cast(pa.string()).to_pylist()
+        for adsh, tag, version, ddate, qtrs, uom, value in zip(*(table.column(c).to_pylist() for c in (
+                "adsh", "tag", "version", "ddate", "qtrs", "uom")), values):
+            store[hash((adsh, tag, version, ddate.strftime("%Y%m%d"), int(qtrs), uom))] = Decimal(value)
+    reproduced = extra = differing = 0
+    for index, row in _strict_rows(archive, "num.tsv", NOTES_NUM_COLUMNS, label, counts):
+        adsh = row[index["adsh"]]
+        day = overlap.get(adsh)
+        if day is None or row[index["dimh"]] != NOTES_NO_DIMENSIONS or row[index["coreg"]] or not row[index["value"]]:
+            continue
+        tag, version, qtrs, ddate = row[index["tag"]], row[index["version"]], row[index["qtrs"]], row[index["ddate"]]
+        if row[index["iprx"]] != "0" or hash((adsh, tag, version)) not in presented:
+            continue
+        if not QTRS_TEXT.fullmatch(qtrs) or not YYYYMMDD.fullmatch(ddate):
+            continue  # the build stops or skips such a row under the kept-fact rules; it is never stored
+        if _day(ddate, label).toordinal() > day + MAX_PERIOD_END_AFTER_ACCEPTANCE_DAYS:
+            continue
+        key = hash((adsh, tag, version, ddate, int(qtrs), row[index["uom"]]))
+        value = store.pop(key, None)
+        if value is None:
+            extra += 1
+            continue
+        reproduced += 1
+        differing += Decimal(row[index["value"]]) != value
+    compared = reproduced + len(store)
+    result = dict(overlap_filings=len(overlap), store_facts=compared, reproduced=reproduced, store_only=len(store),
+                  notes_only=extra, value_differs=differing,
+                  store_only_share=round(len(store) / compared, 6) if compared else None,
+                  notes_only_share=round(extra / compared, 6) if compared else None)
+    result["within_tolerance"] = bool(
+        compared >= MIN_FILL_OVERLAP_FACTS and differing == 0
+        and len(store) <= MAX_FILL_KEY_MISMATCH_SHARE * compared and extra <= MAX_FILL_KEY_MISMATCH_SHARE * compared)
+    return result
+
+
+@dataclass
+class NotesFill:
+    kept: list[Listing]
+    counts: Counter[str]
+    sha256: str
+    rows: dict[int, int]
+    headers: dict[str, list[str]]
+    equivalence: dict[str, Any]
+
+
+def read_notes(path: Path, receipt: dict[str, Any] | None, key: str, supplement: dict[str, Any], bound: str,
+               candidates: set[str], fsds: dict[str, Listing], out: Path, bucket_rows: int,
+               skipped: list[dict[str, Any]], *, previous_sha: str | None = None,
+               accept_changed: bool = False) -> NotesFill:
+    """A supplementary Notes zip, verified like every zip: its tables' headers checked; the selection measured on the
+    filings the FSDS zip of the same quarter also holds (refused outside tolerance); then only ``candidates`` (index
+    entries in no FSDS zip) are kept, their facts selected by the same rule and stored as the partition ``key``."""
+    label = f"{key}.zip"
+    quarter = str(supplement["quarter"])
+    counts: Counter[str] = Counter()
+    with verified_archive(path, receipt, label, previous_sha, accept_changed) as (archive, sha):
+        check_notes_members(archive.namelist(), label)
+        headers: dict[str, list[str]] = {}
+        for member, columns in NOTES_OTHER_COLUMNS.items():
+            _, _, raw, header = _table(archive, member, columns, label)
+            raw.close()
+            headers[member] = header
+        in_quarter = {a: listing for a, listing in fsds.items() if listing.quarter == quarter}
+        kept, _, dropped, headers["sub.tsv"] = read_submissions(
+            archive, label, key, bound, set(), counts, layout=NOTES_LAYOUT, only=candidates, compare=in_quarter)
+        overlap = {a: in_quarter[a].accepted_utc.date().toordinal() for a in dropped if a in in_quarter}
+        presented = notes_presentation(archive, label, {k.adsh for k in kept} | set(overlap), counts)
+        equivalence = notes_equivalence(archive, label, out, quarter, overlap, presented, counts)
+        if not equivalence["within_tolerance"]:
+            raise ValueError(f"{label}: the selection does not reproduce the FSDS facts of the filings both sets hold "
+                             f"within tolerance ({equivalence}); the fill is refused")
+        filings = {k.adsh: (k.cik, k.accepted_utc.date().toordinal()) for k in kept}
+        rows, headers["num.tsv"] = write_facts(archive, label, key, filings, dropped, out, counts, bucket_rows,
+                                               skipped, layout=NOTES_LAYOUT, presented=presented)
+    return NotesFill(kept, counts, sha, rows, headers, equivalence)
 
 
 def _reference_rows(path: Path) -> tuple[list[Any], list[Any]]:
@@ -1516,14 +1733,46 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                                        source_sha256=result.sha256)
             LOGGER.info("SEC_FUNDAMENTALS_BUILT_QUARTER", extra=dict(quarter=quarter, facts=sum(result.rows.values()),
                                                                       filings=len(result.kept)))
+        indexed = [q for q in present if q not in without_index]
+        coverage, missing_rows = index_against_store(raw, receipts, indexed, listed)
+        supplements: dict[str, dict[str, Any]] = {}
+        filled_by: dict[str, str] = {}
+        fsds_listings = {k.adsh: k for k in kept}
+        for key, supplement in SUPPLEMENTS.items():
+            name = str(supplement["name"])
+            if supplement["quarter"] not in indexed or not (raw / name).is_file():
+                continue
+            fill_candidates = {r["accession"] for r in missing_rows if r["index_quarter"] == supplement["quarter"]}
+            fill = read_notes(raw / name, receipts.get(name), key, supplement, bound, fill_candidates, fsds_listings, out,
+                              bucket_rows, skipped, previous_sha=(previous.get("sources") or {}).get(name),
+                              accept_changed=accept_changed_sources)
+            kept.extend(fill.kept)
+            filled_by.update({k.adsh: key for k in fill.kept})
+            per_zip[key] = dict(sorted(fill.counts.items()))
+            headers[key] = fill.headers
+            sources.append(dict(file=name, sha256=fill.sha256, bytes=int(receipts[name]["bytes"]),
+                                last_modified=receipts[name].get("last_modified", ""),
+                                received_at_utc=receipts[name].get("received_at_utc", "")))
+            for bucket, rows in fill.rows.items():
+                target = bucket_name(key, bucket)
+                outputs[target] = dict(sha256=digest(out / target), rows=rows, source_file=f"{key}.zip",
+                                       source_sha256=fill.sha256)
+            supplements[key] = dict(quarter=supplement["quarter"], file=name, sha256=fill.sha256,
+                                    candidates=len(fill_candidates), filings_filled=len(fill.kept),
+                                    facts_filled=sum(fill.rows.values()), equivalence=fill.equivalence,
+                                    overlap_fields_differing={k.removeprefix("overlap_fields_differing_"): v
+                                                              for k, v in fill.counts.items()
+                                                              if k.startswith("overlap_fields_differing_")})
+            LOGGER.info("SEC_FUNDAMENTALS_FILLED", extra=dict(supplement=key, filings=len(fill.kept),
+                                                              facts=sum(fill.rows.values())))
+        coverage_filled = (index_against_store(raw, receipts, indexed, listed | set(filled_by))[0] if filled_by
+                           else coverage)
         changed = [s["file"] for s in sources if (previous.get("sources") or {}).get(s["file"], s["sha256"]) != s["sha256"]]
         side = root / AUDIT_DIR / ("skipped_facts-format-check.parquet" if format_check else "skipped_facts.parquet")
         side.parent.mkdir(parents=True, exist_ok=True)
         partial = side.with_name(f".{side.name}.partial")
         pq.write_table(pa.Table.from_pylist(skipped, schema=SKIPPED_FACTS_SCHEMA), partial, compression="zstd")
         os.replace(partial, side)
-        coverage, missing_rows = index_against_store(raw, receipts, [q for q in present if q not in without_index],
-                                                     listed)
         flagged = [q for q, forms in coverage.items()
                    if any(v["share"] is not None and v["share"] < COVERAGE_FLOOR for v in forms.values())]
         unknown_gaps = [q for q in flagged if q not in KNOWN_GAPS]
@@ -1532,9 +1781,13 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                              "index entries and are not known gaps: investigate, then record them in KNOWN_GAPS")
         if unknown_gaps:
             LOGGER.warning("SEC_FUNDAMENTALS_UNKNOWN_GAP", extra=dict(quarters=",".join(unknown_gaps)))
-        worse = [(q, form, v["share"], floor) for q in coverage if q in KNOWN_GAPS
-                 for form, floor in KNOWN_GAPS[q].get("minimum_share", {}).items()
-                 if (v := coverage[q].get(form, {})).get("share") is not None and v["share"] < floor]
+        worse = []  # a filled gap is held to its floors on the filled coverage, an unfilled one to its own floors
+        for q in (q for q in coverage if q in KNOWN_GAPS):
+            filled = KNOWN_GAPS[q].get("supplement") in supplements
+            measured = coverage_filled[q] if filled else coverage[q]
+            floors = KNOWN_GAPS[q].get("minimum_share_filled" if filled else "minimum_share", {})
+            worse += [(q, form, v["share"], floor) for form, floor in floors.items()
+                      if (v := measured.get(form, {})).get("share") is not None and v["share"] < floor]
         if worse and not format_check:
             raise ValueError(f"known gap(s) got worse than their recorded floor (quarter, form, share, floor): {worse}; "
                              "find out why before updating KNOWN_GAPS")
@@ -1566,7 +1819,7 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
                                   form=[k.form for k in kept],
                                   source_file=[f"{k.quarter}.zip" for k in kept]))
         found, reference_summary = reference_times(references, set(by_adsh), end)
-        check, classes = acceptance_check(frame, found, present)
+        check, classes = acceptance_check(frame, found, present + list(supplements))
         check.update(reference_summary)
         for adsh, kind in classes.items():
             listing = by_adsh[adsh]
@@ -1604,7 +1857,7 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
         if check["status"] != "confirmed":
             LOGGER.warning("SEC_FUNDAMENTALS_ACCEPTANCE_NOT_CONFIRMED", extra=dict(status=check["status"],
                                                                                    compared=check["compared"]))
-        zip_sha = {s["file"].removeprefix("fsds/").removesuffix(".zip"): s["sha256"] for s in sources}
+        zip_sha = {Path(s["file"]).stem: s["sha256"] for s in sources}
         table = pa.table(dict(
             cik=[r.cik for r in readable], adsh=[r.adsh for r in readable], form=[r.form for r in readable],
             accepted_text=[r.accepted_text for r in readable], accepted_utc=[r.accepted_utc for r in readable],
@@ -1612,13 +1865,16 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             filed=[r.filed for r in readable], period=[r.period for r in readable], fy=[r.fy for r in readable],
             fp=[r.fp for r in readable], source_file=[f"{r.quarter}.zip" for r in readable],
             source_sha256=[zip_sha[r.quarter] for r in readable],
-            source_line=[r.line for r in readable]), schema=SUBMISSION_SCHEMA)
+            source_line=[r.line for r in readable],
+            source_kind=[r.quarter if r.quarter in SUPPLEMENTS else "fsds" for r in readable]), schema=SUBMISSION_SCHEMA)
         table = table.sort_by([("accepted_utc", "ascending"), ("adsh", "ascending")])
         out.mkdir(parents=True, exist_ok=True)
         partial = out / f".{SUBMISSIONS_FILE}.partial"
         pq.write_table(table, partial, compression="zstd")
         os.replace(partial, out / SUBMISSIONS_FILE)
         outputs[SUBMISSIONS_FILE] = dict(sha256=digest(out / SUBMISSIONS_FILE), rows=table.num_rows)
+        for row in missing_rows:
+            row["filled_by"] = filled_by.get(row["accession"], "")
         missing_table = pa.Table.from_pylist(missing_rows, schema=INDEX_MISSING_SCHEMA).sort_by(
             [("cik", "ascending"), ("filed", "ascending"), ("accession", "ascending")])
         partial = out / f".{INDEX_MISSING_FILE}.partial"
@@ -1636,7 +1892,14 @@ def build(root: Path, *, bound: str = DEFAULT_UPPER_BOUND, first_quarter: str = 
             sources_changed=changed, accept_changed_sources=accept_changed_sources, headers_seen=headers,
             index_coverage=coverage, quarters_below_coverage_floor=flagged, quarters_without_xbrl_index=without_index,
             skipped_facts_file=str(side.relative_to(root)), skipped_facts_rows=len(skipped),
-            known_gaps={q: dict(KNOWN_GAPS[q], measured=coverage.get(q)) for q in present if q in KNOWN_GAPS},
+            known_gaps={q: dict(KNOWN_GAPS[q], measured=coverage.get(q), filled=dict(
+                supplement=KNOWN_GAPS[q]["supplement"], measured=coverage_filled.get(q),
+                remaining_missing=sum(1 for r in missing_rows if r["index_quarter"] == q and not r["filled_by"]
+                                      and r["form"] in COVERAGE_FORMS),
+                remaining_missing_all_forms=sum(1 for r in missing_rows if r["index_quarter"] == q
+                                                and not r["filled_by"]))
+                if KNOWN_GAPS[q].get("supplement") in supplements else None) for q in present if q in KNOWN_GAPS},
+            supplements_applied=supplements, index_coverage_filled=coverage_filled if supplements else None,
             outputs=outputs, store_sha256=store_hash(definition_sha, outputs, quarantined, check, format_check),
             quarantined=quarantined, quarantine_not_recorded={} if record else candidates, conflicts=conflicts,
             acceptance_check=check,
@@ -1713,6 +1976,7 @@ class FundamentalsRead:
     definition_sha256: str
     acceptance_check: str
     unchecked_quarters_accepted: tuple[str, ...]
+    supplements_included: tuple[str, ...]  # filled data read (SUPPLEMENTS); every fact row names its source too
     known_gaps: tuple[dict[str, Any], ...]  # the acknowledged gaps whose effect has begun by the cut
     files_read: dict[str, str]
 
@@ -1732,7 +1996,8 @@ def _side(frame: pd.DataFrame, edge: str, prefix: str) -> pd.DataFrame:
         value_exact=[None if a else Decimal(v) for a, v in zip(ambiguous, chosen.value_text)],
         ambiguous=ambiguous, tied_filings=chosen.filings > 1, adsh=chosen.adsh, form=chosen.form,
         version=chosen.version, accepted_utc=chosen.accepted_utc, public_utc=chosen.public_utc,
-        accepted_basis=chosen.accepted_basis, fy=chosen.fy, fp=chosen.fp, period=chosen.period), index=chosen.index)
+        accepted_basis=chosen.accepted_basis, fy=chosen.fy, fp=chosen.fp, period=chosen.period,
+        source=chosen.source_kind), index=chosen.index)
     return result.add_prefix(f"{prefix}_")
 
 
@@ -1753,7 +2018,7 @@ class FundamentalsReader:
 
     def __init__(self, root: Path, *, ciks: Iterable[str | int], tags: Iterable[str], include_custom: bool = False,
                  accept_unchecked_quarters: Iterable[str] = (), acknowledge_known_gaps: Iterable[str] = (),
-                 expected_store_sha256: str | None = None):
+                 include_supplements: Iterable[str] = (), expected_store_sha256: str | None = None):
         self.ciks = sorted({str(int(str(c))) for c in ciks}, key=int)
         self.tags = sorted({str(t) for t in tags})
         if not self.ciks or not self.tags:
@@ -1765,7 +2030,14 @@ class FundamentalsReader:
         self.definition_sha256 = str(manifest["definition_sha256"])
         self.definition: dict[str, Any] = json.loads(json.dumps(manifest["definition"]))
         self.upper_bound, self.first_quarter = str(manifest["upper_bound"]), str(manifest["first_quarter"])
-        quarters = {q: str(entry["status"]) for q, entry in manifest["acceptance_check"]["quarters"].items()}
+        applied = dict(manifest.get("supplements_applied") or {})
+        included = {str(k) for k in include_supplements}
+        if sorted(included - set(applied)):
+            raise ValueError(f"include_supplements names supplements this store does not hold: "
+                             f"{sorted(included - set(applied))} (it holds {sorted(applied)})")
+        self.supplements_included = tuple(sorted(included))
+        quarters = {q: str(entry["status"]) for q, entry in manifest["acceptance_check"]["quarters"].items()
+                    if q not in applied or q in included}  # a supplement left out is not read, so not judged
         refuted = sorted(q for q, status in quarters.items() if status == "refuted")
         if refuted:
             raise ValueError(f"the acceptance-time reading of this store is refuted in {refuted}; it is never read")
@@ -1773,16 +2045,24 @@ class FundamentalsReader:
         if sorted(accepted - set(quarters)):
             raise ValueError(f"accept_unchecked_quarters names quarters this store does not hold: "
                              f"{sorted(accepted - set(quarters))}")
-        gaps = manifest["definition"]["known_gaps"]
+        defined = manifest["definition"]["known_gaps"]
+        fills = {q: (entry or {}).get("filled") for q, entry in (manifest.get("known_gaps") or {}).items()}
+        # A gap stops applying to this reader only when its fill is included and nothing of it remains missing.
+        gaps = {q: record for q, record in defined.items()
+                if not (fills.get(q) and fills[q]["supplement"] in included and fills[q]["remaining_missing"] == 0)}
         acknowledged = {str(q) for q in acknowledge_known_gaps}
         if sorted(acknowledged - set(gaps)) or sorted(set(gaps) - acknowledged):
-            raise ValueError(f"this store has known gaps {sorted(gaps)} (see KNOWN_GAPS: what is missing and how it "
-                             f"affects later values); name each in acknowledge_known_gaps to read it, and only those "
-                             f"(given {sorted(acknowledged)})")
+            raise ValueError(f"this store has known gaps {sorted(gaps)} for this reader (see KNOWN_GAPS: what is missing "
+                             f"and how it affects later values); name each in acknowledge_known_gaps to read it, and "
+                             f"only those (given {sorted(acknowledged)})")
         self.known_gaps_acknowledged = tuple(sorted(acknowledged))
-        # The record only: quarter, forms, dates and prose. The measured whole-quarter counts stay in the manifest and
-        # the audit, because at a cut inside the quarter they would count filings made after it.
-        self._gaps = tuple(dict(quarter=q, **{k: v for k, v in gaps[q].items() if k != "minimum_share"})
+        # The record only: quarter, forms, dates and prose, and the fill if this reader includes it. The measured
+        # whole-quarter counts stay in the manifest and the audit, because at a cut inside the quarter they would count
+        # filings made after it.
+        self._gaps = tuple(dict(quarter=q, **{k: v for k, v in gaps[q].items()
+                                              if k in ("forms", "affected_from", "missing", "effect")},
+                                **({"filled_by": gaps[q]["supplement"]} if gaps[q].get("supplement") in included
+                                   else {}))
                            for q in sorted(gaps))
         unchecked = sorted(q for q, status in quarters.items() if status == "unchecked")
         if sorted(set(unchecked) - accepted):
@@ -1796,13 +2076,14 @@ class FundamentalsReader:
         files_read = {SUBMISSIONS_FILE: manifest["outputs"][SUBMISSIONS_FILE]["sha256"]}
         submissions = pq.read_table(pa.BufferReader(_verified(root, manifest, SUBMISSIONS_FILE)),
                                     filters=[("cik", "in", numbers)]).to_pandas()
+        submissions = submissions[submissions.source_kind.isin({"fsds"} | included)]
         self._submissions = submissions.assign(cik=submissions.cik.astype(str))
         filters = [("cik", "in", numbers), ("tag", "in", self.tags)]
         if not include_custom:
             filters.append(("taxonomy", "!=", CUSTOM_TAXONOMY))
         tables = []
         buckets = sorted({n % FACT_BUCKETS for n in numbers})
-        for quarter in manifest["quarters_built"]:
+        for quarter in list(manifest["quarters_built"]) + sorted(included):
             for bucket in buckets:
                 name = bucket_name(quarter, bucket)
                 table = pq.read_table(pa.BufferReader(_verified(root, manifest, name)), columns=READ_COLUMNS,
@@ -1811,7 +2092,8 @@ class FundamentalsReader:
                 tables.append(table.set_column(table.schema.get_field_index("value"), "value_text",
                                                table.column("value").cast(pa.string())))
         index = pq.read_table(pa.BufferReader(_verified(root, manifest, INDEX_MISSING_FILE)),
-                              filters=[("cik", "in", numbers)], columns=["cik", "filed"]).to_pandas()
+                              filters=[("cik", "in", numbers)], columns=["cik", "filed", "filled_by"]).to_pandas()
+        index = index[~index.filled_by.isin(included)]  # an entry filled by an included supplement is not missing
         files_read[INDEX_MISSING_FILE] = manifest["outputs"][INDEX_MISSING_FILE]["sha256"]
         visible_from = [_new_york_midnight(day + timedelta(days=1)) for day in index.filed]
         self._index_missing = pd.DataFrame(dict(cik=index.cik.astype(str), visible_from=pd.to_datetime(
@@ -1880,6 +2162,7 @@ class FundamentalsReader:
                                 store_sha256=self.store_sha256, manifest_sha256=self.manifest_sha256,
                                 definition_sha256=self.definition_sha256, acceptance_check=self._acceptance,
                                 unchecked_quarters_accepted=self.unchecked_quarters_accepted,
+                                supplements_included=self.supplements_included,
                                 known_gaps=tuple(g for g in self._gaps
                                                  if cutoff >= _new_york_midnight(date.fromisoformat(g["affected_from"]))),
                                 files_read=self.files_read)
@@ -1888,12 +2171,12 @@ class FundamentalsReader:
 def load_fundamentals(as_of: date | datetime, *, root: Path, ciks: Iterable[str | int], tags: Iterable[str],
                       include_custom: bool = False, allow_uncovered: bool = False,
                       accept_unchecked_quarters: Iterable[str] = (), acknowledge_known_gaps: Iterable[str] = (),
-                      allow_incomplete_history: bool = False,
+                      include_supplements: Iterable[str] = (), allow_incomplete_history: bool = False,
                       expected_store_sha256: str | None = None) -> FundamentalsRead:
     """One cut: ``FundamentalsReader(...).as_of(as_of)``. For many cuts, keep one ``FundamentalsReader``."""
     reader = FundamentalsReader(root, ciks=ciks, tags=tags, include_custom=include_custom,
                                 accept_unchecked_quarters=accept_unchecked_quarters,
-                                acknowledge_known_gaps=acknowledge_known_gaps,
+                                acknowledge_known_gaps=acknowledge_known_gaps, include_supplements=include_supplements,
                                 expected_store_sha256=expected_store_sha256)
     return reader.as_of(as_of, allow_uncovered=allow_uncovered, allow_incomplete_history=allow_incomplete_history)
 
@@ -2092,9 +2375,10 @@ def audit(root: Path, *, format_check: bool = False) -> dict[str, Any]:
         accepted = submissions[["adsh", "accepted_utc"]]
         accepted_days = pa.table(dict(adsh=pa.array(submissions.adsh, pa.string()), accepted_day=pc.cast(
             pa.array(submissions.accepted_utc, TIMESTAMP), pa.date32())))
+        partitions = list(quarters) + list(manifest.get("supplements_applied") or {})  # filled facts audited alike
         for bucket in range(FACT_BUCKETS):
             core = []
-            for quarter in quarters:
+            for quarter in partitions:
                 table = pq.read_table(pa.BufferReader(_verified(root, manifest, bucket_name(quarter, bucket))))
                 keys = ["adsh", "tag", "version", "ddate", "qtrs", "uom"]
                 grouped = table.group_by(keys).aggregate([("value", "count"), ("value", "count_distinct")])
@@ -2126,6 +2410,8 @@ def audit(root: Path, *, format_check: bool = False) -> dict[str, Any]:
             index_coverage=manifest.get("index_coverage"),  # entries found in any zip, as the build measured them
             quarters_below_coverage_floor=manifest.get("quarters_below_coverage_floor"),
             known_gaps=manifest.get("known_gaps"), qtrs_histogram=dict(sorted(durations.items())),
+            supplements_applied=manifest.get("supplements_applied"), index_coverage_filled=manifest.get(
+                "index_coverage_filled"),
             index_entries_missing=manifest["outputs"][INDEX_MISSING_FILE]["rows"],
             excluded_facts={k: v for k, v in manifest["totals"].items() if k.startswith("facts_") and k != "facts_kept"},
             acceptance_check=manifest["acceptance_check"], quarantined=manifest.get("quarantined") or {},
