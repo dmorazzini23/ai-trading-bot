@@ -390,7 +390,8 @@ def test_an_oversized_body_is_refused_and_its_partial_removed(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("body", [b"<html>not a zip</html>", _zip_bytes(Q3_SUBS, Q3_NUMS, drop=("pre.txt",)),
-                                  _zip_bytes(Q3_SUBS, Q3_NUMS, extra={"other.txt": "x"})])
+                                  _zip_bytes(Q3_SUBS, Q3_NUMS, extra={"other.txt": "x"})],
+                         ids=["html", "no_pre_table", "extra_member"])
 def test_a_body_that_is_not_the_four_tables_is_refused_without_a_receipt(tmp_path, body):
     sec = FakeSEC(default=lambda url: (200, body if url.endswith(".zip") else _body(url)))
     with pytest.raises(FetchRefused):
@@ -679,7 +680,9 @@ def _bad_text_zip(name, text):
     (_bad_text_zip("sub.txt", "﻿" + _tsv(sf.SUB_COLUMNS, Q3_SUBS)), "header"),
     (_bad_text_zip("num.txt", _tsv(sf.NUM_COLUMNS, Q3_NUMS).encode("utf-8") + "Caf\xe9\n".encode("latin-1")),
      "num.txt is not valid UTF-8"),
-])
+], ids=["num_extra_column", "num_without_segments", "sub_short_header", "no_tag_table", "extra_member",
+        "value_five_decimals", "value_exponent", "accession_not_in_sub", "impossible_date", "bad_version",
+        "accepted_format", "accession_twice", "sub_with_bom", "num_not_utf8"])
 def test_anything_off_the_documented_format_stops_the_build(tmp_path, q3, message):
     root = _zips(tmp_path / "root", q3=q3)
     with pytest.raises(ValueError, match=message):
