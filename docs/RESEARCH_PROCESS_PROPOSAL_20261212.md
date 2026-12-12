@@ -423,7 +423,8 @@ money traded, before tax; weigh that against the time.
 ## 9. Items for the owner to settle (existing rules that disagree)
 
 The amendment draft lists each with a proposed correction, as separate optional items.
-1. `AGENTS.md` section 8 still allows building portfolio manager mode, shelved on Nov 24.
+1. `AGENTS.md` section 8 still allows building portfolio manager mode, shelved on Nov 24
+   (owner, 2026-12-12: it stays allowed; O2 not applied).
 2. `docs/RESEARCH_RESET.md` still says "new models" are paused; the Nov 14 review lifted it.
 3. `review_date` 2026-12-09 has passed with no review record.
 4. The code reserves all of 2026; the policy reserves only September 9–December 8.

@@ -15,7 +15,7 @@ after an independent review, a re-check and a review of this amendment.
 | D6 exploration track | Approved in principle, **not active** |
 | D8 scheduled shadow job | Rejected |
 | O1 review date, O3 "new models" line, O4 2026 guard sentence | Approved; folded into Edits 1 and 3 |
-| O2 portfolio manager mode line | **Not decided. Do not apply.** |
+| O2 portfolio manager mode line | **Decided by the owner on 2026-12-12: not applied; portfolio manager mode remains allowed** |
 | O5, O6, O7 real-money gate text | **Not approved. Do not apply.** |
 | Original ideas while D6 is not active (Edit 2b, Edit 3, `confirmation`) | **Added on review; owner to confirm at merge** |
 | D9 ranking universe ("domestic common stocks of the price file, before any price floor") | **Added on review; owner to confirm at merge** |
@@ -101,7 +101,7 @@ runtime approval.
       "O3",
       "O4"
     ],
-    "optional_items_not_decided_do_not_apply": [
+    "optional_items_decided_not_applied": [
       "O2"
     ],
     "optional_items_not_approved_do_not_apply": [
@@ -437,14 +437,10 @@ and the sandbox.
 
 **Applied (approved by the owner):** O1 (Edit 1a), O3 and O4 (Edit 3).
 
-**O2. Portfolio manager mode still listed as allowed. Not decided. Do not apply.** It was
-shelved by the owner on November 24, 2026. Text kept for a later decision:
-- In `AGENTS.md` section 8, before: "Allowed: building portfolio manager mode per
-  `docs/PORTFOLIO_MANAGER_MODE_PROPOSAL_20261025.md` (offline, then paper), and new
-  strategy research"; after: "Portfolio manager mode is shelved (owner, November 24,
-  2026); do not resume it without the owner's word. Allowed: new strategy research".
-- In `config/research_reset.json`, remove `"portfolio_manager_mode_build"` from
-  `allowed_work`.
+**O2. Portfolio manager mode listed as allowed. Decided by the owner on 2026-12-12: not
+applied; portfolio manager mode remains allowed.** The owner thinks it may still be
+useful. `portfolio_manager_mode_build` stays in `allowed_work`, and the `AGENTS.md`
+sentence allowing it stays unchanged. The proposed replacement text is withdrawn.
 
 **O5–O7. Real-money gate text. Not approved. Do not apply.** Recorded so the gaps stay
 visible. `AGENTS.md` section 8 forbids any change to the real-money gate.
@@ -463,4 +459,5 @@ visible effect is the reported phase, which changes because of O1's `review_date
 
 - Owner approved this text on 2026-12-12, subject to the independent review, whose fixes
   are applied above.
-- Optional items: O1, O3, O4 approved and applied; O2 not decided; O5, O6, O7 not approved.
+- Optional items: O1, O3, O4 approved and applied; O2 decided, not applied (portfolio
+  manager mode remains allowed); O5, O6, O7 not approved.
