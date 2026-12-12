@@ -1,14 +1,14 @@
 {
   "enabled": true,
   "start_date": "2026-09-08",
-  "review_date": "2026-12-09",
+  "review_date": "2027-12-31",
   "last_review_date": "2026-11-14",
   "last_review_decision": "pause_on_new_work_ended_training_blocked_holdout_reserved",
   "review_record": "docs/RESEARCH_RESET_REVIEW_20261114.md",
   "resume_policy": "explicit_review_required",
   "holdout_start": "2026-09-09",
   "holdout_end": "2026-12-08",
-  "allowed_work": ["evidence_reconciliation", "correctness_fixes", "weekly_scorecard", "registered_development_trial", "portfolio_manager_mode_build", "registered_strategy_research"],
+  "allowed_work": ["evidence_reconciliation", "correctness_fixes", "weekly_scorecard", "registered_development_trial", "portfolio_manager_mode_build", "registered_strategy_research", "out_of_time_check", "broker_api_mechanics_check"],
   "paused_work": ["unregistered_search", "scheduled_training", "day_sleeve_retraining", "holdout_evaluation"],
   "registered_trials": ["day_sleeve_horizon_trial_20261018", "cross_sectional_momentum_trial_20261018", "volatility_target_core_trial_20261025", "swing_reversal_trial_20261115", "intraday_momentum_trial_20261115", "opening_range_trial_20261118", "weak_close_trial_20261120", "earnings_announcement_trial_20261207"],
   "withdrawn_trials": [
@@ -116,5 +116,207 @@
       "scope": "re-registration of the earnings announcement trial with release dating bounded by the Form 8-K filing deadline, the acceptance-lag share and the ranking-window count reported only, and at most 0.01 of eligible entries strictly after their recorded release session; no other rule changed; replaces earnings_announcement_trial_20261206, withdrawn before any claim; training block, holdout and real-money gate unchanged"
     }
   ],
+  "research_process": {
+    "record": "docs/RESEARCH_PROCESS_AMENDMENT_20261212.md",
+    "proposal": "docs/RESEARCH_PROCESS_PROPOSAL_20261212.md",
+    "owner_decision_date": "2026-12-12",
+    "decisions": {
+      "approved": [
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
+        "D7",
+        "D9",
+        "D10",
+        "D11"
+      ],
+      "approved_in_principle_not_active": [
+        "D6"
+      ],
+      "rejected": [
+        "D8"
+      ],
+      "optional_items_approved": [
+        "O1",
+        "O3",
+        "O4"
+      ],
+      "optional_items_decided_not_applied": [
+        "O2"
+      ],
+      "optional_items_not_approved_do_not_apply": [
+        "O5",
+        "O6",
+        "O7"
+      ]
+    },
+    "programme_stop": {
+      "review_by": "2027-12-31",
+      "or_after_confirmation_tests": 6,
+      "checkpoint_if_no_card_cleared_gate2": {
+        "date": "2027-06-30",
+        "action": "owner review; nothing automatic"
+      },
+      "stop_if": "no hypothesis has passed confirmation and its holdout check",
+      "calibration_stop": "zero passes when the governing probabilities sum to 2.3 or more",
+      "on_stop": "stop stock-level research; cancel the price subscription and delete raw data within 30 days per the licence; the bot stays on paper unchanged"
+    },
+    "idea_gate": {
+      "card_template": "docs/research/IDEA_CARD_TEMPLATE.md",
+      "calibration_ledger": "docs/research/CALIBRATION_LEDGER.md",
+      "gate1_min_governing_probability": 0.1,
+      "gate1_unlocks": "data tools only; exploration only after D6 is switched on",
+      "gate2_min_governing_probability": 0.25,
+      "reviewer_computes_before_seeing_author": true,
+      "governing": "lower_of_author_and_reviewer",
+      "decay_keep_before_publication": 0.74,
+      "decay_keep_after_publication": 0.42,
+      "decay_blend": "weighted_by_scoring_years_on_each_side_of_publication",
+      "base_rate_anchor": 0.04,
+      "base_rate_basis": "Jeffreys mean for 0 passes in 11 scored campaigns under the pre-amendment criteria",
+      "looks_counted": "every look on any card with an overlapping signal",
+      "exploration_t_bar": "smallest bar at which the gate formula reaches 0.25, never below 0.75"
+    },
+    "data_qualification": {
+      "register": "docs/research/DATA_QUALIFICATION.md",
+      "returns_free": true,
+      "thresholds_after_counts_only_look": true,
+      "licensed_data_public_record": "existence, dataset version hash, date and the owner's word only",
+      "private": [
+        "verdict",
+        "defect_list",
+        "bias_direction_of_each_exclusion"
+      ],
+      "requalify_on": [
+        "new_snapshot",
+        "new_date_range",
+        "new_schema"
+      ],
+      "public": [
+        "delisting_return_rule: a method, stated in each contract that uses the dataset"
+      ]
+    },
+    "confirmation": {
+      "track": "A: published ideas, no exploration on returns, one full-sample test",
+      "deciding_lower_quantile": 0.0125,
+      "max_predeclared_variants": 3,
+      "variant_correction": "holm",
+      "max_confirmation_tests_per_calendar_year": 4,
+      "optional_designs_if_declared": [
+        "pooled_event_study_with_matched_controls",
+        "one_combined_score",
+        "iwm_hedged_long_book",
+        "shrinkage_reported_beside_lower_bound"
+      ],
+      "after_pass": [
+        "existing_holdout_check_on_owner_word",
+        "out_of_time_check"
+      ],
+      "original_ideas_while_d6_not_active": "same path as published ideas: idea card and gates, one pre-registered contract, one full-sample matched test, counted in the yearly limit; no exploration"
+    },
+    "benchmark": {
+      "deciding": "characteristic_matched: size decile x prior 12-month return tercile x sector, re-formed at each rebalance inside the eligible universe",
+      "cash_and_spy": "reported_only",
+      "segment_cost_source": "public sources on the idea card; large-cap cost tiers may not be carried down",
+      "usability_rule": {
+        "book": "long book minus beta x IWM",
+        "beta": 1,
+        "beta_alternative": "estimated on 1998-2004 data only, if declared before registration",
+        "cost_tier": "pessimistic, with stated hedge financing and borrow costs",
+        "min_mean_net_return_per_year": 0.02,
+        "one_sided_lower_bound_quantile": 0.1,
+        "lower_bound_must_exceed": 0.0,
+        "owner_may_decline_a_pass": true,
+        "owner_may_not_trade_a_fail": true
+      }
+    },
+    "exploration": {
+      "status": "approved_in_principle_not_active",
+      "activation": "separate owner decision after every condition is met",
+      "unregistered_search_stays_forbidden_until_activation": true,
+      "activation_conditions_met": [
+        {
+          "condition": "the owner removed the agent account's pager-capable passwordless sudo entries",
+          "met_on": "2026-12-12"
+        }
+      ],
+      "activation_conditions_open": [
+        "raw licensed files owned by a dedicated account the agent account cannot read; extracts written only by owner-run commands",
+        "exploration jobs run in a no-network sandbox that sees only the extract",
+        "1998-2004 route limits in force and a private qualification of that portion done",
+        "ledger tool refuses unpushed specification hashes; owner's standing permission to push those commits",
+        "command-log audit before each confirmation covers raw-data reads and data-API or web price fetches"
+      ],
+      "tools_need_owner_word": "the extract writer, ledger tool, fixed-schema runner and sandbox are not built; building any of them needs the owner's word",
+      "routes": {
+        "era_1998_2004": {
+          "exploration_outcomes_end": "2004-12-31",
+          "confirmation_outcomes_start": "2005-01-01 plus one holding period",
+          "min_holding_sessions": 5,
+          "no_auction_spread_or_intraday_reliance": true,
+          "confirmation_z": 2.24
+        },
+        "frozen_slice": {
+          "share_of_companies": "0.20-0.25",
+          "key": "price vendor permanent security id, frozen once",
+          "confirmation_threshold": "t_C > rho*t_E + 2.24*sqrt(1-rho^2), rho at least 0.2; else z = 2.5"
+        }
+      },
+      "looks_per_quarter": 20,
+      "each_output_cell_is_a_look": true
+    },
+    "out_of_time": {
+      "start": "2026-12-09",
+      "min_months": 12,
+      "scored_once_on_contract_date": true,
+      "no_performance_before_scoring_date": true,
+      "holdout_rows": "signal inputs only, in the claimed out-of-time run, after that hypothesis's holdout check; no outcome dated 2026-09-09 to 2026-12-08",
+      "log_download_date_and_file_hash": true,
+      "scheduled_job": false,
+      "pre_holdout_block": {
+        "from": "2026-01-02",
+        "to": "2026-09-08",
+        "only_if": [
+          "card declares no 2026-derived inspiration",
+          "trades only companies outside the top 500 by 63-session dollar volume at each rebalance, ranked among the domestic common stocks of the price file before any price floor; the earnings trial's $10 floor does not carry over; any further filter is declared in the contract before registration",
+          "no SPY or QQQ timing",
+          "no AAPL, AMZN or MSFT intraday behaviour"
+        ],
+        "relaxes_once_code_change_approved": [
+          "HOLDOUT_YEAR_START guard in ai_trading/tools/research_feasibility.py, for the out-of-time runner only",
+          "the 2026 reservation in the consumed momentum contract's holdout_policy, which itself stays unchanged"
+        ],
+        "current_state": "the HOLDOUT_YEAR_START guard refuses every 2026 row until that code change is approved"
+      },
+      "downloader_change_needs_owner_word": true
+    },
+    "shadow_record": "rejected_by_owner_2026-12-12",
+    "broker_api_mechanics_check": {
+      "when": "only when a hypothesis needs auction orders",
+      "orders": "20-40 paper orders after reading the broker documentation",
+      "account": "isolated paper account",
+      "label": "broker_api_mechanics_only",
+      "may_set_cost_tier": false,
+      "requires": "owner's runtime approval for each run"
+    },
+    "drafting": {
+      "working_days_gate2_to_registration_request": 5,
+      "max_lines": {
+        "rules_sheet": 300,
+        "contract": 350,
+        "decision_sheet": 150
+      },
+      "revision_means": "review round",
+      "owner_stop_or_continue_after_rounds": [
+        5,
+        10
+      ],
+      "close_after_round": 15,
+      "withdrawals_per_hypothesis_for_reading_fault": 1,
+      "report_only_after_block_counts_as_withdrawal": true
+    }
+  },
   "promotion_authority": false
 }

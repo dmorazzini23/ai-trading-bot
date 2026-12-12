@@ -1,6 +1,6 @@
 # AGENTS: Operating Contract & Playbook
 
-**Last updated:** 2026-11-23
+**Last updated:** 2026-12-12
 **Runtime targets:** Ubuntu 24.04 • Python 3.12.3 • zoneinfo-only • API on :9001 • health on shared `:9001` or standalone `HEALTHCHECK_PORT` (default :8081)
 
 This document is the authoritative playbook for Codex-style editing in this repository. If reality drifts, update this file immediately.
@@ -182,17 +182,28 @@ Use these stable strings to anchor surgical edits:
 
 - The research reset that began September 8, 2026 no longer pauses new work
   (early review of November 14, 2026:
-  `docs/RESEARCH_RESET_REVIEW_20261114.md`). Follow `config/research_reset.json`
-  and `docs/RESEARCH_RESET.md`. Allowed: building portfolio manager mode per
-  `docs/PORTFOLIO_MANAGER_MODE_PROPOSAL_20261025.md` (offline, then paper), and
-  new strategy research under one pre-registered contract per hypothesis, with
+  `docs/RESEARCH_RESET_REVIEW_20261114.md`). Follow `config/research_reset.json`,
+  `docs/RESEARCH_RESET.md` and the research-process amendment
+  `docs/RESEARCH_PROCESS_AMENDMENT_20261212.md`. Allowed: building portfolio
+  manager mode per `docs/PORTFOLIO_MANAGER_MODE_PROPOSAL_20261025.md` (offline,
+  then paper), and new strategy research under one pre-registered contract per
+  hypothesis, with an idea card passing Gate 2 before a contract is drafted,
   the sampling-support audit passing before a trial is claimed and the owner's
-  word for each claim. Still forbidden: unregistered searches; scheduled or
-  automatic training (keep `enabled: true` in the policy file, which is what
-  blocks it); retraining the day-sleeve model (its runtime serving was
-  removed on November 24, 2026, and the legacy startup model load on
-  November 25, 2026); scoring the September 9–December 8 holdout;
-  reusing consumed campaign budgets; any change to the real-money gate.
+  word for each claim. Published ideas get one full-sample test against
+  characteristic-matched stocks. While the exploration track is not active, an
+  original (unpublished) idea follows the same path, with no exploration. At
+  most four confirmation tests a calendar year. A passing idea gets its one
+  holdout check only on the owner's word, then one out-of-time check at a date
+  fixed in its contract; nothing is computed from out-of-time data before that
+  date. Stock-level research is reviewed on 2027-12-31 or after six
+  confirmation tests, whichever is first.
+  Still forbidden: unregistered searches (the exploration track is approved in
+  principle but not active); scheduled or automatic training (keep
+  `enabled: true` in the policy file, which is what blocks it); scheduled
+  research jobs beyond the three reset steps; retraining the day-sleeve model
+  (its runtime serving was removed on November 24, 2026, and the legacy
+  startup model load on November 25, 2026); scoring the September 9–December 8
+  holdout; reusing consumed campaign budgets; any change to the real-money gate.
 - Reintroducing shims, optional import helpers, or dynamic SDK swaps.
 - Adding behavior to legacy compatibility entrypoints instead of the canonical
   package module.
