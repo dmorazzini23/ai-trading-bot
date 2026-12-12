@@ -1,503 +1,476 @@
-# Proposal: a better process for creating and testing trading ideas
+# Proposal: a better process for creating and testing trading ideas (revision 2)
 
 **Date:** 2026-12-12, at the owner's request ("We have got to have a better plan for
-creating and testing usable ideas"). **Status:** a proposal to approve or reject item by
-item. **It changes no rule by itself**; policy files, `AGENTS.md` and code are unchanged.
-Appendix A lists the edits an approval would need.
+creating and testing usable ideas"). **Revision 2** follows an independent review that
+rejected revision 1's exploration design (commit `a0b5c7278`). **Status:** a proposal to
+approve or reject decision by decision. **It changes no rule by itself**; policy files,
+`AGENTS.md` and code are unchanged. Appendix A lists the edits each approval would need.
+No price file, return, broker or data API was used to write this. This is research
+method, not investment advice.
 
-This is research methodology, not investment advice. **No process can guarantee that a
-profitable strategy exists for a small US-equity account after costs.** A better process
-only makes tests cheaper, fairer and harder to fool; it can still end in "nothing found".
-No price file, return, broker or data API was touched to write this.
+## Page one: what this will and will not do
 
-## Summary
+**The real limit is the data, the costs and the noise, not the process.** With about 20
+years of daily data and long-only small-cap books, the yearly noise of a book against its
+own segment is roughly 7–11% (an assumption, not a measurement). A real edge then has to
+be about this large, **after costs**, to pass the house test even half the time:
 
-**What went wrong.** Eleven campaigns have been scored since September 8 (the eight in
-`registered_trials` and three earlier ones); none passed. Three (swing reversal, weak
-close, earnings run-up) had the right sign but a lower bound below zero: they lacked
-**power**, not the right sign. Two more ideas used up days without a test. Overnight-return
-persistence closed untested at revision 28 (about 5,500 draft lines) because the broker's
-auction prints could not be validated and a gate fixed in advance could not be repaired.
-Dividend-month was dropped before registration when review put its pass chance near
-5–10%, against a first guess of 25–35%. In both, honest power arithmetic came *after*
-days of drafting. (Both records are on branch `claude/overnight-persistence-closure`, not
-yet on `main`.)
+| Years of data | Uncertainty of the yearly edge | Net edge needed to pass half the time |
+| --- | --- | --- |
+| 21 | 1.5–2.4% a year | **3.4–5.4% a year** |
+| 10 | 2.2–3.5% a year | **5.0–7.8% a year** |
 
-**What this proposes** (do the arithmetic first; explore on one part, confirm on another,
-then on new time; judge against the segment; cap drafting):
+Small-cap round trips cost tens of basis points, and few published small-cap effects
+keep that much after publication. **The likeliest honest outcome is still "no edge after
+costs".** No process can guarantee that a profitable strategy exists for a small account.
 
-| # | Decision | Recommendation | Depends on |
-| --- | --- | --- | --- |
-| P1 | Idea gate: one-page idea card, independently checked; Gate 1 needs a blended pass chance ≥ 10%, Gate 2 ≥ 25% | Approve | none (uses P4/P8 criteria if approved, today's otherwise) |
-| P2 | Data qualification: one returns-free qualification per dataset on the owner's word; private result, neutral public status | Approve | none |
-| P3 | Logged exploration on a fixed one-third of issuers (hash split), 30 looks a quarter; never the confirmation two-thirds, 2026 data or the holdout | Approve | none |
-| P4 | Confirmation threshold: ≤ 4 confirmations a calendar year at the 1.25th percentile, stricter with more logged looks | Approve | P3 |
-| P5 | Out-of-time check on data after 2026-12-08 for every confirmed hypothesis, recorded daily as it accrues | Approve | none (stronger with P3) |
-| P6 | Add the never-scored 2026-01-02 to 2026-09-08 block to the out-of-time sample | Approve | P5 |
-| P7 | Paper cost probe of opening/closing-auction order mechanics in small and mid caps | Approve, mechanics only | runtime approval |
-| P8 | Deciding benchmark matched to the traded segment; cash and SPY report-only in the test, required in a separate usability decision | Approve | none |
-| P9 | Drafting discipline: time box, size limits, revision cap, calibrated gates, one withdrawal for a reading fault | Approve | none |
+**What this will do:** stop spending days on drafts before the arithmetic; stop ideas
+dying on data checks set blind; test each idea once at full strength against a fair
+benchmark; allow a small, policed exploration track for genuinely new ideas; add a
+slow check on new data; and set a date to stop if nothing works.
 
-Each stands alone except P4 (needs P3) and P6 (needs P5). Section 8: what stays as is.
+**What it will not do:** make weak effects pass, measure real trading costs (paper fills
+cannot), remove the overlap between historical samples, or change the real-money gate.
+
+## The decisions, in plain words
+
+Each box: what changes, what it costs you, what could go wrong, my recommendation.
+
+**D1. A stop date for the whole programme.**
+> Changes: review on 2027-12-31 or after 6 confirmation tests, whichever comes first;
+> stop stock-level research if nothing has passed. Costs: nothing now. Could go wrong: a
+> real edge found late is missed. **Recommend: approve.** Depends on nothing.
+
+**D2. A one-page idea card and two gates before anything is built or drafted.**
+> Changes: every idea gets a card with honest pass-chance arithmetic; a reviewer works
+> it out before seeing the author's number; a public ledger compares cards with outcomes.
+> Costs: about 1.5 days per idea. Could go wrong: cards can still be optimistic; the
+> ledger exposes that over time. **Recommend: approve.** Depends on nothing.
+
+**D3. Check each dataset once, separately from any idea.**
+> Changes: one returns-free check per dataset on your word; results private (licence).
+> Costs: 1–2 days per dataset. Could go wrong: exclusions may tilt results; each must state
+> its likely direction. **Recommend: approve.** Depends on nothing.
+
+**D4. Ideas from published research: one full-strength test, no trial-and-error.**
+> Changes: almost nothing in today's rules; adds up to 3 pre-declared variants with a
+> stricter bar, other powerful designs as options, and at most 4 tests a year. Costs:
+> nothing extra. Could go wrong: little. **Recommend: approve.** Uses D5 if approved.
+
+**D5. Judge an idea against stocks like the ones it buys; decide "worth trading" by a
+fixed rule.**
+> Changes: the deciding comparison becomes matched stocks (similar size, recent return,
+> sector); cash and SPY stop deciding the test; a pre-set hedged-book rule decides
+> usability. Costs: some code (3–5 days). Could go wrong: **this loosens the criteria
+> compared with earlier trials** (section 4). **Recommend: approve.** Depends on nothing.
+
+**D6. A small exploration track for genuinely new ideas only.**
+> Changes: ends the blanket ban on unregistered looks, for novel ideas, under strict
+> limits (20 looks a quarter, old 1998–2004 data or a frozen 20–25% slice of companies),
+> and only once operating-system separation is built. Costs: about 1–2 days of your
+> system setup plus 3–4 days of tools. Could go wrong: it is where data-mining lives;
+> separation cannot be perfect on a networked machine. **Recommend: approve, but only
+> after the separation exists.** Depends on D2 and D4.
+
+**D7. A slow consistency and bug check on new data.**
+> Changes: any idea that passes is scored once more on data after 2026-12-08, at a date
+> fixed in advance, after at least 12 months. Costs: time. Could go wrong: it is weak
+> evidence (passes 76% of the time if the edge is real, 50% if not).
+> **Recommend: approve.** Depends on nothing.
+
+**D8. A scheduled daily job recording what a candidate would hold.**
+> Changes: would add a fourth automated research step, which today's policy forbids.
+> Costs: a policy change and a job to maintain. Could go wrong: invites peeking.
+> **Recommend: reject; it is not needed** (the frozen code and contract already fix the
+> answer). Depends on D7.
+
+**D9. Use January 2 to September 8, 2026 as new data too.**
+> Changes: those months join D7's sample for some ideas, so a 12-month check is possible
+> about 4 months after December 8. Costs: relaxes a deliberate code guard and a written
+> contract reservation. Could go wrong: 2026 has been seen in other ways (section 1.4).
+> **Recommend: approve, restricted.** Depends on D7.
+
+**D10. A small paper check of the broker's auction-order rules, only when needed.**
+> Changes: 20–40 paper orders in an isolated account when an idea needs auction orders.
+> Costs: about a week, a runtime approval. Could go wrong: paper fills mislead about cost;
+> results are labelled `broker_api_mechanics_only`. **Recommend: approve.** Depends on
+> nothing.
+
+**D11. Limits on drafting effort.**
+> Changes: 5 working days, size limits, your stop-or-continue call at review rounds 5 and
+> 10, one withdrawal for a data-reading fault. Costs: nothing. Could go wrong: a rushed
+> contract; review still applies. **Recommend: approve.** Depends on nothing.
 
 ## 1. Facts from the records
 
-### 1.1 What scored campaigns read
+### 1.1 Scored campaigns (from `config/research_reset.json`, amendment records, configs)
 
-From `config/research_reset.json`, the amendment records and campaign configs.
-
-| Campaign | Ledger status | Data | Window scored | Universe / instruments | Family |
-| --- | --- | --- | --- | --- | --- |
-| `research_reset_trend_20260908` | inconclusive, consumed | SIP | 2024–2025 | 6 ETFs: DIA IWM QQQ SPY XLE XLF | ETF time-series trend |
-| `liquidity_reversal_foundation_20260908` | inconclusive, consumed | SIP minute | 2024–2025 | 6 ETFs incl. SPY, QQQ | ETF opening-shock reversal |
-| `day_model_replacement_20260921` | retired | SIP minute | 2024–2025 | AAPL AMZN MSFT | intraday model |
-| `day_sleeve_horizon_trial_20261018` | inconclusive, consumed | SIP minute | 2024–2025 | AAPL AMZN MSFT | intraday model, 60-min label |
-| `cross_sectional_momentum_trial_20261018` | retired | SIP | 2024–2025 | the same 6 ETFs | 63-session relative strength |
-| `volatility_target_core_trial_20261025` | retired | SIP daily | 2016–2025 | SPY, BIL | volatility targeting |
-| `swing_reversal_trial_20261115` | retired | SIP daily, monthly | 2016–2025 | top 300 US common stocks by dollar volume, monthly; SPY | 5-session sector-relative reversal |
-| `intraday_momentum_trial_20261115` | retired | SIP 30-min | 2016–2025 | SPY | intraday momentum |
-| `opening_range_trial_20261118` | retired | SIP daily, 5-min, 1-min | 2016–2025 | stocks > $5 passing volume and range filters (daily bars of the whole set); top 20 by opening relative volume each day; SPY | opening-range breakout |
-| `weak_close_trial_20261120` | retired | SIP daily, 15-min | 2016–2025 | SPY, QQQ | weak close (IBS) reversal |
-| `earnings_announcement_trial_20261207` | retired | licensed daily prices; EDGAR 8-K Item 2.02 | 2005-04-01 to 2025-12-31 (prices from 2004-01-02) | top 500 by 63-session dollar volume, ≥ $10, domestic common; SPY | pre-earnings run-up |
-
-Not scored: `opening_range_trial_20261117` and `earnings_announcement_trial_20261206`
-(withdrawn unspent). Overnight persistence: closed, not registered; broker auction-print
-samples were read for validation only, no return computed. Dividend-month: dropped before
-registration, no price file opened. Insider first-reaction: shelved. Post-earnings drift,
-turn-of-month and fixed-mix: drafts, never registered.
-
-### 1.2 The pass criteria they were held to
-
-| Trial | Deciding comparisons (lower bound > 0 unless "mean") | Lower bound | Cost primary / stress | Years rule and stresses |
+| Campaign | Status | Window scored | Universe / instruments | Family |
 | --- | --- | --- | --- | --- |
-| day sleeve | cash; always-long on the same opportunities | 2.5th pct | 10 bps round trip | 4 of 5 folds |
-| momentum | cash; equal-weight always-long | 2.5th pct | 10 bps RT / 20 bps mean | 5 profitable quarters |
-| volatility target | Sharpe vs buy-and-hold SPY; drawdown vs static mix | 2.5th pct | 10 / 20 bps | support only |
-| swing reversal | cash; exposure-matched SPY | 1.25th pct | 5 / 10 bps a side | 6 of 10 years; −30% survivorship |
+| `research_reset_trend_20260908` | inconclusive, consumed | 2024–2025 | 6 ETFs: DIA IWM QQQ SPY XLE XLF | ETF trend |
+| `liquidity_reversal_foundation_20260908` | inconclusive, consumed | 2024–2025 | the same 6 ETFs | ETF opening-shock reversal |
+| `day_model_replacement_20260921` | retired | 2024–2025 minute | AAPL AMZN MSFT | intraday model |
+| `day_sleeve_horizon_trial_20261018` | inconclusive, consumed | 2024–2025 minute | AAPL AMZN MSFT | intraday model, 60-min label |
+| `cross_sectional_momentum_trial_20261018` | retired | 2024–2025 | the same 6 ETFs | 63-session relative strength |
+| `volatility_target_core_trial_20261025` | retired | 2016–2025 | SPY, BIL | volatility targeting |
+| `swing_reversal_trial_20261115` | retired | 2016–2025 | top 300 stocks by dollar volume; SPY | 5-session reversal |
+| `intraday_momentum_trial_20261115` | retired | 2016–2025 | SPY | intraday momentum |
+| `opening_range_trial_20261118` | retired | 2016–2025 | stocks > $5 with volume and range filters (daily bars of the whole set); daily top 20 by opening volume | opening-range breakout |
+| `weak_close_trial_20261120` | retired | 2016–2025 | SPY, QQQ | weak close (IBS) |
+| `earnings_announcement_trial_20261207` | retired | 2005-04 to 2025-12 (prices from 2004) | top 500 by dollar volume, ≥ $10 | pre-earnings run-up |
+
+Withdrawn unspent: `opening_range_trial_20261117`, `earnings_announcement_trial_20261206`.
+
+### 1.2 Criteria they were held to
+
+| Trial | Deciding comparisons (lower bound > 0 unless "mean") | Lower bound | Cost primary / stress | Years rule |
+| --- | --- | --- | --- | --- |
+| day sleeve | cash; always-long, same opportunities | 2.5th pct | 10 bps round trip | 4 of 5 folds |
+| momentum | cash; equal-weight always-long | 2.5th pct | 10 / 20 bps RT | 5 profitable quarters |
+| volatility target | Sharpe vs SPY; drawdown vs static mix | 2.5th pct | 10 / 20 bps | support only |
+| swing reversal | cash; exposure-matched SPY | 1.25th pct | 5 / 10 bps a side | 6 of 10 years |
 | intraday momentum | cash; mean vs always-in | 1.25th pct | 1 / 2 bps a side | 6 of 10 years |
 | opening range | cash; exposure-matched SPY | 1.25th pct | 5 / 7.5 bps a side | 6 of 10 years |
-| weak close | cash; exposure-matched same-fund control | 1.25th pct | 1 / 2 bps a side | 6 of 10 years; each fund |
-| earnings run-up | **equal-weight universe (deciding)**; cash; mean vs SPY | 1.25th pct | 2 / 5 bps a side | 14 of 21 years; 2016–2025 decay; delisting stress; overlap check |
+| weak close | cash; same-fund exposure-matched control | 1.25th pct | 1 / 2 bps a side | 6 of 10 years |
+| earnings | equal-weight universe (deciding); cash; mean vs SPY | 1.25th pct | 2 / 5 bps a side | 14 of 21 years, decay and delisting checks |
 
-The **holdout is 2026-09-09 to 2026-12-08**: unscored, reserved, used at most once per
-hypothesis as a consistency check after a development pass (December 9 plan, A1).
+The **holdout** (2026-09-09 to 2026-12-08) is unscored and reserved for one consistency
+check per hypothesis after a development pass (December 9 plan).
 
-### 1.3 What can still count as untouched
+### 1.3 What the record does and does not show
 
-- **By time.** No scored campaign read a 2026 row: the shared check
-  `daily_development_dates` refuses windows ending on or after `HOLDOUT_YEAR_START`
-  (2026-01-01). So **2026-01-02 to 2026-09-08** was never scored, the holdout is
-  reserved, and **everything after 2026-12-08** is new. Caveat: the retired day-sleeve
-  model and the running bot's paper decisions used 2026 bars of a few large stocks, and
-  everyone lived through 2026's market. "Untouched" means never scored, not unseen.
-- **By security, 2005–2025.** Returns were scored in aggregate for the top 500 liquid
-  names (2005–2025) and the top 300 (2016–2025); the opening-range trial read daily bars
-  of a broad filtered set and intraday returns of its daily top 20 (2016–2025). Daily
-  returns of names **below roughly the top 500** were never scored as a strategy outcome.
-  They are not independent of what was seen: they share the market, sector and style
-  shocks of the same years.
-- **By family.** Every family in 1.1 stays barred wherever its data overlaps ("no
-  variants of retired hypotheses on the same data").
-- **1998–2004** (licensed prices) was never scored but predates decimalization and
-  today's auctions; it says little about today's costs.
+- **None of 11 passed.** Three had the right sign but a lower bound below zero (swing
+  reversal, weak close, earnings; implied t about 1.4, 2.1 and 1.5). That fits weak real
+  effects, real effects smaller than costs, or noise. It is interpretation, not fact;
+  either way it argues for *more* statistical power, not less.
+- **Overnight persistence** closed untested on the owner's word ("stop now") at revision
+  28 (5,544 draft lines): one mark in the broker's historical auction prints could not be
+  explained, and the rules fixed in advance allowed no repair. **Dividend-month** was
+  dropped before registration; its final decision sheet put the pass chance at about 5%
+  (3–8%). Both are recorded on unpushed or unmerged branches
+  (`claude/overnight-persistence-closure`, `claude/dividend-month-draft`), not on `main`.
 
-Bottom line: the only sample nobody has seen is **forward time**. Splitting 2005–2025 by
-issuer gives a quicker but weaker confirmation sample.
+### 1.4 What can still count as untouched
 
-## 2. P1. Idea gate before any drafting
+- **2026.** No scored campaign read a 2026 row. For campaigns run through the shared check
+  (added 2026-10-18, commit `743eb25fb`, with the comment "Holdout-year data is never read
+  by a development study, whatever the contract says") the code refused it; the three
+  September campaigns and the day-sleeve trial simply had windows ending 2025-12-31. The
+  momentum contract also reserves in writing "any 2026 data". **But 2026 is not unseen:**
+  the running bot trades 2026 bars daily; the day-sleeve model was trained on 2026 bars;
+  the parity gate and October paper diagnostics are 2026 outcomes; weekly scorecards have
+  reported SPY for holdout weeks since October 25; market-level 2026 results are public.
+- **Companies below roughly the top 500**, 2005–2025: never scored as a strategy outcome,
+  but they share the market and style shocks of years already studied.
+- **1998–2004** (licensed prices): never scored; predates decimalization.
+- **After 2026-12-08:** the only data nobody has seen.
 
-**Problem.** Days of drafting came before honest power arithmetic, and author estimates
-ran high: dividend-month fell from 25–35% to about 5–10% when a reviewer redid them.
+## 2. D2: idea card and gates
 
-**Rule.**
-1. Every idea starts as a one-page **idea card** (template below), from literature and
-   arithmetic only: no data look, no build.
-2. An independent reviewer recomputes the pass probability with their own inputs. **The
-   lower number governs.**
-3. **Gate 1** (to spend exploration looks or build data tools): blended pass probability
-   **≥ 10%**. **Gate 2** (to draft a confirmation contract): **≥ 25%**, recomputed after
-   exploration with the exploration effect **halved** for selection and decay (published
-   anomalies lose roughly a third to a half out of sample and after publication: McLean
-   and Pontiff 2016, from memory, to verify).
-4. Probabilities use the criteria that would actually decide (P4 and P8 if approved,
-   today's otherwise) on the sample that would actually be scored.
-5. Time box: card one working day, review half a day. The owner sees both numbers before
-   anything is built. A card is never edited after a data look; a new card is a new idea.
+**Rule.** Card first (template below), literature and arithmetic only. The reviewer
+computes the pass probability **before** seeing the author's figure; the lower governs.
+**Gate 1** (to build data tools or explore): governing probability ≥ 10%. **Gate 2** (to
+draft a contract): ≥ 25%, by the formula in Appendix B, which discounts for:
+- **decay:** for a published effect scored after publication, keep about 42% of the
+  published size (McLean and Pontiff 2016: 26% lower out of sample, 58% lower after
+  publication; verified from the CFA Institute digest);
+- **looks:** every exploration look on any card with an overlapping signal;
+- **dependence** between exploration and confirmation samples (D6);
+- **base rate:** 0 passes in 11 is about 4% per trial (Appendix B). A card claiming 25%
+  claims about six times that and must say why.
 
-**Why these numbers.** With the 1:2 split (P3), 25% at Gate 2 needs an exploration
-t-statistic of about 2.2 before halving (Appendix B). That is a screen, not a test: the
-best of ten noise-only looks exceeds 2.2 about 13% of the time, so confirmation decides.
-Four confirmations a year at an honest 25% give about a 68% chance of at least one pass;
-at the 5–10% of the last two drafts, 19–34%, mostly buying near-misses that teach nothing.
-Gate 1 is lower because exploration is cheap and can kill an idea in a day.
-*Alternatives:* one 20% central bar (the round-2 scoping bar), or 15% blended.
-
-**Current rule changed:** none; a step is added before registration. **Honesty risk:**
-cards tuned to clear the bar (optimistic effect, cheap costs). **Control:** the
-reviewer's lower number governs; every input carries a source label; costs come from
-public sources for that segment; the card is committed before any data look.
-**Owner decides:** the two thresholds; the reviewer (an independent agent by default).
+A public **calibration ledger** (`docs/research/CALIBRATION_LEDGER.md`) records each card's
+governing probability and its outcome; D1 uses it. The December scoping notes (not a
+record) suggest no current candidate would clear Gate 2; if so, the gate is working and
+D1 decides what follows.
 
 ```text
-IDEA CARD <id>  v1  <date>  author: <agent/person>  reviewer: <independent>
-1  Rule in one sentence (signal, entry, exit, holding period, long/short/hedged)
+IDEA CARD <id> v1 <date> author: <...> reviewer: <...>
+1  Rule in one sentence (signal, entry, exit, holding period, long/hedged)
 2  Mechanism; who is on the other side; why it survives at this account size
-3  Evidence, each labelled [P] read / [S] summary / [M] memory; publication year
-4  Traded segment: filters, price floor, dollar-volume floor, capacity per position
-5  Effect in that segment after decay: central g __, pessimistic g __ (sources)
-6  Costs for that segment, per side: central __, pessimistic __ (public sources)
-7  Independent bets: events/yr N __, holding H __, concurrent K __, years T __
-   (exploration third T_E __; confirmation two-thirds T_C __; out-of-time __)
-8  Dispersion: idiosyncratic daily sd __, style/segment daily sd __ (sources)
-9  Standard error at confirmation (formula, value); deciding threshold
-10 P(pass): central __, pessimistic __, prior on pessimistic p0 __, blended __;
-   each other criterion's probability shown separately
-11 Overlap with consumed, closed, shelved or drafted hypotheses; owner ruling needed?
-12 Data: datasets and their qualification status (P2); downloads needing owner's word
-13 Build effort (days); worth vs cash and SPY if real at central size
-14 Reviewer's recomputation; GOVERNING number = min(author, reviewer)
+3  Evidence labelled [P] read / [S] summary / [M] memory; publication year;
+   post-publication or out-of-sample estimate if one exists
+4  Segment: filters, price and dollar-volume floors, capacity per position
+5  Effect after decay: central __, pessimistic __ (sources)
+6  Costs per side for that segment: central __, pessimistic __ (public sources)
+7  Events a year, holding period, concurrent positions, years available
+8  Noise: stock-level and style daily sd; expected dependence (D6)
+9  Track (A literature / B novel); deciding test and threshold
+10 Pass probability: central, pessimistic, prior on pessimistic, governing
+11 Overlap with consumed, closed, shelved or drafted ideas; 2026 inspiration? (D9)
+12 Datasets and qualification records (D3); downloads needing the owner's word
+13 Build days; usability rule (D5) and what a pass is worth in dollars
+14 Reviewer's blind figure; GOVERNING = min(author, reviewer)
 ```
 
-## 3. P2. Data qualification, separate from hypotheses
+## 3. D3: data qualification
 
-**Problem.** Hypotheses died on data gates set blind: the opening-range download refused
-on one provider-outage session (0.90 floor); the earnings audit blocked on an
-acceptance-lag share (0.10) and a dating fault; overnight persistence closed on one
-unexplained mark in the broker's auction prints under rules fixed in advance.
+Datasets: licensed daily prices and ticker master; corporate actions if acquired; the
+8-K Item 2.02 earnings calendar and SEC financial statement data (tools awaiting merge);
+the CIK-to-security map (in progress); Alpaca SIP bars; broker paper fills.
 
-**Rule.** Each dataset gets **one qualification**, on the owner's word, before any
-hypothesis may cite it: licensed daily stock and fund prices and ticker master (in use,
-never separately qualified); corporate actions if acquired (the vendor's public pages
-suggest they may be in the current plan, unverified); the earnings calendar from 8-K Item
-2.02 and the SEC Financial Statement Data Sets (tools awaiting merge); the CIK-to-security
-map (in progress); Alpaca SIP bars; broker paper fills and TCA records.
+1. Allowed checks: counts, timestamps, identifiers, duplicates, value ranges, price
+   geometry, point-in-time availability, one field across two sources. Not allowed: any
+   return averaged over names or dates, any statistic tied to a candidate signal.
+2. Thresholds only after a counts-only calibration look, margin stated.
+3. **Licence.** For licensed data the public repo records only that a qualification
+   record exists: dataset, version hash, date, owner's word. Verdicts and defect lists stay
+   private. Public SEC data may be published in full; broker data stays private.
+4. Each exclusion whose missingness may relate to returns (halts, delistings, gaps) states
+   its likely direction of bias, privately, and each version fixes a delisting-return rule.
+5. A use-specific supplement is allowed (closing-print accuracy matters for
+   market-on-close strategies, not for monthly ones). Re-qualify on a new snapshot, date
+   range or schema. FINRA data stays on hold until FINRA's written consent.
 
-1. A plan lists the checks. **Allowed:** counts, timestamps, identifiers, duplicates,
-   value ranges, price geometry, point-in-time availability, one field compared across
-   two sources on the same date. **Not allowed:** any return averaged across names or
-   dates, or any statistic conditioned on a candidate signal.
-2. Thresholds are set **after a counts-only calibration look**, margin stated (precedent:
-   the earnings IR6–IR8 marks, set after availability counts only).
-3. Outcome per dataset version (hash): `qualified`, `qualified_with_limits` (with a
-   defect list, e.g. excluded sessions) or `not_qualified`.
-4. **Private result, neutral public status.** The licence forbids publishing quality
-   evaluations of the licensed prices, so the full result stays outside the repo (e.g.
-   `/home/aiuser/research-inputs/qualification/`); the repo records only dataset,
-   version hash, status, date and the owner's word. Public SEC data may be published in
-   full; broker account data stays private.
-5. Contracts cite a qualified version and inherit its defect list; hypothesis-specific
-   support checks are set the same way. Re-qualify on a new snapshot, date range or
-   schema. FINRA data stays on hold until FINRA's written consent.
+Changes no current rule; the support audit before a claim stays.
 
-**Current rule changed:** none; the sampling-support audit stays required before a
-claim. **Honesty risk:** exclusions chosen with a hypothesis in mind. **Control:** checks
-never condition on a signal; the defect list is fixed before any contract cites the
-version; a later defect makes a new version and never re-scores a trial.
-**Owner decides:** the scheme, then each dataset's plan and result.
+## 4. D4, D5, D6: how ideas are tested
 
-## 4. Exploration and confirmation (P3–P6)
+**Why revision 1's design was dropped.** Splitting the same years by company made weak
+effects much harder to confirm (a borderline effect passed about 6% of the time end to
+end, against 50% for one full test), and both halves share the same market years, so a
+lucky pick tends to "confirm" (3–16% false passes instead of 1.25%). The review was right.
 
-**Problem.** Every look at returns is a one-shot registered trial or forbidden, so each
-idea reaches its only test as a blind guess in a full contract, and there is no honest
-place to learn which version of an idea deserves a test.
+### D4. Track A (default): published ideas get one full-strength test
 
-### P3. Logged exploration on a fixed third of issuers
+- No exploration on returns. One pre-registered contract on **all** eligible companies,
+  2005–2025 (or the longest qualified window), deciding lower bound at the 1.25th
+  percentile against D5's benchmark (today's contract habit if D5 is rejected).
+- At most **3 pre-declared variants**, Holm-corrected inside the contract (a borderline
+  effect's pass chance drops from 50% to about 35%: the honest price of choice).
+- **At most 4 confirmation tests a calendar year.** This limits volume; it is not a
+  guarantee on the yearly error rate.
+- **More powerful honest designs**, allowed if declared in the contract: a pooled event
+  study with characteristic-matched controls; **one** pre-registered combined score of
+  several published predictors, each with its decay haircut; an IWM-hedged long book;
+  a shrinkage estimate with a stated sceptical prior, reported beside the lower bound
+  (never replacing it, never pooling retired trials).
+- Then the existing holdout check, then D7.
 
-**Rule.**
-1. **Split by issuer, fixed before any look.** Key: the CIK where the qualified CIK map
-   has one, else the price vendor's permanent security id (`permaticker`), so share
-   classes stay together. A salt committed with the approval;
-   `SHA-256(salt + key) mod 3 == 0` puts an issuer in the **exploration third (E)**, the
-   rest form the **confirmation two-thirds (C)**. Benchmark ETFs are not split. The
-   assignment file is private (derived from licensed data); its hash is committed.
-2. **Physical separation.** A tool writes an E-only extract outside the repo;
-   exploration code reads only that. The C extract is built only by a claimed
-   confirmation run. Ranks, thresholds and benchmarks are computed within a third.
-3. **Window.** Development data up to 2025-12-31 only; never 2026 data (the existing
-   refusal stays), the holdout, or the C third.
-4. **Ledger** `docs/research/EXPLORATION_LEDGER.md` (public): date, idea card id, spec
-   hash (written *before* the run), window, neutral label (`dropped` / `kept` /
-   `to_gate_2`). Numbers go to a private file whose hash is logged. A **look** is any run
-   computing an outcome statistic for one specification; a 5×4 grid is 20 looks.
-5. **Budget: at most 30 looks per calendar quarter** across all ideas, enforced by the
-   ledger tool; unused looks lapse; no scheduled or automatic exploration.
-6. **Also never explored:** retired or consumed families where their data overlaps, and
-   retests of consumed hypotheses. A variant on non-overlapping data needs the owner's
-   ruling on the card first.
+### D5. The deciding benchmark and the usability rule
 
-**Current rules changed:** "**Unregistered searches** stay forbidden" (November 14
+1. **Default deciding benchmark: characteristic-matched stocks**, by size decile ×
+   prior-12-month-return tercile × sector, re-formed at each rebalance inside the eligible
+   universe, from prices and the ticker master. Fixed before registration.
+2. The lower bound against it stays, with the stress-cost mean, years rule and stresses.
+3. Costs from the card's public sources; the 2 bps used for the 500 most liquid names may
+   not be carried down to small caps.
+4. **Cash and SPY are reported, not deciding.**
+5. **Usability is a rule fixed in the contract**, not a judgement after the result: the
+   hedged book (long book minus β × IWM, β fixed at 1 or estimated before the scoring
+   window) must have mean net return above zero at the pessimistic cost, with stated hedge
+   financing and borrow costs. You may still say "do not trade" on a pass, never "trade"
+   on a fail. The real-money gate (paper at least even with exposure-matched SPY) stays.
+
+**Plainly: this package loosens the criteria compared with earlier trials**, which had to
+beat cash and, mostly, SPY as well. Justified because a long-only small-cap book's result
+against cash or SPY mostly reflects whether small caps did well in those years: the
+Russell 2000 returned 8.02% a year against 10.70% for the S&P 500 over 2005–2025, and
+9.62% against 14.82% over 2016–2025. An identical stock-picking edge would pass or fail
+on that history. Not justified if used to rescue anything: it never applies to consumed
+trials, and weak close and earnings already failed segment-matched tests. The economic
+question survives in the usability rule. (Figures verified by the reviewer from public
+yearly totals; sources at the end. Round 2's "Russell 2000 volatility about 23%" is
+unverified.)
+
+### D6. Track B (novel ideas only): limited exploration
+
+Only for ideas with no published evidence (the owner asked for original ideas). Rules:
+- **Data:** either (i) **1998–2004, all companies**, for price and volume ideas (no time
+  overlap with the 2005–2025 confirmation); or (ii) where that cannot serve (SEC data from
+  2009), a **20–25% slice of companies frozen once** by the price vendor's permanent
+  security id (share classes grouped once; new listings assigned by the rule, never
+  re-keyed). Specifications use quantiles, not "top N".
+- **Looks:** fixed output (mean, standard error, count, positive years); **each output
+  cell is a look**; looks on overlapping cards count together; **20 looks a quarter**.
+- **Gate 2:** right sign, no bug, then the formula (Appendix B).
+- **Confirmation** on the rest: era route, the usual 1.25th-percentile bar; slice route,
+  t_C > ρ·t_E + 2.24·√(1 − ρ²) with ρ at least 0.2 (from the card or a split within the
+  slice), or a flat z = 2.5 if no ρ can be justified. Same yearly cap of 4.
+- **Operating-system separation, or no exploration.** Concretely: (1) the raw licensed
+  files move to a dedicated account (files mode 0600) that the agent account cannot read;
+  (2) an owner-run command (you type the password; system-level, outside the repo)
+  writes a read-only extract of only the exploration data; a confirmation extract is
+  written only by an owner-run command at a claimed confirmation; (3) research use of
+  broker data keys moves to that account; (4) the agent account has no passwordless root
+  `sudo`; (5) the ledger tool refuses a run unless its specification hash is already in a
+  pushed commit; (6) before each confirmation the reviewer audits the command log for raw
+  data reads, and any such read voids the idea. **Residual hole, plainly:** the running
+  bot's own broker keys and the internet remain reachable from the agent account, so
+  separation makes cheating harder and visible, not impossible.
+
+**End-to-end chance that a real effect passes** (Appendix B):
+
+| Effect strength (single full test passes) | Track A, one spec | Track A, 3 variants | B, 1998–2004 route* | B, 20% slice | Revision 1 |
+| --- | --- | --- | --- | --- | --- |
+| borderline (50%) | 50% | 35% | 35% | 21% | 6% |
+| moderate (71%) | 71% | 56% | 57% | 36% | 15% |
+| strong (90%) | 90% | 81% | 80% | 58% | 31% |
+
+*If the effect was the same size in 1998–2004, a strong assumption. **Exploration then
+confirmation is weaker than one full test for modest effects**, which is why Track B is
+for ideas with nothing else to go on.
+
+**Current rules changed by D6:** "**Unregistered searches** stay forbidden" (November 14
 review); `"paused_work": ["unregistered_search", …]`; "Still forbidden: unregistered
-searches" (AGENTS.md section 8). Logged, budgeted exploration of E becomes allowed;
-unlogged or over-budget search stays forbidden.
+searches" (`AGENTS.md` section 8). D4 and D5 change no written rule.
 
-**Why one-third/two-thirds.** Confirmation decides, so it gets the power. When noise is
-mostly individual stocks, an effect a full-sample test passes half the time passes about
-34% of the time on two-thirds of issuers and 26% on half (Appendix B).
+## 5. D7, D8, D9: data after the holdout
 
-**Weaknesses, plainly.** (a) **Same-period dependence:** E and C share the market,
-sector and style shocks of the same years, so a specification that won in E through a
-period-specific tilt will tend to win in C. Segment-matched benchmarks (P8) remove the
-market and segment part, not every style tilt; P4's surcharge is a heuristic, not a
-derived correction; forward time (P5) is the real remedy. (b) **Lost power:**
-confirmation sees two-thirds of issuers, and single-instrument ideas (SPY, QQQ timing)
-cannot be split; they need P5. (c) **Prior looks:** trials already scored aggregate
-returns of the top 500 and top 300; C is fresh only for questions they did not ask.
+**D7. Consistency and bug check.** Each confirmation contract fixes, before its claim, a
+check that runs if it passes: same frozen rules and runner (code hash committed), all
+eligible companies, outcomes dated after 2026-12-08, scored **once** at a date set in the
+contract when at least 12 months exist. Pass: mean difference against the deciding
+benchmark above zero; interval reported. It passes about 76% of the time for a real
+5%-a-year edge and 50% for none (likelihood ratio about 1.5): it catches bugs, decay and
+regime breaks, not luck. Rules:
+- **No performance** is computed from out-of-time data before the scoring date.
+- **Holdout rows as inputs:** holdout prices may feed lookbacks, universe filters and
+  positions open across its boundaries only in the claimed out-of-time run, only after
+  that hypothesis's holdout check is spent; no outcome dated inside the holdout counts.
+- **No daily auto-commit and no scheduled job** (see D8). Forward data access needs a
+  downloader change (it refuses dates after 2025-12-31) that keeps those rules.
+- Alternative: anytime-valid monitoring (a test that may be looked at continuously)
+  if you want earlier answers; not recommended now.
 
-*Alternative:* split by time (explore 2005–2015, confirm 2016–2025). Not the default:
-seven trials read 2016–2025, and the periods differ in costs and market structure.
-Forward-only confirmation is cleanest and slowest; P5 provides it either way.
+**D8. Scheduled shadow record.** Today's policy lets automation run only the three reset
+steps, and the repo forbids auto-commit hooks. A frozen runner scored once on data it has
+never seen gives the same protection. **Reject**; it would need its own policy change.
 
-**Honesty risk:** exploration is where p-hacking lives. **Controls:** spec hash before
-each run, hard cap, physical separation, Gate 2's halving, P4's surcharge, P5, and no
-rule change after any look. **Owner decides:** allowing exploration; split fraction; cap.
+**D9. The January 2–September 8, 2026 block.** Outcomes dated in it join D7's sample
+(lookbacks into 2025 are development data). Restricted to hypotheses whose card declares
+no 2026-derived inspiration, that are cross-sectional below the large caps, and that do
+not involve SPY/QQQ timing or AAPL/AMZN/MSFT intraday behaviour. Read only by the claimed
+out-of-time runner. **Recorded as relaxing a deliberate code guard and the momentum
+contract's written reservation** (the consumed contract itself stays unchanged).
 
-### P4. Paying for multiple testing at confirmation
+## 6. D10: broker API mechanics check
 
-**Rule.** Each confirmation is one registered contract and one claim on the owner's word,
-scored once on C over the development window. Its deciding lower bound uses
-`q = 0.0125 / ceil(L / 10)`, L being that hypothesis's logged looks: L ≤ 10, 1.25th
-percentile (z ≈ 2.24); 11–20, 0.625th (z ≈ 2.50); 21–30, 0.417th (z ≈ 2.64). **At most
-four confirmations per calendar year**, so the yearly chance of a false pass stays near
-5% if tests were independent (4 × 1.25%). Never looser than today.
+Run only when a hypothesis needs auction orders: read the broker's documentation, then
+20–40 `opg`/`cls` paper orders in an isolated paper account, labelled
+`broker_api_mechanics_only`. Alpaca says paper trading does not account for market impact,
+information leakage, latency slippage, queue position, price improvement, regulatory fees
+or dividends; paper orders match against the NBBO and partial fills are simulated at
+random about 10% of the time.
+- **Can show:** whether the API accepts or rejects auction orders for given symbols and
+  sizes; the cut-offs it enforces; whether fractional quantities work with auction
+  time-in-force; whether our recording chain reconciles.
+- **Cannot show:** any cost level, real fill prices against the official auction print,
+  impact, real partial fills, or fees. Paper fill prices describe the simulator.
 
-**Changed:** nothing in strictness (contracts already use the 1.25th percentile); a cap
-and surcharge are added. **Risk:** the surcharge is a judgement. **Control:** it only
-tightens and is fixed before any exploration. *Alternative:* Bonferroni over all looks
-(q = 0.0125 / L), honest but needing z ≈ 3.0 after ten looks. **Owner decides:** both.
+The running bot (`paper_rule_sampling`, same-day positions) is untouched; any
+order-placing change needs your approval, tests, a health check and a config-hash check.
+Portfolio manager mode was shelved by you on November 24 and tests no hypothesis.
 
-### P5. Out-of-time confirmation from forward data
+## 7. D11: drafting discipline
 
-**Rule.** Every confirmation contract also fixes, before its claim, an **out-of-time
-check** that runs if it passes on C: data after 2026-12-08, same rules, all issuers (E and
-C are both new in new time), scored once on a date set in the contract, once at least
-**12 months** of out-of-time data exist. Exploration never reads that data (P3), so data accrued before
-registration still counts. Pass: mean paired difference against the deciding benchmark
-above zero at primary cost, interval reported. It is a consistency check, not a
-significance test. A **shadow forward record** writes, each day, the positions the frozen
-rules would hold, hash-committed before the next session opens, so nothing can be
-backfilled. Forward data access must keep refusing 2026-09-09 to 2026-12-08.
+1. 5 working days from Gate 2 to a registration request.
+2. Rules sheet ≤ 300 lines, contract ≤ 350, decision sheet ≤ 150.
+3. A **revision is a review round**, not a commit. After rounds 5 and 10 you decide stop
+   or continue; at 15 the idea closes unless a new card passes Gate 1.
+4. Gates fixed in advance only after a counts-only calibration look; never blind.
+5. **One withdrawal per hypothesis** before any claim, for a data-reading fault. Making a
+   blocking check report-only after it blocked **counts as that withdrawal** and needs
+   your written reason that the check measured the wrong thing. Never re-set a threshold
+   to a value chosen after seeing the blocking number.
 
-Order after a pass on C: holdout check (existing rule, unchanged), then the out-of-time
-check at its date, then a paper sleeve under the existing real-money path.
+## 8. D1: stop condition and what it is worth
 
-**Current rule changed:** none; a stage is added. Post-2025 prices need a change to the
-licensed-data downloader (it refuses dates after 2025-12-31) that keeps refusing the
-holdout. **Honesty risk:** the check is slow and weak; a real 5%-a-year edge with 7%
-yearly tracking noise shows a positive 12-month mean only about 76% of the time, a null
-50% (Appendix B). **Control:** date and rule frozen at registration; a failure retires
-the hypothesis; no "extend until it passes". **Owner decides:** approval; minimum length.
+Review on **2027-12-31 or after 6 confirmation tests**, whichever is first. **Stop**
+stock-level research if no hypothesis has passed confirmation and its holdout check, or
+if passes fall well short of the cards' predictions (for example 0 passes when the
+governing probabilities sum to 2.3 or more: under 10% likely if the cards were honest).
+On stop: cancel the price subscription (the licence then requires deleting raw data
+within 30 days) and keep the bot on paper as it is.
+**Cost and benefit, plainly:** the data costs a few hundred dollars a year; the real cost
+is your attention and 1–2 weeks of build per test. A 3%-a-year net edge on about $100k is
+about $3,000 a year before tax.
 
-### P6. The 2026-01-02 to 2026-09-08 block
+## 9. Items for the owner to settle (existing rules that disagree)
 
-**Rule.** These 8 months open the out-of-time sample (read only by a claimed out-of-time
-check), so 12 months exist about 4 months after December 8. **Changed:** no written rule;
-the code refusal of all 2026 rows is relaxed for this use only, holdout refusal kept.
-**Risk:** not unseen (the paper bot traded in it; the day-sleeve model used 2026 bars of
-AAPL, AMZN, MSFT). **Control:** listed in the policy; no contract built on those stocks'
-intraday behaviour may use it. **Owner decides:** approve, or keep it closed.
+1. `AGENTS.md` section 8 still allows building portfolio manager mode, shelved on Nov 24.
+2. `docs/RESEARCH_RESET.md` still says "new models" are paused; the Nov 14 review lifted it.
+3. `review_date` 2026-12-09 has passed with no review record (D1 could replace it).
+4. The code reserves all of 2026; the policy reserves only September 9–December 8 (D9).
+5. The real-money gate's item 1 requires passing "A1", which was specific to the momentum
+   trial.
+6. The gate's 10 bps cost fallback is too low for small caps (tens of bps per side).
+   `AGENTS.md` forbids gate changes; this needs your explicit word if you want it changed.
 
-## 5. P7. Paper forward testing and cost measurement
+## 10. What stays exactly as it is, and what this will not fix
 
-**Problem.** Every small-cap idea hinges on cost, and none has been measured. Round 2
-assumed 12.5–15 bps a side for whole-share market-on-close orders and 25–30 pessimistic;
-the weak-close trial left the broker's auction cut-off and fractional market-on-close
-handling unverified.
+**Stays:** the holdout unscored and reserved; consumed budgets consumed, no re-runs, no
+variants of retired hypotheses on the same data, nothing re-scored under new criteria; no
+scheduled or automatic training (`enabled: true`); no retraining the day-sleeve model; no
+change to the real-money gate; `promotion_authority: false`; one contract per hypothesis,
+one claim, support audit first; your word for each registration, claim and result.
 
-**Rule (cost probe).** A small pre-registered paper sampler places opening-auction
-(`opg`) and closing-auction (`cls`) orders in a fixed sample of small and mid-cap names,
-stratified by dollar volume, and records acceptance, rejection, cut-off behaviour,
-partial fills, whole versus fractional handling, the fill against the official open or
-close from a second source, and timestamps. Recommended: 200 orders in 4 weeks, then review.
+**Will not fix:** edges that do not exist at this size and cost; too few years (D7 would
+need about 10 years to be a real test); paper fills as cost evidence; shared market years
+across historical samples; long-only limits (no stock borrow data); private review of
+licensed data.
 
-**What paper can and cannot teach.** It shows accepted order types, cut-offs, rejections,
-fractional limits, how the simulator prices auction orders, and whether our recording
-chain reconciles. It cannot show real impact, auction participation, queue position, real
-partial fills or fees: Alpaca says paper trading excludes market impact and queue position
-(cited in `docs/RESEARCH_RESET.md`). Paper fills show **mechanics, never cost level**.
-Trusting a cost level needs real-money fills, which this proposal does not seek, or
-published trade-level studies; cost tiers stay sourced from public studies.
+## 11. Order of adoption and effort
 
-**Forward paper confirmation.** P5's shadow record needs no orders and no runtime change:
-it is a daily offline job. Paper *orders* for a hypothesis come only after it passes on C
-and its holdout check, as a separate sleeve under the existing path (at least 8 weekly
-scorecards and 30 closed positions before any real-money proposal).
-
-**Constraints.** The running bot is a systemd service in `paper_rule_sampling`, built
-around same-day positions (end-of-day flatten). Any order-placing change needs the
-owner's approval, tests, a health check and a release-spec config-hash check. The probe
-should be a separate scheduled tool, in its own paper account if the broker allows, else
-a labelled sleeve with isolated positions (owner's choice). Portfolio manager mode
-(`docs/PORTFOLIO_MANAGER_MODE_PROPOSAL_20261025.md`), shelved by the owner on November
-24, holds an owner-chosen mix and claims no edge, so it tests no hypothesis; its
-rebalance and report designs could serve a multi-day sleeve only on the owner's word.
-**Build, roughly:** probe 1–2 weeks; shadow runner about 1 week plus 2 days for forward
-data access; a multi-day paper sleeve 2–3 weeks, when a hypothesis earns it.
-
-**Changed:** none; the real-money gate and runtime rules stay. **Risk:** optimistic paper
-fills quoted as costs. **Control:** results are labelled `paper_mechanics_only` and may
-not set a cost tier. **Owner decides:** the probe, account arrangement, size, duration.
-
-## 6. P8. Benchmark and criteria
-
-**Problem.** The December 12 scoping notes (round 2, not in the repo) found that for
-long-only small-cap books, two house
-criteria (lower bound against **cash**, mean against **exposure-matched SPY**) mostly
-measure whether small caps beat cash and large caps in the scored window: fixed history
-the hypothesis cannot change. Its index figures (e.g. a Russell 2000 shortfall of about
-2.7% a year against the S&P 500 over 2005–2025) are **from memory and unverified**.
-
-**Rule.**
-1. **The deciding benchmark matches the traded segment and is fixed before
-   registration**: by default the exposure-matched equal-weight eligible universe (same
-   filters, rebalance dates and third); characteristic-matched controls (size, past
-   return, industry) when the card shows they cut noise.
-2. **Lower-bound discipline stays:** the paired difference against that benchmark has a
-   lower bound above zero at P4's quantile at primary cost; mean above zero at stress
-   cost; the years rule (two-thirds of years positive) and stresses unchanged.
-3. Costs come from the card's public sources for the segment; the 2 bps used for the 500
-   most liquid names may not be carried down to small caps.
-4. **Cash and SPY become report-only in the hypothesis test.**
-5. **Usability decision, separate and recorded.** For a confirmed hypothesis, a report on
-   the same data at the pessimistic cost shows net against cash, exposure-matched SPY and
-   the segment, plus a **hedged** version (book minus beta × a segment ETF such as IWM,
-   with an assumed borrow cost) that turns a segment-relative edge into a return against
-   cash. The owner decides "trade / do not trade"; beating the segment while losing to
-   SPY or cash may well mean "do not trade". The real-money gate still requires paper
-   results at least even with exposure-matched SPY.
-
-**Current rule changed:** no written policy rule; it ends the contract-level habit of
-requiring cash and SPY comparisons.
-
-**The objection: this loosens criteria earlier trials were held to.** It does, for
-long-only books in segments that lagged the market. It is legitimate because a test should
-fail when the hypothesis is false, not when the segment had a bad decade: under the old
-habit two identical stock-picking edges could get opposite verdicts depending on whether
-small caps beat SPY over the window. It is not shaped around past near-misses: weak close
-and earnings already decided on segment-matched controls and failed on them; swing
-reversal used SPY for a large-cap universe, and whether an equal-weight control would
-differ is unknown and **must not be computed**. It **never applies retroactively**:
-consumed trials stay consumed and are not re-scored. The economic question the old
-criteria asked is kept, in the usability decision.
-
-**Verifying round 2's figures** before anyone relies on them: yearly total returns from
-public index-provider pages (FTSE Russell, S&P Dow Jones Indices) or ETF issuers' total-
-return histories, with URLs and retrieval dates; never the licensed fund prices.
-
-**Honesty risk:** picking the benchmark easiest to beat. **Control:** fixed at
-registration, the default unless the card argues otherwise before any look, checked by
-the reviewer. **Owner decides:** approval; whether hedged books (short an index ETF) are
-acceptable.
-
-## 7. P9. Drafting discipline
-
-**Problem.** The overnight draft reached revision 28 and about 5,500 lines in three files;
-its gate could not be repaired once fixed. Earnings needed one withdrawal (dating fault).
-
-**Rule.**
-1. **Time box:** 5 working days from Gate 2 to a registration request.
-2. **Size:** rules sheet ≤ 300 lines, contract JSON ≤ 350, decision sheet ≤ 150. Longer
-   means the idea is too complicated to test once.
-3. **Revision cap:** a revision is any committed change to a rule, threshold, data
-   reading or acceptance after the first review. At revision 5 the owner decides stop or
-   continue; again at 10; at 15 the idea closes unless a new card passes Gate 1.
-4. **Gates fixed in advance only after a counts-only calibration look**, margin written
-   down; never blind.
-5. **One withdrawal per hypothesis for a data-reading fault** (outage, parse or dating
-   bug), before any claim. Never for a threshold: a blocking threshold may be kept or made
-   report-only, never re-set to a value chosen after seeing the blocking number.
-
-**Current rule changed:** none; it formalises withdrawal practice. **Honesty risk:** a
-cap can push a rushed contract through. **Control:** review still happens; the cap ends
-work, it never waives review. **Owner decides:** the numbers.
-
-## 8. What stays exactly as it is
-
-- The holdout (2026-09-09 to 2026-12-08) stays unscored and reserved.
-- Consumed budgets stay consumed: no re-runs, no variants of retired hypotheses on the
-  same data, nothing re-scored under new criteria.
-- No scheduled or automatic training (`enabled: true`); no retraining the day-sleeve model.
-- No change to the real-money gate; `promotion_authority: false`; a pass permits planning.
-- One contract per hypothesis at confirmation, one claim, support audit before the claim.
-- The owner's word for each registration, each claim and each claimed result.
-
-## 9. What this plan will not fix
-
-- **Edges may not exist** at this size after costs. A small account can trade names big
-  funds cannot, but those names cost more to trade. "Nothing found" stays likely.
-- **Too few years.** At plausible effect sizes the out-of-time stage needs about 10 years
-  for significance (Appendix B); it screens out decay and luck, nothing more.
-- **Paper fills** cannot measure real cost; **E and C** stay dependent within a period;
-  **long-only** books miss the short legs where small-cap anomaly spreads concentrate (no
-  borrow data is held); **licensed data** keeps parts of every review private.
-
-## 10. Order of adoption and effort
-
-| Step | Items | Effort | Notes |
+| Step | Decisions | Effort | Notes |
 | --- | --- | --- | --- |
-| 1 | P9, P1 (rules, card template) | ~1 day, docs | applies to the next idea |
-| 2 | P8 (rule; matched controls when first needed) | 0.5 day docs; 3–5 days code | the earnings runner has an equal-weight control |
-| 3 | P2 for datasets in hand | 1–2 days each | owner's word each |
-| 4 | P3, P4 (split tool, extract, ledger tool, policy edits, tests) | 3–5 days | no runtime change |
-| 5 | P5, P6 (forward data access, shadow runner) | 1–1.5 weeks | holdout refusal re-tested |
-| 6 | P7 (cost probe) | 1–2 weeks | runtime-adjacent: approval, tests, health check |
+| 1 | D1, D2, D11 | ~1 day, docs | applies to the next idea |
+| 2 | D4, D5 | 0.5 day docs; 3–5 days matched-benchmark code | no runtime change |
+| 3 | D3 for datasets in hand | 1–2 days each | your word each |
+| 4 | D7, D9 | ~1 week (forward access, runner) | holdout refusal re-tested |
+| 5 | D6 | 1–2 days your system setup + 3–4 days tools | not before separation exists |
+| 6 | D10 | ~1 week, when needed | runtime approval |
 
-## Appendix A. Edits approval would require (none made here)
+## Appendix A. Edits each approval would need (none made here)
 
-**A1. New record** `docs/RESEARCH_PROCESS_AMENDMENT_<date>.md`: the items approved, the
-salt, the numbers chosen, rollback. The November 14 review and December 9 plan are not
-edited; the new record governs where they differ.
+All: a new record `docs/RESEARCH_PROCESS_AMENDMENT_<date>.md` listing what was approved;
+the November 14 review and December 9 plan are not edited. In
+`config/research_reset.json`, `enabled` stays `true`; the new keys go under one object
+`"research_process"`:
 
-**A2. `config/research_reset.json`** (`enabled` stays `true`; other keys unchanged):
-- P3: in `paused_work`, replace `"unregistered_search"` with `"unlogged_search"`.
-- P3/P5/P7: append to `allowed_work` `"logged_exploration"`,
-  `"out_of_time_confirmation"`, `"paper_cost_probe"`.
-- Optionally move `review_date` (still 2026-12-09, passed; it releases nothing).
-- New key (values as approved):
-
-```json
-"research_process": {"record": "docs/RESEARCH_PROCESS_AMENDMENT_<date>.md",
- "idea_gate": {"gate1_min_blended": 0.10, "gate2_min_blended": 0.25, "exploration_effect_shrink": 0.5},
- "split": {"key": "cik_else_vendor_permanent_id", "salt": "<fixed at approval>",
-           "exploration_rule": "sha256(salt+key) mod 3 == 0", "assignment_file_sha256": "<hash>"},
- "exploration": {"ledger": "docs/research/EXPLORATION_LEDGER.md", "max_looks_per_quarter": 30,
-                 "development_end": "2025-12-31", "never_read": ["confirmation_issuers", "2026_and_later", "holdout"]},
- "confirmation": {"max_per_calendar_year": 4, "base_lower_quantile": 0.0125, "look_surcharge": "ceil_looks_over_10"},
- "out_of_time": {"start": "2026-01-02", "excluded": "2026-09-09..2026-12-08", "minimum_months": 12},
- "drafting": {"working_days": 5, "max_lines": [300, 350, 150], "owner_stop_at_revisions": [5, 10],
-              "close_at_revision": 15, "max_withdrawals_for_reading_fault": 1}}
-```
-
-(`out_of_time.start` becomes `"2026-12-09"` if P6 is rejected.)
-
-**A3. `docs/RESEARCH_RESET.md`:** add a "Current state" paragraph pointing to A1; in
-"Discretionary features, new models, and unregistered parameter searches are paused."
-replace "unregistered parameter searches" with "parameter searches outside the logged
-exploration budget".
-
-**A4. `AGENTS.md` section 8:** replace "Still forbidden: unregistered searches;" with
-"Allowed under `docs/RESEARCH_PROCESS_AMENDMENT_<date>.md`: logged exploration of the
-exploration issuers within the quarterly look budget. Still forbidden: unlogged or
-over-budget searches; any exploration read of confirmation issuers, 2026 data or the
-holdout;" and after "the owner's word for each claim" add "and an idea card passing
-Gate 2 before a contract is drafted".
-
-**A5. Tools** (each on the owner's word, with tests): split tool and private assignment
-file; E-only extract writer; ledger tool (spec hash before run, quarterly cap);
-confirmation runner reading C only; out-of-time access that still refuses the holdout
-(`HOLDOUT_YEAR_START` in `ai_trading/tools/research_feasibility.py`, and the licensed-data
-downloader outside the repo); shadow forward runner; cost probe. A test pins the new
-policy keys and the holdout refusal.
+| Decision | `config/research_reset.json` | Docs / AGENTS.md | Code or system |
+| --- | --- | --- | --- |
+| D1 | `"programme_stop": {"review_by": "2027-12-31", "max_confirmations": 6, "calibration_stop_sum": 2.3}`; `review_date` → `2027-12-31` | AGENTS.md §8: add "stop review per D1" | none |
+| D2 | `"idea_gate": {"gate1": 0.10, "gate2": 0.25, "formula": "appendix_b", "reviewer_blind": true}` | add `docs/research/IDEA_CARD_TEMPLATE.md`, `docs/research/CALIBRATION_LEDGER.md`; AGENTS.md §8: after "the owner's word for each claim" add "and an idea card passing Gate 2 before a contract is drafted" | none |
+| D3 | `"data_qualification": {"public_record": "existence_hash_date_owner_word_only"}` | add `docs/research/DATA_QUALIFICATION.md` (existence records only for licensed data) | none |
+| D4 | `"confirmation": {"max_per_year": 4, "lower_quantile": 0.0125, "max_variants": 3, "variant_correction": "holm"}` | none | none |
+| D5 | `"benchmark": {"deciding": "size_decile_x_prior12m_tercile_x_sector", "cash_spy": "reported", "usability": "hedged_book_mean_net_positive_pessimistic_cost"}` | none | matched-benchmark builder and tests |
+| D6 | `paused_work`: `"unregistered_search"` → `"unlogged_search"`; `allowed_work` + `"novel_idea_exploration"`; `"exploration": {"routes": ["1998_2004_all", "frozen_slice_20_25pct"], "looks_per_quarter": 20, "cell_counts_as_look": true, "slice_threshold": "rho_floor_0.2_else_z_2.5", "requires_os_separation": true}` | AGENTS.md §8: replace "Still forbidden: unregistered searches;" with "Allowed under the research-process amendment: logged exploration of novel ideas within the quarterly look budget, only through the separated extract. Still forbidden: unlogged or over-budget searches; any exploration read of confirmation data, 2026 data or the holdout;"; `RESEARCH_RESET.md`: "unregistered parameter searches" → "parameter searches outside the logged exploration budget" | data account, owner-run extract commands, sudo restriction, ledger tool with pushed-hash check, fixed-schema runner, command-log audit, tests |
+| D7 | `allowed_work` + `"out_of_time_check"`; `"out_of_time": {"start": "2026-12-09", "min_months": 12, "holdout_rows": "inputs_only_after_holdout_check", "no_performance_before_scoring": true}` | `RESEARCH_RESET.md`: one paragraph | out-of-time runner; downloader (outside the repo) allows post-2026-12-08 dates; tests that holdout outcomes are refused |
+| D8 (not recommended) | an exception to the three-step automation rule | `RESEARCH_RESET.md` "three required steps" → four | scheduled job |
+| D9 | `out_of_time.start` → `"2026-01-02"` with `"restrictions": ["no_2026_inspiration", "cross_sectional_below_large_caps", "no_spy_qqq_timing", "no_aapl_amzn_msft_intraday"]` | record the relaxed guard and the momentum contract text | `HOLDOUT_YEAR_START` exception in `ai_trading/tools/research_feasibility.py` for the out-of-time runner only |
+| D10 | `allowed_work` + `"broker_api_mechanics_check"` | none | small tool; runtime approval |
+| D11 | `"drafting": {"days": 5, "max_lines": [300, 350, 150], "owner_stop_rounds": [5, 10], "close_round": 15, "withdrawals": 1}` | none | none |
 
 ## Appendix B. Arithmetic (assumptions only, no data)
 
-Normal approximations; z = 2.24 for the 1.25th percentile.
-- **Split power.** Effect = 2.24 full-sample SE (passes half the time); stock-level noise
-  scales as 1/√fraction. Two-thirds: Φ(2.24·√(2/3) − 2.24) = Φ(−0.41) ≈ 0.34. Half:
-  Φ(2.24/√2 − 2.24) = Φ(−0.66) ≈ 0.26.
-- **Gate 2.** C has twice E's issuers, so SE_C = SE_E/√2; pass chance after halving =
-  Φ(0.707·t_E − 2.24); 25% needs t_E ≈ 2.2. Best of ten null looks above 2.2:
-  1 − Φ(2.2)¹⁰ ≈ 0.13. At least one pass in four confirmations: 1 − 0.75⁴ ≈ 0.68;
-  1 − 0.9⁴ ≈ 0.34; 1 − 0.95⁴ ≈ 0.19.
-- **Out-of-time.** Edge 5% a year, tracking sd 7% a year: P(12-month mean > 0) =
-  Φ(5/7) ≈ 0.76; 24 months Φ(1.01) ≈ 0.84; years to z = 2.24: (2.24·7/5)² ≈ 9.8.
-- Round 2's script (outside the repo) uses the same method; its index figures are unverified.
+Φ is the standard normal probability; z(1.25%) = 2.24, z(0.417%) = 2.64.
+- **Constraint table:** uncertainty = noise / √years (7–11% / √21 = 1.5–2.4%); needed
+  edge = 2.24 × uncertainty.
+- **Base rate:** Jeffreys prior, 0 of 11: mean 0.5 / 12 ≈ 4%.
+- **Gate formula:** P = π_post · power_C + (1 − π_post) · α_eff, where π is the card's
+  prior that the effect is real at the decayed central size; π_post = π·Pr(gate | real) /
+  (π·Pr(gate | real) + (1 − π)·Pr(gate | null)); Pr(gate | null) = 1 − (1 − q)^L with q the
+  chance one null look clears the gate and L all overlapping looks; α_eff = 1 −
+  Φ((threshold − ρ·t_E)/√(1 − ρ²)). For Track A there is no exploration (π_post = π).
+- **Track A:** one spec Φ(m − 2.24); 3 variants (Bonferroni bound on Holm) Φ(m − 2.64).
+  m = 2.24, 2.8, 3.5 gives 50/71/90% and 35/56/81%.
+- **Track B era route:** Φ(m/√3 − 0.75) · Φ(m − 2.24) (1998–2004 holds a third of the
+  information of 2005–2025): 35/57/80%.
+- **Track B slice:** Φ(m·√0.2 − 0.75) · Φ(m·√0.8 − T), T = 0.2·max(t_E, 0.75) +
+  2.24·√0.96 ≈ 2.40–2.51: 21/36/58%. Revision 1: Φ(m/√3 − 2.2) · Φ(m·√(2/3) − 2.24).
+- **Dependent false pass:** 1 − Φ((2.24 − ρ·t_E)/√(1 − ρ²)); 3–16% for ρ = 0.2–0.7, t_E = 2.2.
+- **D7:** Φ(5/7) ≈ 0.76 if real, 0.5 if not; years to a 2.24 test: (2.24·7/5)² ≈ 9.8.
+- **Near-misses:** implied t = mean / ((mean − lower bound)/2.24): 12.0/8.39 ≈ 1.4,
+  1.64/0.79 ≈ 2.1, 0.47/0.31 ≈ 1.5.
+- **Calibration stop:** with expected passes 2.3, chance of none ≈ e^−2.3 ≈ 0.10.
+
+## Sources (public, retrieved 2026-12-12 by the reviewer)
+
+- Russell 2000 and S&P 500 yearly total returns: https://en.wikipedia.org/wiki/Russell_2000_Index,
+  https://en.wikipedia.org/wiki/S%26P_500; cross-checked against a fund's SEC N-CSR
+  (https://www.sec.gov/Archives/edgar/data/895429/000119312526088879/d944873dncsr.htm)
+  and Dimensional's 2025 market review.
+- McLean and Pontiff (2016), CFA Institute digest:
+  https://rpc.cfainstitute.org/research/cfa-digest/2016/06/does-academic-research-destroy-stock-return-predictability-digest-summary
+- Alpaca paper trading: https://docs.alpaca.markets/us/docs/paper-trading
