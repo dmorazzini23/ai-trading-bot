@@ -3,8 +3,8 @@
 **Date:** 2026-12-12, at the owner's request ("We have got to have a better plan for
 creating and testing usable ideas"). **Revision 3** applies the independent reviewer's
 re-check and records the owner's decisions. **This document changes no rule**; the rule
-edits are drafted in `docs/RESEARCH_PROCESS_AMENDMENT_20261212.md` and take effect only
-when the owner approves that text. No price file, return, broker or data API was used.
+edits are in `docs/RESEARCH_PROCESS_AMENDMENT_20261212.md`, approved by the owner on
+2026-12-12 and in force once merged to `main`. No price file, return, broker or data API was used.
 This is research method, not investment advice. **Owner's decisions, 2026-12-12:**
 
 | Decision | Owner | Note |
@@ -153,7 +153,8 @@ check per hypothesis after a development pass (December 9 plan).
 
 **Rule.** Card first (template below), literature and arithmetic only. The reviewer
 computes the pass probability **before** seeing the author's figure; the lower governs.
-**Gate 1** (to build data tools or explore): governing probability ≥ 10%. **Gate 2** (to
+**Gate 1** (to build data tools; to explore only after D6 is switched on): governing
+probability ≥ 10%. **Gate 2** (to
 draft a contract): ≥ 25%, by the formula in Appendix B, which discounts for:
 - **decay:** keep 0.74 of the published size for scoring years before publication and
   0.42 for years after it, weighted by the number of years on each side. An effect
@@ -217,7 +218,8 @@ the CIK-to-security map (in progress); Alpaca SIP bars; broker paper fills.
    record exists: dataset, version hash, date, owner's word. Verdicts and defect lists stay
    private. Public SEC data may be published in full; broker data stays private.
 4. Each exclusion whose missingness may relate to returns (halts, delistings, gaps) states
-   its likely direction of bias, privately, and each version fixes a delisting-return rule.
+   its likely direction of bias, privately. The delisting-return rule is a method, not a
+   data value: each contract that uses the dataset states it publicly.
 5. A use-specific supplement is allowed (closing-print accuracy matters for
    market-on-close strategies, not for monthly ones). Re-qualify on a new snapshot, date
    range or schema. FINRA data stays on hold until FINRA's written consent.
@@ -241,7 +243,10 @@ end-to-end pass chance to about 6%, and shared market years let lucky picks "con
   several published predictors, each with its decay haircut; an IWM-hedged long book;
   a shrinkage estimate with a stated sceptical prior, reported beside the lower bound
   (never replacing it, never pooling retired trials).
-- Then the existing holdout check, then D7.
+- **Original ideas while D6 is not active** follow the same path: idea card and gates,
+  one pre-registered contract, one full-sample matched test, counted in the yearly limit;
+  no exploration (added on review; owner to confirm at merge).
+- Then the existing holdout check, only on your word, then D7.
 
 ### D5. The deciding benchmark and the usability rule
 
@@ -295,7 +300,9 @@ Only for ideas with no published evidence (the owner asked for original ideas):
   were ever withdrawn); slice route, t_C > ρ·t_E + 2.24·√(1 − ρ²) with ρ at least 0.2,
   or a flat z = 2.5 if no ρ can be justified. Same yearly cap of 4.
 
-**Conditions before the owner may switch D6 on** (all required):
+**Conditions before the owner may switch D6 on** (all required). None of D6's tools (the
+extract writer, ledger tool, fixed-schema runner, sandbox) may be built without the
+owner's word:
 1. **Operating-system data separation.** The raw licensed files move to a dedicated
    account (files mode 0600) that the agent account cannot read. An owner-run command
    (system-level, outside the repo) writes a read-only extract of only the exploration
@@ -303,9 +310,8 @@ Only for ideas with no published evidence (the owner asked for original ideas):
    confirmation. Research use of broker data keys moves to that account.
 2. **A no-network sandbox.** Exploration jobs run with no network access (for example
    `systemd-run -p PrivateNetwork=yes` or `unshare -n`) and see only the extract.
-3. **Sudo entries removed by the owner.** The agent account today has passwordless `sudo`
-   entries that can open a pager, a known route to a root shell. The owner removes them
-   (keeping only non-pager forms) and considers a zero sudo timestamp timeout.
+3. **Met on 2026-12-12:** the owner removed the agent account's pager-capable
+   passwordless `sudo` entries. The other conditions remain open.
 4. **The 1998–2004 limits above**, and the D3 qualification of that portion.
 5. **Ledger:** the tool refuses a run unless its specification hash is in a pushed commit,
    which needs the owner's standing permission to push those commits.
@@ -363,10 +369,14 @@ protection.
 **D9. The January 2–September 8, 2026 block.** Outcomes dated in it join D7's sample
 (lookbacks into 2025 are development data). Restricted to hypotheses whose card declares
 no 2026-derived inspiration, that trade only companies **outside the top 500 by
-63-session dollar volume at each rebalance** (the earnings trial's universe rule), and
-that do not involve SPY/QQQ timing or AAPL/AMZN/MSFT intraday behaviour. Read only by the claimed
-out-of-time runner. **Recorded as relaxing a deliberate code guard and the momentum
-contract's written reservation** (the consumed contract itself stays unchanged).
+63-session dollar volume at each rebalance, ranked among the domestic common stocks of
+the price file before any price floor** (the earnings trial's $10 floor does not carry
+over; any further filter is declared in the contract before registration; this wording
+was added on review), and that do not involve SPY/QQQ timing or AAPL/AMZN/MSFT intraday
+behaviour. Read only by the claimed out-of-time runner. **It relaxes a deliberate code
+guard and the momentum contract's written reservation** (the consumed contract stays
+unchanged), but only once that code change is approved; until then the guard refuses
+every 2026 row.
 
 ## 6. D10: broker API mechanics check
 
@@ -450,10 +460,10 @@ licensed data.
 
 ## Appendix A. Where the rule edits are
 
-The exact before/after text is in `docs/RESEARCH_PROCESS_AMENDMENT_20261212.md`, a draft
-that takes effect only when the owner approves it. In outline:
+The exact before/after text is in `docs/RESEARCH_PROCESS_AMENDMENT_20261212.md`, approved
+on 2026-12-12 and in force once merged. It also applies O1, O3 and O4. In outline:
 
-| Decision | Rule files touched by the draft |
+| Decision | Rule files touched by the amendment |
 | --- | --- |
 | D1–D5, D7, D9–D11 | one new `research_process` object in `config/research_reset.json`; `allowed_work` gains `out_of_time_check` and `broker_api_mechanics_check`; one `AGENTS.md` section 8 paragraph; one `docs/RESEARCH_RESET.md` paragraph; new `docs/research/` card template, calibration ledger and qualification register |
 | D6 | recorded as `approved_in_principle_not_active`; `unregistered_search` stays in `paused_work`; no other change until a separate decision |
@@ -461,7 +471,7 @@ that takes effect only when the owner approves it. In outline:
 
 Later code work, each with its own approval and tests: matched-benchmark builder (D5),
 out-of-time runner and downloader change (D7), a narrow `HOLDOUT_YEAR_START` exception
-for that runner only (D9), the mechanics tool (D10). `enabled` stays `true`.
+for that runner only (D9), the mechanics tool (D10), every D6 tool. `enabled` stays `true`.
 
 ## Appendix B. Arithmetic (assumptions only, no data)
 
