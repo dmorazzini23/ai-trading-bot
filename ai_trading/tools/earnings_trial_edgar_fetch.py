@@ -160,6 +160,7 @@ class RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: Any,
                          newurl: str) -> urllib.request.Request | None:
+        del fp, newurl  # the handler's signature is fixed by urllib; neither is needed to refuse
         raise FetchRefused(f"SEC redirected {req.full_url} ({code}); redirects are refused")
 
 
