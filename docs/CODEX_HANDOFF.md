@@ -1,6 +1,55 @@
 # Current handoff
 
-## December 7: earnings trial withdrawn unspent and registered again with deadline-bounded dating (start here)
+## December 12: overnight persistence closed untested; dividend-month draft not registered (start here)
+
+- **Overnight-return persistence: closed, not registered.** Recorded as "not
+  testable at auction prices with this source" on the owner's word of
+  2026-12-11 ("stop now"), taken in anticipation of the stop rule; the stop
+  rule itself did not fire. Nothing was registered or claimed, no trial
+  budget is consumed, the reserved holdout was never read and no return was
+  computed. Record: `docs/drafts/OVERNIGHT_PERSISTENCE_*` (revision 28,
+  contract status "closed … not registerable").
+  - Why: two pre-registration samples of the broker's historical auction
+    prints and one diagnostic (outcome tables fixed in advance) left one
+    mark the pre-fixed rules do not allow to be repaired: unexplained plain
+    opening and closing prints in rows dated Saturday 2024-07-20.
+  - Broker calls used: 2,060 of 6,000 sample calls and 63 of 100 test
+    calls. None further for this hypothesis.
+  - The acquisition tool (`ai_trading/tools/overnight_persistence_*.py`)
+    is not on `main`. It stays on the local branch
+    `claude/overnight-persistence-draft`, pinned to revision 26; two of its
+    contract tests fail there against the closed contract, as intended.
+  - A version using consolidated open and close prices would be a
+    different hypothesis needing its own pre-registration.
+- **Dividend-month premium: drafted, reviewed, not registered.** Draft on
+  the local branch `claude/dividend-month-draft` (`ad9ca1319`, documents
+  only, not pushed). The independent design review advised against
+  registering it as written (five blocking findings; estimated chance of
+  passing well under the scoping estimate). The owner has not yet decided
+  whether to drop it or fix and continue. No price file was opened and no
+  return was computed for it.
+- **Research data tools (pull requests open, awaiting the owner's merge):**
+  the earnings calendar from SEC 8-K Item 2.02 filings
+  (`ai_trading/tools/earnings_calendar.py`) and the SEC fundamentals store
+  from the Financial Statement Data Sets
+  (`ai_trading/tools/sec_fundamentals.py`). Their data lives outside the
+  repo under `/home/aiuser/research-inputs/`. The calendar pull request
+  also fixes the dead-code scan finding in
+  `ai_trading/tools/earnings_trial_edgar_fetch.py` that fails `CI / ci` on
+  any branch cut from `main` before it merges.
+- **In progress:** a mapping from SEC company numbers to price-file
+  securities (branch `claude/cik-security-map`, on top of the fundamentals
+  branch).
+- **On hold:** FINRA short-interest and Reg SHO data, until FINRA answers
+  the owner's permission request of 2026-12-10. No FINRA download before
+  that.
+- **Running bot:** unchanged on `53758590f`, paper account,
+  `paper_rule_sampling`; none of the above touched it.
+- **Still forbidden** (unchanged): scoring the September 9-December 8
+  holdout, reusing consumed budgets, unregistered searches, scheduled
+  training, any change to the real-money gate.
+
+## December 7: earnings trial withdrawn unspent and registered again with deadline-bounded dating
 
 - **Withdrawn** on the owner's word of 2026-12-07 ("Yes, do it"):
   `earnings_announcement_trial_20261206`, before any claim (trials 0, no
