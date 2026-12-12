@@ -1,6 +1,6 @@
 # Current handoff
 
-## December 12: overnight persistence closed untested; dividend-month draft not registered (start here)
+## December 12: overnight persistence closed untested; dividend-month draft dropped before registration (start here)
 
 - **Overnight-return persistence: closed, not registered.** Recorded as "not
   testable at auction prices with this source" on the owner's word of
@@ -21,13 +21,15 @@
     contract tests fail there against the closed contract, as intended.
   - A version using consolidated open and close prices would be a
     different hypothesis needing its own pre-registration.
-- **Dividend-month premium: drafted, reviewed, not registered.** Draft on
-  the local branch `claude/dividend-month-draft` (`ad9ca1319`, documents
-  only, not pushed). The independent design review advised against
-  registering it as written (five blocking findings; estimated chance of
-  passing well under the scoping estimate). The owner has not yet decided
-  whether to drop it or fix and continue. No price file was opened and no
-  return was computed for it.
+- **Dividend-month premium: drafted, reviewed, dropped before
+  registration.** Draft on the local branch `claude/dividend-month-draft`
+  (documents only, not pushed). The independent design review advised against
+  registering it as written (five blocking findings). A second revision
+  fixed them (`7b6aee7a8`), and the honest estimate of its chance of
+  passing fell further. The owner dropped it on 2026-12-12 ("we can drop
+  it"), before registration: no budget is consumed, no price file was
+  opened and no return was computed for it. The draft stays on its local
+  branch as a record.
 - **Research data tools (pull requests open, awaiting the owner's merge):**
   the earnings calendar from SEC 8-K Item 2.02 filings
   (`ai_trading/tools/earnings_calendar.py`) and the SEC fundamentals store
