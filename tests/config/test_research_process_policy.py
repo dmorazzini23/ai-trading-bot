@@ -123,3 +123,30 @@ def test_gates_limits_and_exploration_survive_the_long_short_amendment() -> None
     assert process["confirmation"]["max_confirmation_tests_per_calendar_year"] == 4
     assert process["exploration"]["status"] == "approved_in_principle_not_active"
     assert "unregistered_search" in _policy()["paused_work"]
+
+
+def test_exploration_tools_built_do_not_activate_the_lane() -> None:
+    exploration = _policy()["research_process"]["exploration"]
+    assert exploration["status"] == "approved_in_principle_not_active"
+    assert exploration["activation"] == "separate owner decision after every condition is met"
+    assert exploration["activation_conditions_open"] == [
+        "raw licensed files owned by a dedicated account the agent account cannot read; "
+        "extracts written only by owner-run commands",
+        "exploration jobs run in a no-network sandbox that sees only the extract",
+        "1998-2004 route limits in force and a private qualification of that portion done",
+        "ledger tool refuses unpushed specification hashes; owner's standing permission to push those commits",
+        "command-log audit before each confirmation covers raw-data reads and data-API or web price fetches",
+    ]
+    assert [item["condition"] for item in exploration["activation_conditions_met"]] == [
+        "the owner removed the agent account's pager-capable passwordless sudo entries"
+    ]
+    built = exploration["tools_built"]
+    assert [item["tool"] for item in built] == ["sandbox wrapper", "audit reader"]
+    for item in built:
+        assert item["owner_word"] == "2026-12-13"
+        assert item["for_condition"] in exploration["activation_conditions_open"]
+        assert (REPO_ROOT / item["module"]).is_file()
+    wording = exploration["tools_need_owner_word"]
+    for missing in ("extract writer", "ledger tool", "fixed-schema runner", "qualification script"):
+        assert missing in wording
+    assert exploration["looks_per_quarter"] == 20

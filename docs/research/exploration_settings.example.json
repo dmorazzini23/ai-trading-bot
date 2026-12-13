@@ -1,0 +1,12 @@
+{
+  "schema_version": 2,
+  "extracts_root": "/synthetic/research-data/extracts",
+  "jobs_root": "/synthetic/exploration/jobs",
+  "raw_data_root": "/synthetic/research-data/raw",
+  "licensed_data_dirs": ["/synthetic/home/agent/licensed-data"],
+  "agent_config_dir": "/synthetic/home/agent/.config",
+  "agent_home": "/synthetic/home/agent",
+  "agent_uid": 4321,
+  "agent_account_name": "agent",
+  "trusted_admin_uids": [2000]
+}
