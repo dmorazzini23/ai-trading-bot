@@ -29,7 +29,7 @@ window/compaction limits are not enabled as unverified cost-saving measures.
 
 ## Working defaults
 
-- Start with `docs/CODEX_HANDOFF.md`. Read exact referenced artifacts only when
+- Start with `docs/HANDOFF.md`. Read exact referenced artifacts only when
   needed; do not reload the full conversation or historical report directories.
 - Use `max_output_tokens: 1500` for routine calls. For JSON, extract requested
   fields in one Python command. For logs, save full output and return counts or
