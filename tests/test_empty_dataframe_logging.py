@@ -21,7 +21,8 @@ def test_parse_local_positions_logs_info_on_empty(caplog, tmp_path, monkeypatch)
     trade_log = tmp_path / "trades.csv"
     _write_empty_csv(trade_log, ["symbol", "qty", "side", "exit_time"])
     monkeypatch.setattr(bot_engine, "TRADE_LOG_FILE", str(trade_log))
-    monkeypatch.setattr(bot_engine, "_EMPTY_TRADE_LOG_INFO_EMITTED", False, raising=False)
+    monkeypatch.setattr(bot_engine, "_PARSE_LOCAL_POSITIONS_EMPTY_EMITTED", False)
+    monkeypatch.setattr(bot_engine, "_PARSE_LOCAL_POSITIONS_MISSING_EMITTED", False)
 
     with caplog.at_level(logging.INFO):
         bot_engine._parse_local_positions()
@@ -42,7 +43,8 @@ def test_parse_local_positions_warns_when_missing(caplog, tmp_path, monkeypatch)
     trade_log = tmp_path / "trades.csv"
     # Intentionally do not create the file
     monkeypatch.setattr(bot_engine, "TRADE_LOG_FILE", str(trade_log))
-    monkeypatch.setattr(bot_engine, "_EMPTY_TRADE_LOG_INFO_EMITTED", False, raising=False)
+    monkeypatch.setattr(bot_engine, "_PARSE_LOCAL_POSITIONS_EMPTY_EMITTED", False)
+    monkeypatch.setattr(bot_engine, "_PARSE_LOCAL_POSITIONS_MISSING_EMITTED", False)
 
     with caplog.at_level(logging.WARNING):
         bot_engine._parse_local_positions()
