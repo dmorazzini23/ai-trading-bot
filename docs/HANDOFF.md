@@ -1,6 +1,6 @@
 # Current handoff
 
-## December 13: research process amendment in force; data tools merged (start here)
+## December 13: research process amendment in force; eleven idea cards failed Gate 1 (start here)
 
 - **Research process amendment: in force.** Approved by the owner on
   2026-12-12 and merged on 2026-12-13. Authority:
@@ -20,8 +20,45 @@
   - The real-money gate wording is unchanged.
   - Owner checkpoint 2027-06-30 (nothing automatic); review 2027-12-31 or
     after six tests, whichever comes first.
-- **Next action:** write idea cards and take them through the gates. None
-  is written yet; no hypothesis is registered or in progress.
+- **Long-short rule: in force** (owner's approval and merge, 2026-12-13).
+  `docs/RESEARCH_PROCESS_AMENDMENT_20261213.md`: the usability rule may
+  score a dollar-neutral long-short book when it is declared on the card and
+  in the contract before registration; the long book minus IWM stays the
+  default. Short leg: liquid, plausibly borrowable names only, with a borrow
+  fee floor and margin financing in the pessimistic costs. Card item 10 now
+  says how the figures are computed; the lower of central and pessimistic
+  governs. Gates, thresholds and prohibitions are unchanged.
+- **Idea cards: eleven written, all failed Gate 1.** Cards
+  `docs/research/cards/IC-20261213-01` to `-11`, each scored by its author
+  and by an independent blind reviewer; rows in
+  `docs/research/CALIBRATION_LEDGER.md`. Governing figures run from 0.006
+  to 0.015 against a Gate 1 threshold of 0.10. No data was opened for any
+  card or review. Nothing is registered, drafted or in progress, and no
+  trial budget is used.
+  - First slate (01-06): long-book ideas, four published and two original.
+  - Second slate (07-11): declared long-short books in liquid names.
+  - Common cause given by both reviewers: after decay, pessimistic trading
+    costs and (for long-short) the borrow floor, the net effect at the
+    pessimistic inputs is at or below zero.
+  - The second reviewer's analysis of which inputs bind, and which are
+    arguably mis-set, is in the owner's private notes, not in the repo. Any
+    change to a gate input is the owner's decision.
+- **Next action:** the owner decides what follows the two failed slates.
+  Do not write a third slate, change a gate input or start a build without
+  the owner's word.
+- **Exploration track: still not active.** System-side preparation was done
+  by the owner on 2026-12-13: a dedicated data account and extract folders
+  exist, the agent account has service control only, and a root-owned audit
+  log is running. Still open: moving the raw licensed files to the
+  dedicated account (waits for the extract writer), the sandbox, the
+  qualification of the 1998-2004 portion, the ledger tool and the standing
+  push permission. No tool is built; each build needs the owner's word.
+  Note for the sandbox: `bwrap` works here without root, while
+  `systemd-run --user` with `PrivateNetwork` silently keeps the network.
+- **Vendor corporate-actions table:** a one-row access test passed on
+  2026-12-13; nothing was saved. A download needs the owner's word.
+- **This file** was `docs/CODEX_HANDOFF.md` until 2026-12-13; archived
+  documents keep the old name.
 - **Research data tools: on `main`.** The earnings calendar
   (`ai_trading/tools/earnings_calendar.py`), the SEC fundamentals store
   (`ai_trading/tools/sec_fundamentals.py`) and the mapping from SEC company
