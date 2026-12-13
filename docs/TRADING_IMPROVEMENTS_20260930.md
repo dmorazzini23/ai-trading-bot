@@ -246,7 +246,7 @@ strict type checks and tracked Python compilation. The PostgreSQL test skipped
 in the general suite passed against the isolated real server separately; the
 other skip is an existing regime fixture without a regime column.
 Focused and standard validation results, runtime checks and
-release status are recorded in `CODEX_HANDOFF.md`. Exact-tip CI passed with
+release status are recorded in `HANDOFF.md`. Exact-tip CI passed with
 **7,305 tests passed, five skipped and 80.20% coverage**. The owner restarted
 the paper service at 07:30 Pacific October 1 on tested release `d20388f88`;
 both automatic startup identity checks passed and the process has zero automatic
