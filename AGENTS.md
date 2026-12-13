@@ -41,7 +41,7 @@ This document is the authoritative playbook for Codex-style editing in this repo
   blockers, and the next action. Follow the validation requirements below.
 - Codex efficiency defaults and task restart guidance are documented in
   `docs/CODEX_EFFICIENCY.md`.
-- Start continuations with `docs/CODEX_HANDOFF.md`; verify only facts needed for
+- Start continuations with `docs/HANDOFF.md`; verify only facts needed for
   the current task. Update that short handoff at meaningful milestones.
 - Default tool output to 1,500 tokens; extract JSON fields or bounded log excerpts.
   Save full output to artifacts. Increase the limit only for a specific need.

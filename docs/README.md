@@ -18,7 +18,7 @@ section 3.
 
 ## Working on the code
 - [DEVELOPMENT.md](DEVELOPMENT.md): development environment setup.
-- [CODEX_HANDOFF.md](CODEX_HANDOFF.md): current handoff, read first when continuing work.
+- [HANDOFF.md](HANDOFF.md): current handoff, read first when continuing work.
 - [CODEX_EFFICIENCY.md](CODEX_EFFICIENCY.md), [CODEX_MARKETPLACE_GUARDRAILS.md](CODEX_MARKETPLACE_GUARDRAILS.md), [CODEX_MCP_AND_SKILLS_SETUP.md](CODEX_MCP_AND_SKILLS_SETUP.md): agent working rules and tooling.
 - [SUPPORTED_TRADING_PATH.md](SUPPORTED_TRADING_PATH.md): the supported trading path.
 - [LEGACY_INVENTORY.md](LEGACY_INVENTORY.md): retained legacy surfaces.
