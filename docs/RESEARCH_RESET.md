@@ -48,7 +48,10 @@ Gate 2 before a contract is drafted. Published ideas get one full-sample test
 against characteristic-matched stocks; while the exploration track is not
 active, an original idea follows the same path. Cash and SPY are reported
 only; a hedged-book rule fixed in the contract decides whether a pass is worth
-trading. A passing idea gets its holdout check only on the owner's word, then
+trading: long book minus IWM by default, or, since the
+[amendment of December 13, 2026](RESEARCH_PROCESS_AMENDMENT_20261213.md), a
+dollar-neutral long-short book declared on the card and in the contract before
+registration, with the same thresholds. A passing idea gets its holdout check only on the owner's word, then
 one more check on data after December 8, 2026, at a date fixed in its
 contract. The exploration track is approved in principle but not active, so
 unregistered searches stay forbidden. No scheduled research step is added.

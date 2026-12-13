@@ -120,6 +120,13 @@
     "record": "docs/RESEARCH_PROCESS_AMENDMENT_20261212.md",
     "proposal": "docs/RESEARCH_PROCESS_PROPOSAL_20261212.md",
     "owner_decision_date": "2026-12-12",
+    "amendments": [
+      {
+        "date": "2026-12-13",
+        "record": "docs/RESEARCH_PROCESS_AMENDMENT_20261213.md",
+        "scope": "usability rule may score a declared dollar-neutral long-short book; idea card item 10 clarified; default book, thresholds, gates and every prohibition unchanged; no card is re-scored"
+      }
+    ],
     "decisions": {
       "approved": [
         "D1",
@@ -208,7 +215,8 @@
         "pooled_event_study_with_matched_controls",
         "one_combined_score",
         "iwm_hedged_long_book",
-        "shrinkage_reported_beside_lower_bound"
+        "shrinkage_reported_beside_lower_bound",
+        "declared_long_short_book"
       ],
       "after_pass": [
         "existing_holdout_check_on_owner_word",
@@ -229,7 +237,39 @@
         "one_sided_lower_bound_quantile": 0.1,
         "lower_bound_must_exceed": 0.0,
         "owner_may_decline_a_pass": true,
-        "owner_may_not_trade_a_fail": true
+        "owner_may_not_trade_a_fail": true,
+        "default_book": "long_minus_iwm",
+        "long_short_alternative": {
+          "added": "2026-12-13",
+          "record": "docs/RESEARCH_PROCESS_AMENDMENT_20261213.md",
+          "requires_declaration_on": [
+            "idea_card",
+            "contract_before_registration"
+          ],
+          "book": "long leg minus short leg, dollar-neutral at each rebalance, returns per unit of long-leg notional",
+          "residual_iwm_hedge": "none unless declared before registration; a declared hedge uses beta 1 or beta estimated on 1998-2004 data only, with IWM borrow and financing costed; without a declared hedge, the mean and lower bound are computed both raw and minus beta-hat x IWM (full-sample slope, reported); the lower of each governs",
+          "deciding_test": "the one full-sample characteristic-matched test at deciding_lower_quantile; each leg is matched inside its own eligible universe; statistic = long-leg excess minus short-leg excess over matched stocks, per unit of long-leg notional, net of both legs' per-side costs and the borrow fee at the contract's stress tier",
+          "short_leg_eligibility": "at each rebalance, from data before the rebalance session: a domestic common stock inside the top 1,000 by 63-session average dollar volume, ranked among the domestic common stocks of the price file before any price floor; prior close at least $5; at least 252 sessions of price history; not in the long leg",
+          "d9_pre_holdout_block": "a long-short hypothesis uses the 2026 block only if its registered rules keep both legs outside the top 500 at every rebalance; otherwise its out-of-time check uses outcomes after 2026-12-08 only",
+          "maintenance_margin_check": "the contract's sizing checks the broker's published maintenance requirement for both legs (short at $5 or more: greater of $5 a share or 30%; under $5: 100%)",
+          "delisting_return_rule": "pessimistic for each side separately; an assumed negative delisting return is never credited as a gain to the short leg",
+          "pessimistic_costs": {
+            "trading": "card's pessimistic per-side cost for each leg's own segment, on both legs",
+            "borrow_fee_floor_per_year_of_short_notional": 0.01,
+            "short_proceeds_rebate": "none credited",
+            "margin_financing": "interest on any overnight debit the contract's sizing implies, at no less than the broker's published standard margin rate on the card's date; the contract states equity per unit of long-leg notional, at least 1.0",
+            "sources": "public, cited on the card, labelled read, summary or memory"
+          },
+          "thresholds": "same as the default book",
+          "reported_not_deciding": [
+            "each leg's result separately",
+            "the borrow fee at which the book's mean net falls to 2% a year"
+          ],
+          "card_must_state": [
+            "historical borrow availability is unobservable in the data on hand",
+            "shortability must be confirmed on the paper account before any use"
+          ]
+        }
       }
     },
     "exploration": {
