@@ -58,12 +58,21 @@ before acting. This entry changes no policy or approval.
 - **Exploration track: still not active.** System-side preparation was done
   by the owner on 2026-12-13: a dedicated data account and extract folders
   exist, the agent account has service control only, and a root-owned audit
-  log is running. Still open: moving the raw licensed files to the
-  dedicated account (waits for the extract writer), the sandbox, the
-  qualification of the 1998-2004 portion, the ledger tool and the standing
-  push permission. No tool is built; each build needs the owner's word.
-  Note for the sandbox: `bwrap` works here without root, while
-  `systemd-run --user` with `PrivateNetwork` silently keeps the network.
+  log is running. On the owner's word of 2026-12-13 two tools now exist,
+  unused while the lane is not active: the `bwrap` sandbox wrapper
+  (`ai_trading/tools/exploration_sandbox.py`) and the audit reader
+  (`ai_trading/tools/exploration_audit.py`), described in
+  `docs/research/EXPLORATION_SANDBOX_AND_AUDIT.md`. Both read every local
+  path from one root-owned settings file outside Git
+  (`ai_trading/tools/exploration_settings.py`); it is not installed yet, so
+  both tools refuse until the owner installs it. No activation condition
+  moved to met. Still open: moving the raw licensed files to the dedicated
+  account (waits for the extract writer), running jobs in the sandbox,
+  the audit before each confirmation, the qualification of the 1998-2004
+  portion, the ledger tool and the standing push permission. The extract
+  writer, ledger tool, fixed-schema runner and qualification script are not
+  built; each needs the owner's word. `systemd-run --user` with
+  `PrivateNetwork` silently keeps the network here and must never be used.
 - **Vendor corporate-actions table:** a one-row access test passed on
   2026-12-13; nothing was saved. A download needs the owner's word.
 - **This file** was `docs/CODEX_HANDOFF.md` until 2026-12-13; archived

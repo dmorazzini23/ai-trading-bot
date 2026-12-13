@@ -54,7 +54,10 @@ dollar-neutral long-short book declared on the card and in the contract before
 registration, with the same thresholds. A passing idea gets its holdout check only on the owner's word, then
 one more check on data after December 8, 2026, at a date fixed in its
 contract. The exploration track is approved in principle but not active, so
-unregistered searches stay forbidden. No scheduled research step is added.
+unregistered searches stay forbidden. A sandbox wrapper and an audit reader
+for two of its conditions were built on the owner's word of December 13, 2026
+([description](research/EXPLORATION_SANDBOX_AND_AUDIT.md)); they activate
+nothing. No scheduled research step is added.
 Stock-level research is reviewed on December 31, 2027 or after six
 confirmation tests. The holdout, consumed budgets, the training block and the
 real-money gate are unchanged. The research tools refuse every 2026 row for

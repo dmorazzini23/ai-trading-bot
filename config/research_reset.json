@@ -289,7 +289,21 @@
         "ledger tool refuses unpushed specification hashes; owner's standing permission to push those commits",
         "command-log audit before each confirmation covers raw-data reads and data-API or web price fetches"
       ],
-      "tools_need_owner_word": "the extract writer, ledger tool, fixed-schema runner and sandbox are not built; building any of them needs the owner's word",
+      "tools_need_owner_word": "the sandbox wrapper and the audit reader were built on the owner's word of 2026-12-13 and are not in use while the lane is not active; the extract writer, ledger tool, fixed-schema runner and qualification script are not built; building any of them needs the owner's word",
+      "tools_built": [
+        {
+          "tool": "sandbox wrapper",
+          "module": "ai_trading/tools/exploration_sandbox.py",
+          "owner_word": "2026-12-13",
+          "for_condition": "exploration jobs run in a no-network sandbox that sees only the extract"
+        },
+        {
+          "tool": "audit reader",
+          "module": "ai_trading/tools/exploration_audit.py",
+          "owner_word": "2026-12-13",
+          "for_condition": "command-log audit before each confirmation covers raw-data reads and data-API or web price fetches"
+        }
+      ],
       "routes": {
         "era_1998_2004": {
           "exploration_outcomes_end": "2004-12-31",
