@@ -1,6 +1,58 @@
 # Current handoff
 
-## December 12: overnight persistence closed untested; dividend-month draft dropped before registration (start here)
+## December 13: research process amendment in force; data tools merged (start here)
+
+- **Research process amendment: in force.** Approved by the owner on
+  2026-12-12 and merged on 2026-12-13. Authority:
+  `docs/RESEARCH_PROCESS_AMENDMENT_20261212.md` (reasoning in
+  `docs/RESEARCH_PROCESS_PROPOSAL_20261212.md`), with the machine-readable
+  record in `config/research_reset.json` under `research_process` and the
+  summary in `AGENTS.md` section 8. Pinned by
+  `tests/config/test_research_process_policy.py`.
+  - Every idea starts as an idea card (`docs/research/IDEA_CARD_TEMPLATE.md`)
+    and must clear the chance-of-passing gate before a contract is drafted.
+  - One full-sample test per idea, at most four confirmation tests a year;
+    published and original ideas follow the same path.
+  - The exploration lane is approved in principle but **not active**; its
+    conditions are listed in the amendment and activation needs a separate
+    owner decision.
+  - Portfolio manager mode stays allowed (owner decision of 2026-12-12).
+  - The real-money gate wording is unchanged.
+  - Owner checkpoint 2027-06-30 (nothing automatic); review 2027-12-31 or
+    after six tests, whichever comes first.
+- **Next action:** write idea cards and take them through the gates. None
+  is written yet; no hypothesis is registered or in progress.
+- **Research data tools: on `main`.** The earnings calendar
+  (`ai_trading/tools/earnings_calendar.py`), the SEC fundamentals store
+  (`ai_trading/tools/sec_fundamentals.py`) and the mapping from SEC company
+  numbers to price-file securities (`ai_trading/tools/cik_security_map.py`).
+  Their data lives outside the repo under `/home/aiuser/research-inputs/`.
+  This supersedes the "pull requests open" and "in progress" lines in the
+  December 12 section below.
+- **Branch protection on `main`:** the required checks are now named `ci`,
+  `Analyze (python)` and `actionlint`. The earlier names never matched a
+  real check, so every merge had needed an administrator override. A pull
+  request must now pass all three and be up to date with `main`; expect one
+  fresh test run per merge when several are queued.
+- **Test fix:** `tests/test_empty_dataframe_logging.py` reset the wrong
+  module flags and failed depending on test order; it now resets the two
+  flags `_parse_local_positions` actually uses.
+- **Service access:** read the service journal and `systemctl show` without
+  `sudo`; `sudo` is for service control only (see `AGENTS.md` section 7).
+- **Housekeeping:** merged branches and their worktrees are removed. Kept
+  as local-only records: `claude/dividend-month-draft`,
+  `claude/overnight-persistence-draft`, `claude/insider-first-reaction-draft`,
+  `claude/post-earnings-drift-draft`, `claude/portfolio-manager-mode`. The
+  `research-candidates` worktree must stay.
+- **On hold:** FINRA data, unchanged (see below).
+- **Running bot:** unchanged on `53758590f`, paper account,
+  `paper_rule_sampling`. Nothing merged on December 12-13 changes it and no
+  redeploy is needed.
+- **Still forbidden** (unchanged): scoring the September 9-December 8
+  holdout, reusing consumed budgets, unregistered searches, scheduled
+  training, any change to the real-money gate.
+
+## December 12: overnight persistence closed untested; dividend-month draft dropped before registration
 
 - **Overnight-return persistence: closed, not registered.** Recorded as "not
   testable at auction prices with this source" on the owner's word of
