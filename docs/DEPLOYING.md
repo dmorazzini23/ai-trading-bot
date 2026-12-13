@@ -89,7 +89,7 @@ broker was closed,
 ACTIVE and flat before restart; post-start broker freshness and OMS
 consistency passed at 19:40 Pacific, with zero positions/active orders and
 automatic restarts. The service has been redeployed since; the currently
-deployed commit is recorded in [CODEX_HANDOFF.md](CODEX_HANDOFF.md).
+deployed commit is recorded in [HANDOFF.md](HANDOFF.md).
 For each subsequent candidate, review a
 passing report with CI, broker exposure and rollback evidence before updating
 the release specification or restarting. Do not restart during market hours.
