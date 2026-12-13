@@ -1,6 +1,6 @@
 # AGENTS: Operating Contract & Playbook
 
-**Last updated:** 2026-12-12
+**Last updated:** 2026-12-13
 **Runtime targets:** Ubuntu 24.04 • Python 3.12.3 • zoneinfo-only • API on :9001 • health on shared `:9001` or standalone `HEALTHCHECK_PORT` (default :8081)
 
 This document is the authoritative playbook for Codex-style editing in this repository. If reality drifts, update this file immediately.
@@ -169,9 +169,10 @@ Use these stable strings to anchor surgical edits:
   `./venv/bin/python`, `./venv/bin/pytest`, `./venv/bin/ruff`, and
   `./venv/bin/mypy`. `sudo` is acceptable for system-level service control that
   does not write into the checkout, such as
-  `sudo systemctl restart ai-trading.service`,
-  `sudo systemctl status ai-trading.service`, and
-  `sudo journalctl -u ai-trading.service`.
+  `sudo systemctl restart ai-trading.service` and
+  `sudo systemctl status ai-trading.service --no-pager`. Read the service
+  journal without `sudo` (`journalctl -u ai-trading.service --no-pager`);
+  `aiuser` can read it directly, and `sudo journalctl` is not permitted.
 - Health endpoints must degrade gracefully (never raise uncaught exceptions); log structured diagnostics.
 - Keep health response construction and route registration on the shared canonical path; entrypoints may adapt payload context but must not fork health semantics.
 - Respect fail-fast configuration: missing required env vars should raise immediately with actionable errors.
