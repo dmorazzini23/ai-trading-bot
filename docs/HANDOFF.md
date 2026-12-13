@@ -1,6 +1,15 @@
 # Current handoff
 
-## December 13: research process amendment in force; eleven idea cards failed Gate 1 (start here)
+## December 13, 2026 · Codex takeover
+
+Read `docs/TRANSITION_HANDOFF_20261215.md` and the local startup guide.
+The private archive is synchronized. Stage 1 is a separate local candidate
+at `75f700b99`. Targeted validation passed 499 tests. The exploration lane
+remains inactive, settings have not been installed, and the Gate 1 and
+timeline proposals remain unadopted. Reconcile branch and deployment status
+before acting. This entry changes no policy or approval.
+
+## December 13: research process amendment in force; eleven idea cards failed Gate 1
 
 - **Research process amendment: in force.** Approved by the owner on
   2026-12-12 and merged on 2026-12-13. Authority:
