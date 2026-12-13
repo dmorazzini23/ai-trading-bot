@@ -40,7 +40,28 @@ no longer reports `required_model_stale`. The policy file stays
 `enabled: true`; this note does not amend any registered contract or review,
 and the legacy startup model load is removed in a later step.
 
-Discretionary features, new models, and unregistered parameter searches are paused.
+**Research process (amendment of December 12, 2026).** The
+[research-process amendment](RESEARCH_PROCESS_AMENDMENT_20261212.md) sets how
+ideas are created and tested; its terms are the `research_process` object in
+`config/research_reset.json`. Each idea starts as a one-page card and needs
+Gate 2 before a contract is drafted. Published ideas get one full-sample test
+against characteristic-matched stocks; while the exploration track is not
+active, an original idea follows the same path. Cash and SPY are reported
+only; a hedged-book rule fixed in the contract decides whether a pass is worth
+trading. A passing idea gets its holdout check only on the owner's word, then
+one more check on data after December 8, 2026, at a date fixed in its
+contract. The exploration track is approved in principle but not active, so
+unregistered searches stay forbidden. No scheduled research step is added.
+Stock-level research is reviewed on December 31, 2027 or after six
+confirmation tests. The holdout, consumed budgets, the training block and the
+real-money gate are unchanged. The research tools refuse every 2026 row for
+development (`HOLDOUT_YEAR_START`, since October 18, 2026), which is stricter
+than the policy's holdout. The out-of-time runner under D9 may be excepted
+only once that code change is approved; until then the guard refuses every
+2026 row.
+
+Unregistered parameter searches are paused. New models and discretionary
+features need a pre-registered contract (November 14 review).
 Correctness fixes and work that resolves a named evidence blocker remain in scope.
 The September 30 [five-item follow-through](TRADING_IMPROVEMENTS_20260930.md)
 records the decision to retire the consumed fixed logistic replacement trial:
