@@ -11,6 +11,7 @@ import io
 import ipaddress
 import json
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1082,15 +1083,26 @@ def test_run_by_uid_defaults_to_the_real_uid_and_the_cli_has_no_option(tmp_path:
         audit.main(["--input", "-", "--output", str(tmp_path / "s.json"), "--run-by-uid", "0", *_cli(tmp_path)])
 
 
-def test_cli_run_by_the_agent_account_exits_one(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("loginuid", "agent_login"),
+    [(_TEST_ACCOUNT_UID, True), (_TEST_ACCOUNT_UID + 1, False), (None, False)],
+    ids=["agent-login", "other-login", "unknown-login"],
+)
+def test_cli_run_by_the_agent_account_exits_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loginuid: int | None, agent_login: bool
+) -> None:
+    # CI can run as the agent without an agent login session. Vary only the login UID.
+    identity = replace(audit.observe_identity(), loginuid=loginuid)
+    monkeypatch.setattr(audit, "observe_identity", lambda: identity)
     source = tmp_path / "window.log"
     source.write_text("\n".join(base_lines()) + "\n", encoding="utf-8")
     report = tmp_path / "summary.json"
     code = audit.main(["--input", str(source), "--output", str(report), *_cli(tmp_path)])
     summary = json.loads(report.read_text(encoding="utf-8"))
-    if True:  # the CLI settings make the running account the agent
-        assert code == 1 and "run_by_agent_account" in summary["indeterminate_reasons"]
-        assert "run_from_agent_login_session" in summary["indeterminate_reasons"]
+    assert code == 1
+    assert summary["may_proceed"] is False
+    assert "run_by_agent_account" in summary["indeterminate_reasons"]
+    assert ("run_from_agent_login_session" in summary["indeterminate_reasons"]) is agent_login
 
 
 @pytest.mark.parametrize(
