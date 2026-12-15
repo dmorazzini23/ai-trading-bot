@@ -390,6 +390,8 @@ symbol_slip_sorted = sorted(fill_symbol_slip_sum.items(), key=lambda row: row[1]
 
 breakdown = {
     "date": REPORT_DATE,
+    "session_accounting": trade.get("session_accounting", {}).get(REPORT_DATE),
+    "daily_trade_stats_basis": "historical_cost_model",
     "daily_trade_stats": trade_day,
     "daily_expectancy": expectancy_day,
     "daily_gate_stats": gate_day,
