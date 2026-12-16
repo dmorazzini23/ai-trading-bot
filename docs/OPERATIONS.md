@@ -2,6 +2,32 @@
 
 Target OS: **Ubuntu 24.04**.
 
+### Paper session accounting
+
+Read `trade_history.session_accounting` in the performance report for paper
+session cash. Each date uses the exchange calendar and requires successful
+broker position reads showing the same account flat within 15 minutes before
+the open and after the close. Historical snapshots without
+`positions_read_verified` cannot establish those boundaries. The report
+checks unique execution IDs, timestamps, prices and exact quantities across
+the fill log and trade history. Both files come from the same execution
+writer, so agreement alone cannot establish completeness at the broker.
+
+Gross P&L uses execution prices. Slippage is already reflected in them.
+Net P&L stays unavailable unless every fill carries a documented USD broker
+fee. The offline broker fee allocation and research gates are unchanged.
+Check `session_accounting_skipped` for missing evidence or overnight positions.
+The rolling cost model in `daily_trade_stats` and `operational_daily_trade_stats`
+still feeds existing controls and can contain unmatched inventory from
+earlier sessions. Use the session cash figure for a daily recap.
+
+The recap checks the local ledgers again before sending. When an opening
+observation is valid and a closing observation is pending, the normal
+connector can retry until 15 minutes after the exchange close. A forced
+send bypasses that wait. Unconfirmed figures are marked as estimates.
+Missing fills leave the headline unavailable. The recap's historical
+`net_pnl` field holds the pre-fee fill estimate for existing consumers.
+
 ### Service Management
 
 ```bash

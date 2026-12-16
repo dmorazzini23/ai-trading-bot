@@ -1,5 +1,19 @@
 # Current handoff
 
+## December 15, 2026 · Paper accounting candidate
+
+Isolated worktree only. No deployment, historical rewrite or policy change.
+The paper session report, broker read evidence, refresh breakdown and Slack
+recap now distinguish before-fee execution cash from rolling cost estimates.
+See `docs/OPERATIONS.md` under Paper session accounting. Earlier snapshots
+cannot prove a successful position read. The control metrics remain unchanged.
+
+Independent static review and follow-up checks completed. Targeted
+`bash scripts/agent_validate_changed.sh --skip-runtime-smoke` in isolation
+passed 292 selected tests including synthetic accounting, mocked Slack
+and broker synchronization. No live smoke, production replay or full suite.
+Next step is owner review before publication or deployment.
+
 ## December 13, 2026 · Codex takeover
 
 Read `docs/TRANSITION_HANDOFF_20261215.md` and the local startup guide.
