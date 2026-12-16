@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import UTC, datetime, timedelta
@@ -2276,8 +2277,9 @@ def test_collect_eod_summary_does_not_reuse_stale_trade_row_for_fresh_report_dat
     assert "*Closed trades*\nn/a" in _block_text(slack_srv._eod_message_payload(snapshot))
 
 
-def test_collect_eod_summary_prefers_daily_trade_stats_for_daily_kpis(
-    monkeypatch, tmp_path: Path
+@pytest.mark.parametrize("daily_stats_available", [True, False])
+def test_collect_eod_summary_keeps_report_kpis_as_diagnostics_without_fills(
+    monkeypatch, tmp_path: Path, daily_stats_available: bool
 ) -> None:
     def _fake_runtime_report() -> dict[str, Any]:
         return {
@@ -2305,7 +2307,7 @@ def test_collect_eod_summary_prefers_daily_trade_stats_for_daily_kpis(
                         "win_rate": 0.4,
                         "trades": 11,
                     }
-                ]
+                ] if daily_stats_available else []
             },
         }
 
@@ -2323,18 +2325,24 @@ def test_collect_eod_summary_prefers_daily_trade_stats_for_daily_kpis(
 
     monkeypatch.setattr(slack_srv, "_runtime_report_payload", _fake_runtime_report)
     monkeypatch.setattr(slack_srv, "_health_payload", _fake_health_payload)
-    # No same-day fill log: the recap falls back to the report's daily trade stats.
+    monkeypatch.setattr(slack_srv, "_broker_portfolio_section", lambda *args: {})
+    monkeypatch.setattr(slack_srv, "_collect_learning_snapshot", lambda *args: {})
     monkeypatch.setenv("AI_TRADING_FILL_EVENTS_PATH", str(tmp_path / "missing_fill_events.jsonl"))
 
     snapshot = slack_srv._collect_eod_summary_snapshot({})
     assert snapshot["report_date"] == "2026-03-27"
-    assert snapshot["net_pnl"] == -12.5
-    assert snapshot["profit_factor"] == 0.8
-    assert snapshot["win_rate"] == 0.4
-    assert snapshot["closed_trades"] == 11
+    assert snapshot["pnl_basis"] == "unavailable"
+    for key in ("net_pnl", "profit_factor", "win_rate", "closed_trades"):
+        assert snapshot[key] is None
+    assert snapshot["trade_history"]["net_pnl"] == (-12.5 if daily_stats_available else 999.0)
+    assert snapshot["trade_history"]["closed_trades"] == (11 if daily_stats_available else 999)
+    preview = slack_srv._eod_message_payload(snapshot)
+    assert "Fill P&L unavailable" in preview["text"]
+    assert "*Closed trades*\nn/a" in _block_text(preview)
+    assert "$" not in preview["text"]
 
 
-def test_collect_eod_summary_uses_nested_report_daily_trade_stats(
+def test_collect_eod_summary_keeps_nested_report_trade_stats_as_diagnostics(
     monkeypatch, tmp_path: Path
 ) -> None:
     def _fake_runtime_report() -> dict[str, Any]:
@@ -2387,28 +2395,51 @@ def test_collect_eod_summary_uses_nested_report_daily_trade_stats(
 
     monkeypatch.setattr(slack_srv, "_runtime_report_payload", _fake_runtime_report)
     monkeypatch.setattr(slack_srv, "_health_payload", _fake_health_payload)
-    # No same-day fill log: the recap falls back to the report's daily trade stats.
+    monkeypatch.setattr(slack_srv, "_broker_portfolio_section", lambda *args: {})
+    monkeypatch.setattr(slack_srv, "_collect_learning_snapshot", lambda *args: {})
     monkeypatch.setenv("AI_TRADING_FILL_EVENTS_PATH", str(tmp_path / "missing_fill_events.jsonl"))
 
     snapshot = slack_srv._collect_eod_summary_snapshot({})
     assert snapshot["report_date"] == "2026-05-04"
     assert snapshot["go_no_go_failed_checks"] == ["win_rate"]
-    assert snapshot["net_pnl"] == -0.45
-    assert snapshot["profit_factor"] == 0.934
-    assert snapshot["win_rate"] == 0.542
-    assert snapshot["closed_trades"] == 24
-    # Cumulative loss drivers are never shown as the day's losers without
-    # report-date fills; they stay available under ``trade_history``.
+    for key in ("net_pnl", "profit_factor", "win_rate", "closed_trades"):
+        assert snapshot[key] is None
+    assert snapshot["trade_history"]["net_pnl"] == -0.45
+    assert snapshot["trade_history"]["profit_factor"] == 0.934
+    assert snapshot["trade_history"]["win_rate"] == 0.542
+    assert snapshot["trade_history"]["closed_trades"] == 24
     assert snapshot["top_loss_symbols"] == []
     assert snapshot["top_loss_basis"] == "unavailable"
     assert snapshot["trade_history"]["top_loss_symbols"] == [{"symbol": "AMZN", "net_pnl": -3.54}]
     message = _block_text(slack_srv._eod_message_payload(snapshot))
-    assert "*Net P&L -$0.45*" in message
-    assert "*Closed trades*\n24" in message
+    assert "*Fill P&L unavailable*" in message
+    assert "*Closed trades*\nn/a" in message
+    assert "-$0.45" not in message
 
 
-def test_collect_eod_summary_flags_same_day_fill_pnl_mismatch(
-    monkeypatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("generated_at", "evidence_overrides", "expected_status", "expected_reason"),
+    [
+        ("2026-05-04T13:46:00Z", None, "not_comparable", "accounting_snapshot_before_last_fill"),
+        (None, {}, "not_comparable", "accounting_session_unverified"),
+        ("2026-05-04T20:01:00Z", None, "not_comparable", "accounting_session_unverified"),
+        (
+            "2026-05-04T20:01:00Z",
+            {"last_fill_at": "2026-05-04T13:46:00Z"},
+            "not_comparable",
+            "accounting_snapshot_before_last_fill",
+        ),
+        ("2026-05-04T20:01:00Z", {"fill_count": 1}, "not_comparable", "fill_coverage_differs"),
+        ("2026-05-04T20:01:00Z", {"fill_digest": "different"}, "not_comparable", "fill_coverage_differs"),
+        ("2026-05-04T20:01:00Z", {"positions_flat": False}, "not_comparable", "unmatched_fill_positions"),
+        ("2026-05-04T20:01:00Z", {"gross_pnl": None}, "not_comparable", "gross_pnl_unavailable"),
+        ("2026-05-04T20:01:00Z", {"gross_pnl": float("nan")}, "not_comparable", "gross_pnl_unavailable"),
+        ("2026-05-04T13:47:00Z", {}, "matched", None),
+        ("2026-05-04T20:01:00Z", {"gross_pnl": -4.0}, "mismatch", None),
+    ],
+)
+def test_collect_eod_summary_compares_only_verified_same_session_gross_pnl(
+    monkeypatch, tmp_path: Path, generated_at, evidence_overrides, expected_status, expected_reason
 ) -> None:
     fill_events_path = tmp_path / "fill_events.jsonl"
     fill_events_path.write_text(
@@ -2438,8 +2469,22 @@ def test_collect_eod_summary_flags_same_day_fill_pnl_mismatch(
         encoding="utf-8",
     )
 
+    fill_digest = hashlib.sha256(
+        b'[["2026-05-04T13:45:00+00:00","AMZN","buy",1.0,265.41],'
+        b'["2026-05-04T13:47:00+00:00","AMZN","sell",1.0,265.22]]'
+    ).hexdigest()
+    accounting = {
+        "basis": "verified_flat_open",
+        "fill_count": 2,
+        "fill_digest": fill_digest,
+        "last_fill_at": "2026-05-04T09:47:00-04:00",
+        "positions_flat": True,
+        "gross_pnl": -0.19,
+    }
+
     def _fake_runtime_report() -> dict[str, Any]:
         return {
+            "generated_at": generated_at,
             "report": {
                 "go_no_go": {"gate_passed": False, "failed_checks": ["win_rate"]},
                 "execution_vs_alpha": {
@@ -2448,6 +2493,11 @@ def test_collect_eod_summary_flags_same_day_fill_pnl_mismatch(
                     "daily": [{"date": "2026-05-04"}],
                 },
                 "trade_history": {
+                    "session_accounting": (
+                        {"2026-05-04": {**accounting, **evidence_overrides}}
+                        if evidence_overrides is not None
+                        else {}
+                    ),
                     "operational_daily_trade_stats": [
                         {
                             "date": "2026-05-04",
@@ -2462,6 +2512,8 @@ def test_collect_eod_summary_flags_same_day_fill_pnl_mismatch(
                         {
                             "date": "2026-05-04",
                             "net_pnl": -7.41,
+                            "gross_pnl": -0.19,
+                            "fee_cost": 7.22,
                             "profit_factor": 0.0,
                             "win_rate": 0.0,
                             "trades": 1,
@@ -2486,8 +2538,11 @@ def test_collect_eod_summary_flags_same_day_fill_pnl_mismatch(
     monkeypatch.setenv("AI_TRADING_FILL_EVENTS_PATH", str(fill_events_path))
     monkeypatch.setattr(slack_srv, "_runtime_report_payload", _fake_runtime_report)
     monkeypatch.setattr(slack_srv, "_health_payload", _fake_health_payload)
+    monkeypatch.setattr(slack_srv, "_broker_portfolio_section", lambda *args: {})
+    monkeypatch.setattr(slack_srv, "_collect_learning_snapshot", lambda *args: {})
 
-    snapshot = slack_srv._collect_eod_summary_snapshot({})
+    preview = slack_srv.tool_runtime_eod_summary_snapshot({"runtime_root": str(tmp_path)})
+    snapshot = preview["snapshot"]
 
     assert snapshot["net_pnl"] == -0.18999999999999773
     assert snapshot["pnl_basis"] == "same_day_fills"
@@ -2496,10 +2551,57 @@ def test_collect_eod_summary_flags_same_day_fill_pnl_mismatch(
     assert snapshot["same_day_fill_summary"]["net_pnl"] == -0.18999999999999773
     assert snapshot["same_day_fill_summary"]["closed_trades"] == 1
     assert snapshot["same_day_fill_summary"]["open_qty_by_symbol"] == {}
-    assert snapshot["pnl_discrepancy"]["status"] == "mismatch"
-    message = _block_text(slack_srv._eod_message_payload(snapshot))
-    assert "*Net P&L -$0.19*  ·  basis fills  ·  accounting -$7.41  ·  :warning: mismatch" in message
-    assert "P&L mismatch between accounting and fills" in message
+    assert snapshot["same_day_fill_summary"]["last_fill_at"] == "2026-05-04T13:47:00+00:00"
+    assert snapshot["same_day_fill_summary"]["fill_digest"] == fill_digest
+    comparison = snapshot["pnl_discrepancy"]
+    assert comparison["status"] == expected_status
+    assert comparison.get("reason") == expected_reason
+    message = _block_text(preview["message_preview"])
+    if expected_status == "not_comparable":
+        assert "*Unverified fill P&L estimate before fees -$0.19*" in message
+    else:
+        assert "*Fill P&L before fees -$0.19*" in message
+    assert "-$7.41" not in message
+    if expected_status == "mismatch":
+        assert "accounting -$4.00  ·  :warning: mismatch" in message
+        assert "Pre-fee P&L mismatch between accounting and fills" in message
+        assert comparison["delta"] == pytest.approx(-3.81)
+    else:
+        assert ":warning: mismatch" not in message
+        assert "Pre-fee P&L mismatch between accounting and fills" not in message
+    if expected_reason is not None:
+        assert "delta" not in comparison
+        assert "Accounting comparison unavailable" in message
+    if expected_reason == "accounting_snapshot_before_last_fill":
+        assert "snapshot predates the last observed fill" in message
+
+
+def test_collect_eod_summary_labels_an_open_fill_ledger_as_an_estimate(monkeypatch, tmp_path) -> None:
+    rows = [
+        {"ts": "2026-05-04T13:45:00Z", "symbol": "XYZ", "side": "buy", "fill_qty": 2, "fill_price": 10},
+        {"ts": "2026-05-04T15:45:00Z", "symbol": "XYZ", "side": "sell", "fill_qty": 1, "fill_price": 11},
+    ]
+    path = tmp_path / "fill_events.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    monkeypatch.setenv("AI_TRADING_FILL_EVENTS_PATH", str(path))
+    monkeypatch.setattr(slack_srv, "_runtime_report_payload", lambda: {
+        "generated_at": "2026-05-04T20:00:00Z",
+        "trade_history": {
+            "daily_trade_stats": [{"date": "2026-05-04"}],
+            "session_accounting": {"2026-05-04": {"basis": "verified_flat_open", "positions_flat": True}},
+        },
+    })
+    monkeypatch.setattr(slack_srv, "_safe_health_payload", lambda **kwargs: {"status": "healthy"})
+    monkeypatch.setattr(slack_srv, "_broker_portfolio_section", lambda *args: {})
+    monkeypatch.setattr(slack_srv, "_collect_learning_snapshot", lambda *args: {})
+
+    preview = slack_srv.tool_runtime_eod_summary_snapshot({"runtime_root": str(tmp_path)})
+
+    snapshot = preview["snapshot"]
+    assert snapshot["same_day_fill_summary"]["open_qty_by_symbol"] == {"XYZ": 1.0}
+    assert snapshot["pnl_discrepancy"] == {"status": "not_comparable", "reason": "unmatched_fill_positions"}
+    assert "Unverified fill P&L estimate before fees +$1.00" in preview["message_preview"]["text"]
+    assert "some fills remain unmatched" in _block_text(preview["message_preview"])
 
 
 def test_collect_eod_summary_degrades_when_health_payload_fails(monkeypatch) -> None:
@@ -2659,9 +2761,14 @@ def test_eod_payload_reads_top_down_and_lists_open_flags() -> None:
         "report_date": "2026-10-16",
         "go_no_go_gate_passed": False,
         "go_no_go_failed_checks": ["win_rate"],
-        "net_pnl": -3.9400142214482634,
+        "net_pnl": 0.76,
+        "pnl_basis": "same_day_fills",
         "same_day_fill_summary": {"net_pnl": 0.76, "same_day_fill_events": 7, "closed_trades": 4},
-        "pnl_discrepancy": {"status": "mismatch", "delta": -4.700014221448226},
+        "pnl_discrepancy": {
+            "status": "mismatch",
+            "accounting_gross_pnl": -3.9400142214482634,
+            "delta": -4.700014221448226,
+        },
         "profit_factor": 0.0,
         "win_rate": 0.0,
         "closed_trades": 1,
@@ -2700,8 +2807,8 @@ def test_eod_payload_reads_top_down_and_lists_open_flags() -> None:
     _assert_block_kit_limits(payload)
     blocks = payload["blocks"]
     assert blocks[0]["text"]["text"] == "🟠 Daily recap · Fri Oct 16"
-    assert payload["text"] == "[WARNING] Daily recap · Fri Oct 16 — net P&L -$3.94 · 5 open flags"
-    assert blocks[1]["text"]["text"] == "*Net P&L -$3.94*  ·  fills basis +$0.76  ·  :warning: mismatch"
+    assert payload["text"] == "[WARNING] Daily recap · Fri Oct 16 — Fill P&L before fees +$0.76 · 5 open flags"
+    assert blocks[1]["text"]["text"] == "*Fill P&L before fees +$0.76*  ·  accounting -$3.94  ·  :warning: mismatch"
     trading = [field["text"] for field in blocks[2]["fields"]]
     assert trading == [
         "*Closed trades*\n1",
@@ -2720,7 +2827,7 @@ def test_eod_payload_reads_top_down_and_lists_open_flags() -> None:
         "*Open flags*",
         "• Go/no-go failed: win rate",
         "• Health degraded: replay live parity gate failed",
-        "• P&L mismatch between accounting and fills: -$4.70",
+        "• Pre-fee P&L mismatch between accounting and fills: -$4.70",
         "• Training gate not ready: training not complete for report date",
         "• Position reconciliation: 2 mismatches, max qty delta 3.000",
     ]

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import hashlib
 import importlib
 import json
+import math
 import os
 import fcntl
 import urllib.error
@@ -814,20 +815,6 @@ def _daily_trade_row_for_report_date(
     return {}
 
 
-def _accounting_daily_trade_row_for_report_date(
-    trade_history: dict[str, Any], report_date: str
-) -> dict[str, Any]:
-    rows = trade_history.get("daily_trade_stats")
-    if not isinstance(rows, list):
-        return {}
-    for row in reversed(rows):
-        if isinstance(row, dict) and (
-            not report_date or str(row.get("date") or "").strip() == report_date
-        ):
-            return row
-    return {}
-
-
 def _same_day_fill_round_trip_summary(args: dict[str, Any], report_date: str) -> dict[str, Any]:
     if not report_date:
         return {"status": "missing_report_date"}
@@ -856,6 +843,8 @@ def _same_day_fill_round_trip_summary(args: dict[str, Any], report_date: str) ->
         # not UTC: a 20:30 ET fill on the report date is 00:30 UTC the next day.
         if parsed is None or parsed[0].astimezone(_REPORT_DATE_TZ).date() != report_day:
             continue
+        if not math.isfinite(parsed[1]["qty"]) or not math.isfinite(parsed[1]["price"]):
+            continue
         events.append((parsed[0], index, parsed[1]))
     events.sort(key=lambda item: (item[0], item[1]))
     if not events:
@@ -866,6 +855,13 @@ def _same_day_fill_round_trip_summary(args: dict[str, Any], report_date: str) ->
             "fill_rows_seen": int(len(rows)),
         }
 
+    fill_rows = sorted(
+        (ts.isoformat(), event["symbol"], event["side"], event["qty"], event["price"])
+        for ts, _index, event in events
+    )
+    fill_digest = hashlib.sha256(json.dumps(fill_rows, separators=(",", ":")).encode()).hexdigest()
+    accounts = {str(rows[index].get("account_id") or "") for _, index, _ in events}
+    account = next(iter(accounts)) if len(accounts) == 1 else ""
     trips = portfolio_history.same_day_round_trips(event for _ts, _index, event in events)
     pnl_by_symbol: dict[str, float] = trips["pnl_by_symbol"]
     closed_trades = int(trips["closed_trades"])
@@ -889,6 +885,9 @@ def _same_day_fill_round_trip_summary(args: dict[str, Any], report_date: str) ->
         "report_date": report_date,
         "fill_rows_seen": int(len(rows)),
         "same_day_fill_events": int(len(events)),
+        "last_fill_at": events[-1][0].isoformat(),
+        "fill_digest": fill_digest,
+        "account_hash": hashlib.sha256(account.encode()).hexdigest() if account else None,
         "closed_trades": int(closed_trades),
         "winning_trades": int(winning_trades),
         "win_rate": win_rate,
@@ -899,6 +898,55 @@ def _same_day_fill_round_trip_summary(args: dict[str, Any], report_date: str) ->
         "pnl_by_symbol": {symbol: float(pnl) for symbol, pnl in sorted(pnl_by_symbol.items())},
         "open_qty_by_symbol": open_qty_by_symbol,
         "top_loss_symbols": top_losses,
+    }
+
+
+def _accounting_pnl_comparison(
+    report: dict[str, Any], report_date: str, same_day_fills: dict[str, Any]
+) -> dict[str, Any] | None:
+    if same_day_fills.get("status") != "ready":
+        return None
+
+    last_fill_at = _parse_iso_ts(same_day_fills.get("last_fill_at"))
+    generated_at = _parse_iso_ts(report.get("generated_at"))
+    trade_history = _mapping(report.get("trade_history"))
+    accounting = _mapping(_mapping(trade_history.get("session_accounting")).get(report_date))
+    accounting_last_fill_at = _parse_iso_ts(accounting.get("last_fill_at"))
+    if last_fill_at is not None and (
+        (generated_at is not None and generated_at < last_fill_at)
+        or (accounting_last_fill_at is not None and accounting_last_fill_at < last_fill_at)
+    ):
+        return {"status": "not_comparable", "reason": "accounting_snapshot_before_last_fill"}
+    if generated_at is None or accounting.get("basis") != "verified_flat_open":
+        return {"status": "not_comparable", "reason": "accounting_session_unverified"}
+    if accounting.get("positions_flat") is not True or same_day_fills.get("open_qty_by_symbol") != {}:
+        return {"status": "not_comparable", "reason": "unmatched_fill_positions"}
+    if (
+        last_fill_at is None
+        or accounting_last_fill_at != last_fill_at
+        or accounting.get("fill_count") != same_day_fills.get("same_day_fill_events")
+        or not same_day_fills.get("fill_digest")
+        or accounting.get("fill_digest") != same_day_fills["fill_digest"]
+    ):
+        return {"status": "not_comparable", "reason": "fill_coverage_differs"}
+
+    # The fill recap uses executed prices and quantities without charges.
+    accounting_gross_pnl = _float_or_none(accounting.get("gross_pnl"))
+    fill_gross_pnl = _float_or_none(same_day_fills.get("net_pnl"))
+    if (
+        accounting_gross_pnl is None
+        or fill_gross_pnl is None
+        or not math.isfinite(accounting_gross_pnl)
+        or not math.isfinite(fill_gross_pnl)
+    ):
+        return {"status": "not_comparable", "reason": "gross_pnl_unavailable"}
+
+    delta = accounting_gross_pnl - fill_gross_pnl
+    return {
+        "status": "mismatch" if abs(delta) > 0.01 else "matched",
+        "accounting_gross_pnl": accounting_gross_pnl,
+        "same_day_fill_gross_pnl": fill_gross_pnl,
+        "delta": delta,
     }
 
 
@@ -989,6 +1037,15 @@ def _collect_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
         if fallback_report:
             report = _normalized_runtime_report_payload(fallback_report)
             report_date = _extract_report_date(report)
+    # A previous session's cached report must not select yesterday's fills
+    # or give today's trades yesterday's readiness/attribution numbers.
+    cached_account = _mapping(report.get("trade_history")).get("broker_account_id")
+    today = datetime.now(_REPORT_DATE_TZ).date().isoformat()
+    current_fills = None
+    if report_date < today:
+        candidate = _same_day_fill_round_trip_summary(args, today)
+        if candidate.get("status") == "ready":
+            report_date, current_fills, report = today, candidate, {}
     go_no_go = report.get("go_no_go")
     go_no_go_obj = go_no_go if isinstance(go_no_go, dict) else {}
     observed = go_no_go_obj.get("observed")
@@ -1049,10 +1106,6 @@ def _collect_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
         execution_capture_ratio = _float_or_none(execution_obj.get("execution_capture_ratio"))
 
     daily_trade_row = _daily_trade_row_for_report_date(trade_history_obj, report_date)
-    accounting_trade_row = _accounting_daily_trade_row_for_report_date(
-        trade_history_obj,
-        report_date,
-    )
     net_pnl = _float_or_none(daily_trade_row.get("net_pnl"))
     if net_pnl is None and observed_trade_kpis_current:
         net_pnl = _float_or_none(observed_obj.get("net_pnl"))
@@ -1065,7 +1118,7 @@ def _collect_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
     closed_trades = daily_trade_row.get("trades")
     if closed_trades is None and observed_trade_kpis_current:
         closed_trades = observed_obj.get("closed_trades")
-    same_day_fill_summary = _same_day_fill_round_trip_summary(args, report_date)
+    same_day_fill_summary = current_fills or _same_day_fill_round_trip_summary(args, report_date)
     same_day_net_pnl = _float_or_none(same_day_fill_summary.get("net_pnl"))
     same_day_ready = str(same_day_fill_summary.get("status") or "") == "ready"
     trade_history_pnl_basis = str(
@@ -1081,49 +1134,33 @@ def _collect_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
         "top_loss_symbols": top_loss_items,
         "pnl_basis": trade_history_pnl_basis,
     }
-    if same_day_ready:
-        # Every trading field on the recap derives from the same report-date fill
-        # records. The trade-history values stay available for the discrepancy check.
-        net_pnl = same_day_net_pnl
-        profit_factor = _float_or_none(same_day_fill_summary.get("profit_factor"))
-        win_rate = _float_or_none(same_day_fill_summary.get("win_rate"))
-        closed_trades = same_day_fill_summary.get("closed_trades")
-        top_loss_items = [
-            dict(item)
-            for item in same_day_fill_summary.get("top_loss_symbols") or []
-            if isinstance(item, dict)
-        ]
-        pnl_basis = "same_day_fills"
-        top_loss_basis = "same_day_fills"
-    else:
-        # ``trade_history.top_loss_drivers`` is cumulative across the whole history,
-        # not scoped to the report date, so it must never be shown as the day's losers.
-        top_loss_items = []
-        pnl_basis = trade_history_pnl_basis
-        top_loss_basis = "unavailable"
-    pnl_discrepancy: dict[str, Any] | None = None
-    accounting_net_pnl = _float_or_none(accounting_trade_row.get("net_pnl"))
-    if accounting_net_pnl is not None and same_day_net_pnl is not None:
-        delta = float(accounting_net_pnl) - float(same_day_net_pnl)
-        pnl_discrepancy = {
-            "status": "mismatch" if abs(delta) > 0.01 else "matched",
-            "accounting_net_pnl": float(accounting_net_pnl),
-            "same_day_fill_net_pnl": float(same_day_net_pnl),
-            "delta": float(delta),
-        }
-
+    fill_metrics_available = (
+        same_day_ready and same_day_net_pnl is not None and math.isfinite(same_day_net_pnl)
+    )
+    fill_metrics = same_day_fill_summary if fill_metrics_available else {}
+    fill_basis = "same_day_fills" if fill_metrics_available else "unavailable"
+    account = broker_obj.get("account_id") or cached_account
+    comparison = _accounting_pnl_comparison(report, report_date, same_day_fill_summary)
+    account_hash = hashlib.sha256(str(account).encode()).hexdigest() if account else None
+    if comparison and account and (
+        account != cached_account or same_day_fill_summary.get("account_hash") != account_hash
+    ):
+        # A missing local ledger must not leave a different account's cached
+        # comparison in place. A fresh matching ledger may still resolve it.
+        comparison = {"status": "not_comparable", "reason": "ambiguous_account"}
     snapshot = {
         "report_date": report_date,
+        "accounting_account_hash": account_hash,
         "go_no_go_gate_passed": go_no_go_obj.get("gate_passed"),
         "go_no_go_failed_checks": list(go_no_go_obj.get("failed_checks") or []),
-        "net_pnl": net_pnl,
-        "pnl_basis": pnl_basis,
+        "net_pnl": same_day_net_pnl if fill_metrics_available else None,
+        "pnl_basis": fill_basis,
         "trade_history": trade_history_fields,
         "same_day_fill_summary": same_day_fill_summary,
-        "pnl_discrepancy": pnl_discrepancy,
-        "profit_factor": profit_factor,
-        "win_rate": win_rate,
-        "closed_trades": closed_trades,
+        "pnl_discrepancy": comparison,
+        "profit_factor": _float_or_none(fill_metrics.get("profit_factor")),
+        "win_rate": _float_or_none(fill_metrics.get("win_rate")),
+        "closed_trades": fill_metrics.get("closed_trades"),
         "execution_capture_ratio": execution_capture_ratio,
         "slippage_drag_bps": slippage_drag_bps,
         "order_reject_rate_pct": _float_or_none(observed_obj.get("order_reject_rate_pct")),
@@ -1142,8 +1179,12 @@ def _collect_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
         "provider_active": str(data_provider_obj.get("active") or "unknown"),
         "using_backup": bool(data_provider_obj.get("using_backup", False)),
         "broker_status": str(broker_obj.get("status") or "unknown"),
-        "top_loss_symbols": top_loss_items,
-        "top_loss_basis": top_loss_basis,
+        "top_loss_symbols": [
+            dict(item)
+            for item in fill_metrics.get("top_loss_symbols") or []
+            if isinstance(item, dict)
+        ],
+        "top_loss_basis": fill_basis,
         "timestamp": str(health.get("timestamp") or utc_now_iso()),
     }
     snapshot["broker_portfolio"] = _broker_portfolio_section(
@@ -1915,8 +1956,23 @@ def _eod_open_flags(snapshot: dict[str, Any]) -> list[str]:
     discrepancy = _mapping(snapshot.get("pnl_discrepancy"))
     if discrepancy.get("status") == "mismatch":
         flags.append(
-            f"P&L mismatch between accounting and fills: {slack_fmt.fmt_money(discrepancy.get('delta'))}"
+            f"Pre-fee P&L mismatch between accounting and fills: {slack_fmt.fmt_money(discrepancy.get('delta'))}"
         )
+    elif discrepancy.get("status") == "not_comparable":
+        reason = {
+            "accounting_snapshot_before_last_fill": "snapshot predates the last observed fill",
+            "accounting_session_unverified": "session coverage is unverified",
+            "unmatched_fill_positions": "some fills remain unmatched",
+            "fill_coverage_differs": "fill coverage differs",
+            "gross_pnl_unavailable": "pre-fee P&L is unavailable",
+            "awaiting_close_observation": "closing broker observation missing",
+            "flat_boundaries_unproven": "flat opening or closing inventory unverified",
+            "ambiguous_account": "account identity could not be reconciled",
+            "missing_or_duplicate_fill_id": "missing or repeated execution ID",
+            "trade_history_disagrees": "execution records disagree",
+            "history_read_failed": "trade history could not be read",
+        }.get(discrepancy.get("reason"), "session evidence is incomplete")
+        flags.append(f"Accounting comparison unavailable: {reason}")
     training_gate = _mapping(snapshot.get("training_gate"))
     if training_gate and training_gate.get("ready") is False:
         flags.append(f"Training gate not ready: {slack_fmt.humanize(training_gate.get('reason'))}")
@@ -1945,21 +2001,20 @@ def _eod_message_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     flags = _eod_open_flags(snapshot)
     severity = slack_fmt.Severity.WARNING if flags else slack_fmt.Severity.OK
     title = f"Daily recap · {slack_fmt.fmt_day(snapshot.get('report_date') or 'unknown')}"
-    net_pnl = slack_fmt.fmt_money(snapshot.get("net_pnl"))
-    pnl_basis = str(snapshot.get("pnl_basis") or "")
-    if pnl_basis == "same_day_fills":
-        # The headline already is the fills figure; show the accounting figure
-        # only when it disagrees, so the reader sees both numbers side by side.
-        pnl_line = f"*Net P&L {net_pnl}*  ·  basis fills"
-        if discrepancy.get("status") == "mismatch":
-            pnl_line += (
-                f"  ·  accounting {slack_fmt.fmt_money(discrepancy.get('accounting_net_pnl'))}"
-                "  ·  :warning: mismatch"
-            )
+    if snapshot.get("pnl_basis") == "same_day_fills":
+        fill_pnl = slack_fmt.fmt_money(snapshot.get("net_pnl"))
+        if discrepancy.get("status") in {"matched", "mismatch"}:
+            headline = f"Fill P&L before fees {fill_pnl}"
+        else:
+            headline = f"Unverified fill P&L estimate before fees {fill_pnl}"
     else:
-        pnl_line = f"*Net P&L {net_pnl}*  ·  fills basis {slack_fmt.fmt_money(same_day_fill.get('net_pnl'))}"
-        if discrepancy.get("status") == "mismatch":
-            pnl_line += "  ·  :warning: mismatch"
+        headline = "Fill P&L unavailable"
+    pnl_line = f"*{headline}*"
+    if snapshot.get("pnl_basis") == "same_day_fills" and discrepancy.get("status") == "mismatch":
+        pnl_line += (
+            f"  ·  accounting {slack_fmt.fmt_money(discrepancy.get('accounting_gross_pnl'))}"
+            "  ·  :warning: mismatch"
+        )
 
     blocks: list[dict[str, Any]] = [
         slack_fmt.header_block(severity, title),
@@ -2020,7 +2075,7 @@ def _eod_message_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
         ),
         slack_fmt.context_block(f"Generated {slack_fmt.fmt_time(snapshot.get('timestamp'))}"),
     ]
-    text = slack_fmt.fallback_text(severity, title, f"net P&L {net_pnl}", f"{len(flags)} open flags")
+    text = slack_fmt.fallback_text(severity, title, headline, f"{len(flags)} open flags")
     return slack_fmt.message(text, blocks)
 
 
@@ -2392,6 +2447,7 @@ def _notify_journal_alerts(args: dict[str, Any]) -> dict[str, Any]:
 
 def tool_runtime_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
     snapshot = _collect_eod_summary_snapshot(args)
+    _refresh_eod_accounting(snapshot, args)
     require_market_closed = _bool_arg(
         args.get("require_market_closed"),
         default=_bool_arg(os.getenv("AI_TRADING_SLACK_EOD_REQUIRE_MARKET_CLOSED"), default=True),
@@ -2419,6 +2475,47 @@ def tool_runtime_eod_summary_snapshot(args: dict[str, Any]) -> dict[str, Any]:
             and (training_ready or not block_on_training_gate)
         ),
     }
+
+
+def _refresh_eod_accounting(snapshot: dict[str, Any], args: dict[str, Any]) -> None:
+    """Reconcile at send time, even when the scheduled report runs after the recap."""
+    fills = _mapping(snapshot.get("same_day_fill_summary"))
+    if fills.get("status") != "ready" or not fills.get("path"):
+        return
+    day = str(snapshot["report_date"])
+    boundaries = _runtime_event_path(
+        args, env_key="AI_TRADING_BROKER_POSITION_BOUNDARIES_PATH",
+        default_relative="runtime/broker_position_boundaries.jsonl",
+    )
+    history = _runtime_event_path(
+        args, env_key="AI_TRADING_TRADE_HISTORY_PATH",
+        default_relative="runtime/trade_history.parquet",
+    )
+    if not boundaries.is_file() or not history.is_file() or history.suffix not in {".pq", ".parquet"}:
+        return
+    from ai_trading.analytics.paper_session_accounting import paper_session_accounting
+
+    # Never load a pickle sidecar, hydrate secrets, refresh a replay, or call the broker.
+    try:
+        import pandas as pd
+
+        rows = pd.read_parquet(history).to_dict(orient="records")
+        sessions, skipped = paper_session_accounting(
+            fills=Path(fills["path"]), boundaries=boundaries, history=rows,
+            broker_account=None, only_day=day,
+            expected_account_hash=snapshot.get("accounting_account_hash"),
+        )
+    except (ImportError, OSError, ValueError, TypeError, OverflowError):
+        snapshot["pnl_discrepancy"] = {"status": "not_comparable", "reason": "history_read_failed"}
+        return
+    if day not in sessions:
+        snapshot["pnl_discrepancy"] = {
+            "status": "not_comparable",
+            "reason": skipped.get(day) or skipped.get("source") or "accounting_session_unverified",
+        }
+        return
+    current = {"generated_at": utc_now_iso(), "trade_history": {"session_accounting": sessions}}
+    snapshot["pnl_discrepancy"] = _accounting_pnl_comparison(current, day, fills)
 
 
 def tool_notify_eod_summary(args: dict[str, Any]) -> dict[str, Any]:
@@ -2477,6 +2574,18 @@ def tool_notify_eod_summary(args: dict[str, Any]) -> dict[str, Any]:
             "snapshot": snapshot,
         }
 
+    _refresh_eod_accounting(snapshot, args)
+    # Leave the date unsent while the normal close observation can still arrive.
+    # The connector retries on its next tick. Never wait beyond the evidence window.
+    if not force and _mapping(snapshot.get("pnl_discrepancy")).get("reason") == "awaiting_close_observation":
+        from ai_trading.utils.market_calendar import session_info
+
+        close = session_info(datetime.fromisoformat(report_date).date()).end_utc
+        if close <= datetime.now(UTC) < close + timedelta(minutes=15):
+            return {
+                "sent": False, "reason": "awaiting_close_observation",
+                "report_date": report_date, "snapshot": snapshot,
+            }
     webhook_url = _slack_webhook_url(args)
     channel = str(args.get("channel") or os.getenv("AI_TRADING_SLACK_EOD_CHANNEL", "")).strip()
     payload: dict[str, Any] = _eod_message_payload(snapshot)

@@ -35391,6 +35391,10 @@ class ExecutionEngine:
                     "trading_mode": mode,
                     "positions": quantities,
                     "positions_complete": invalid_positions == 0,
+                    # An empty fallback list from a failed read is not proof of flatness.
+                    "positions_read_verified": positions is getattr(
+                        self, "_last_successful_position_rows", None
+                    ),
                     "invalid_positions": invalid_positions,
                     "identity_verified": bool(account_id or getattr(self, "_evidence_account_id", None)) and mode in {"paper", "live"},
                     "source": "broker_sync",
@@ -36680,6 +36684,7 @@ class LiveTradingExecutionEngine(ExecutionEngine):
         self._broker_open_orders_unknown = False
         self._broker_positions_unknown = False
         self._broker_positions_read = False
+        self._last_successful_position_rows: list[Any] | None = None
         self._broker_open_orders_error = None
         self._broker_positions_error = None
         if client is None:
@@ -36731,6 +36736,8 @@ class LiveTradingExecutionEngine(ExecutionEngine):
             )
             if positions_ok:
                 positions_list = list(positions_resp or ())
+                if isinstance(positions_resp, (list, tuple)):
+                    self._last_successful_position_rows = positions_list
                 self._broker_positions_read = True
             else:
                 self._broker_positions_unknown = True

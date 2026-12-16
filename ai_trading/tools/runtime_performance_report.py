@@ -26,6 +26,7 @@ from ai_trading.env import ensure_dotenv_loaded
 from ai_trading.governance.replay_live_parity import summarize_replay_live_parity_gate
 from ai_trading.runtime.artifacts import resolve_runtime_artifact_path
 from ai_trading.analytics.fee_schedule import FEE_PROVENANCE_DECLARED, is_declared_schedule_fee
+from ai_trading.analytics.paper_session_accounting import paper_session_accounting
 
 try:
     from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
@@ -3607,6 +3608,18 @@ def summarize_trade_history(
         return summary
 
     records = _load_trade_rows(path, allow_trusted_pickle=allow_trusted_pickle)
+    if resolved_fill_events_path.exists() and path.resolve() != resolved_fill_events_path.resolve():
+        boundary_path = resolve_runtime_artifact_path(
+            _env_text("AI_TRADING_BROKER_POSITION_BOUNDARIES_PATH", ""),
+            default_relative="runtime/broker_position_boundaries.jsonl",
+        )
+        # Report cash from the entire account before any risk-model symbol filtering.
+        summary["session_accounting"], summary["session_accounting_skipped"] = (
+            paper_session_accounting(
+                fills=resolved_fill_events_path, boundaries=boundary_path,
+                broker_account=summary.get("broker_account_id"), history=records,
+            )
+        )
     symbol_scope = _runtime_gonogo_symbol_scope()
     if symbol_scope:
         records_unfiltered = len(records)
@@ -6499,7 +6512,13 @@ def format_text_report(report: dict[str, Any]) -> str:
         f"- Gate summary file: {gate.get('path')} (exists={gate.get('exists')})",
     ]
 
+    for day, session in sorted(trade.get("session_accounting", {}).items()):
+        net = session["net_pnl"]
+        net_label = "fees unverified" if net is None else f"net {net:.4f}"
+        lines.append(f"- Paper session {day} before fees {session['gross_pnl']:.4f}, {net_label}")
     if trade.get("pnl_available"):
+        if "session_accounting" in trade:
+            lines.append("- Historical model metrics below use separate lots and cost assumptions.")
         pnl_basis = str(trade.get("pnl_basis") or "")
         pnl_label = {
             "reported_trade_pnl_fee_unassessed": "Reported pnl sum (fees unassessed)",
