@@ -28,6 +28,44 @@ send bypasses that wait. Unconfirmed figures are marked as estimates.
 Missing fills leave the headline unavailable. The recap's historical
 `net_pnl` field holds the pre-fee fill estimate for existing consumers.
 
+### Dated paper close report
+
+The optional `ai-trading-paper-close.timer` starts a local ledger check at
+16:20 New York time on weekdays. It skips exchange holidays and refuses
+to publish before the exchange close plus 15 minutes. A missed run does
+not backfill another date. The service reads the standard fill JSONL,
+position boundary JSONL and trade history Parquet under
+`/var/lib/ai-trading-bot/runtime`. Confirm those paths match the deployment
+before enabling the timer. Packaging the units does not enable them.
+
+Check `/var/lib/ai-trading-paper-close/paper-close-YYYY-MM-DD.json` for the
+exact exchange date. A matched report contains local gross cash and leaves
+net cash null when fee evidence is incomplete. `no_fill_records` makes no
+claim of zero profit. `unavailable` gives the evidence failure and exits
+nonzero. A transient Parquet read failure, changed history file or
+unreadable JSONL gets one retry after one second. Ledger disagreements
+receive no retry. A history row without corresponding daily fill records
+can also give the Slack comparison reason `history_without_fills`.
+Treat a missing report or failed run as unverified. Check the unit
+journal and generation time before relying on a file from an earlier run.
+
+The latest runtime performance file can be an intraday trading snapshot.
+The older full refresh can update replay governance and shared control
+files. Leave its schedule unchanged for this reporting task. The dedicated
+close job has no network access, writes a separate dated artifact and
+does not send or reschedule the Slack recap.
+
+### Quote quality diagnostics
+
+`PRIMARY_FEED_DERISK_ACTIVE` records the latest quote observation and the
+observations that supplied the age and synthetic flag. Compare their
+symbols, sources and timestamps. A partial update can retain an older age.
+The shared quote can differ from the order's quote. The episode start and
+`PRIMARY_FEED_DERISK_EPISODE_ENDED` describe sampled risk-control state.
+They cannot establish continuous feed downtime or exact provider recovery.
+Use per-order stale quote blocks and actual submitted quantities to assess
+the effect on orders.
+
 ### Service Management
 
 ```bash

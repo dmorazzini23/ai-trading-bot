@@ -1,11 +1,13 @@
 """Synthetic paper accounting, including report-to-recap coverage."""
 
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ai_trading.tools import paper_close_report
 from ai_trading.tools import runtime_performance_report as report
 from tools import mcp_slack_alerts_server as recap
 
@@ -68,6 +70,119 @@ def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     write(tmp_path / "fill_events.jsonl", fills)
     write(tmp_path / "broker_position_boundaries.jsonl", [boundary("14:29"), boundary("21:01")])
     return write(tmp_path / "trades.jsonl", [old, *fills])
+
+
+@pytest.fixture
+def close_root(session: Path) -> Path:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rows = [json.loads(line) for line in session.read_text().splitlines()]
+    pq.write_table(pa.Table.from_pylist(rows), session.parent / "trade_history.parquet")
+    return session.parent
+
+
+def test_close_is_separate_and_dated(close_root: Path) -> None:
+    output = close_root / "close"
+    for name in ("runtime_performance_report_latest.json", "daily_performance_report.json",
+                 "replay_governance_refresh_latest.json"):
+        (close_root / name).write_text("preserve")
+    before = {p: p.read_bytes() for p in close_root.iterdir() if p.is_file()}
+    # After UTC midnight it is still the 15th on the exchange.
+    now = datetime(2026, 12, 16, 0, 30, tzinfo=UTC)
+    assert paper_close_report.publish(close_root, output, now) == 0
+    path = output / f"paper-close-{DAY}.json"
+    result = json.loads(path.read_text())
+    assert result["session_date"] == DAY and result["status"] == "matched"
+    assert result["session_accounting"]["gross_pnl"] == -4
+    assert result["session_accounting"]["net_pnl"] is None
+    assert "paper-one" not in path.read_text()
+    assert {p: p.read_bytes() for p in close_root.iterdir() if p.is_file()} == before
+    assert list(output.iterdir()) == [path]
+
+
+def test_close_requires_completed_window(close_root: Path) -> None:
+    output = close_root / "close"
+    for day, hour, minute, code in [(15, 21, 14, 2), (19, 22, 0, 0), (25, 22, 0, 0)]:
+        now = datetime(2026, 12, day, hour, minute, tzinfo=UTC)
+        assert paper_close_report.publish(close_root, output, now) == code
+        assert not output.exists()
+
+
+def test_close_incomplete_is_never_zero(close_root: Path) -> None:
+    output = close_root / "close"
+    now = datetime(2026, 12, 15, 21, 20, tzinfo=UTC)
+    write(close_root / "broker_position_boundaries.jsonl", [boundary("14:29")])
+    assert paper_close_report.publish(close_root, output, now) == 1
+    result = json.loads((output / f"paper-close-{DAY}.json").read_text())
+    assert result["reason"] == "awaiting_close_observation"
+    assert result["status"] == "unavailable" and result["session_accounting"] is None
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "history_only"])
+def test_close_replaces_prior_match_on_evidence_failure(close_root: Path, failure: str) -> None:
+    output = close_root / "close"
+    now = datetime(2026, 12, 15, 21, 20, tzinfo=UTC)
+    assert paper_close_report.publish(close_root, output, now) == 0
+    history = close_root / "trade_history.parquet"
+    if failure == "missing":
+        history.unlink()
+    elif failure == "corrupt":
+        history.write_bytes(b"bad parquet")
+    else:
+        write(close_root / "fill_events.jsonl", [])
+    assert paper_close_report.publish(close_root, output, now) == 1
+    result = json.loads((output / f"paper-close-{DAY}.json").read_text())
+    assert result["reason"] == ("history_without_fills" if failure == "history_only" else "history_read_failed")
+    assert result["status"] == "unavailable" and result["session_accounting"] is None
+
+
+@pytest.mark.parametrize("filename", ["trade_history.parquet", "broker_position_boundaries.jsonl"])
+def test_close_retries_transient_read(close_root: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
+    source = close_root / filename
+    original = source.read_bytes()
+    source.write_bytes(b"partial")
+    waits = []
+
+    def finish_write(seconds: int) -> None:
+        waits.append(seconds)
+        source.write_bytes(original)
+
+    monkeypatch.setattr(paper_close_report.time, "sleep", finish_write)
+    now = datetime(2026, 12, 15, 21, 20, tzinfo=UTC)
+    assert paper_close_report.publish(close_root, close_root / "close", now) == 0
+    assert waits == [1]
+
+
+def test_close_continuous_history_replacement_fails_closed(close_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = close_root / "trade_history.parquet"
+    reconcile = paper_close_report.paper_session_accounting
+    waits: list[int] = []
+
+    def replace_history(**kwargs: Any) -> Any:
+        result = reconcile(**kwargs)
+        replacement = close_root / "replacement.parquet"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+        return result
+
+    monkeypatch.setattr(paper_close_report, "paper_session_accounting", replace_history)
+    monkeypatch.setattr(paper_close_report.time, "sleep", waits.append)
+    now = datetime(2026, 12, 15, 21, 20, tzinfo=UTC)
+    output = close_root / "close"
+    assert paper_close_report.publish(close_root, output, now) == 1
+    assert waits == [1]
+    result = json.loads((output / f"paper-close-{DAY}.json").read_text())
+    assert result["reason"] == "history_changed_during_read"
+    assert result["session_accounting"] is None
+
+
+def test_close_early_session_and_empty_day(close_root: Path) -> None:
+    output = close_root / "close"
+    now = datetime(2026, 11, 27, 18, 20, tzinfo=UTC)
+    assert paper_close_report.publish(close_root, output, now) == 0
+    result = json.loads((output / "paper-close-2026-11-27.json").read_text())
+    assert result["status"] == "no_fill_records" and result["session_accounting"] is None
 
 
 def test_report_to_recap_preserves_unresolved_inventory(session: Path) -> None:

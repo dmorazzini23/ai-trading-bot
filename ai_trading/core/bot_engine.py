@@ -16806,12 +16806,22 @@ def _resolve_primary_feed_derisk_state(runtime: Any) -> dict[str, Any]:
     if prolonged_block and "prolonged_degraded_feed" not in reason_tokens:
         reason_tokens.append("prolonged_degraded_feed")
     reason = ",".join(reason_tokens) if reason_tokens else None
+    ended_episode_duration_s = (
+        max(now_ts - since_ts, 0.0) if not degraded_active and since_ts > 0.0 else None
+    )
+    age_observation_key = (
+        "quote_age_ms_observation"
+        if quote_state.get("quote_age_ms") is not None
+        else "quote_age_sec_observation"
+    )
     return {
         "enabled": bool(enabled),
         "mode": mode,
         "trigger_after_s": float(trigger_after_s),
         "block_after_s": float(block_after_s),
         "duration_s": float(duration_s),
+        "episode_started_at_ts": since_ts if degraded_active or ended_episode_duration_s is not None else None,
+        "ended_episode_duration_s": ended_episode_duration_s,
         "triggered": bool(triggered),
         "block": bool(block),
         "prolonged_block": bool(prolonged_block),
@@ -16827,6 +16837,9 @@ def _resolve_primary_feed_derisk_state(runtime: Any) -> dict[str, Any]:
         "quote_stale": bool(quote_stale),
         "quote_age_ms": float(quote_age_ms) if quote_age_ms is not None else None,
         "quote_age_limit_ms": float(quote_age_limit_ms),
+        "quote_observation": quote_state.get("quote_observation"),
+        "quote_age_observation": quote_state.get(age_observation_key),
+        "quote_synthetic_observation": quote_state.get("quote_synthetic_observation"),
         "provider_active": provider_state.get("active")
         if isinstance(provider_state, MappingABC)
         else None,

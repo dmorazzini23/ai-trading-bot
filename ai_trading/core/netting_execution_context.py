@@ -780,6 +780,11 @@ def build_netting_execution_context(
             ttl_seconds=derisk_log_ttl_s,
         ):
             logger.warning("PRIMARY_FEED_DERISK_ACTIVE", extra=dict(primary_feed_derisk))
+    ended_episode_duration_s = primary_feed_derisk.get("ended_episode_duration_s")
+    # The resolver clears the start time on recovery. A shared cooldown
+    # here would hide the end of a second episode within the same interval.
+    if ended_episode_duration_s is not None and ended_episode_duration_s >= primary_feed_derisk["trigger_after_s"]:
+        logger.info("PRIMARY_FEED_DERISK_EPISODE_ENDED", extra=dict(primary_feed_derisk))
 
     portfolio_current_gross = 0.0
     sector_gross: dict[str, float] = {}
