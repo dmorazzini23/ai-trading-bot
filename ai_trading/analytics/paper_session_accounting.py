@@ -95,6 +95,8 @@ def paper_session_accounting(
             if row.get("trading_mode") == "paper":
                 return {}, {"source": "invalid_history_timestamp"}
             continue
+        if only_day == day.isoformat() and day not in grouped:
+            return {}, {only_day: "history_without_fills"}
         if day in grouped:
             ledger[day].append(row)
 

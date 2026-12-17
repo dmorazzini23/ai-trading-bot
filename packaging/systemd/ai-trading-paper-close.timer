@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekday paper close after broker observation window
+
+[Timer]
+OnCalendar=Mon..Fri 16:20 America/New_York
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

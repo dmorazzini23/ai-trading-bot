@@ -154,3 +154,30 @@ def test_latest_quote_status_does_not_mix_fields_across_symbols() -> None:
     assert msft["spread_bps"] == 167.66
     assert aapl["last_price"] is None
     assert aapl["spread_bps"] is None
+
+
+def test_quote_quality_observations_keep_their_own_source_and_time(monkeypatch) -> None:
+    runtime_state.reset_quote_status()
+    first = "2026-12-16T14:30:04+00:00"
+    second = "2026-12-16T14:30:05+00:00"
+    quote_ts = "2026-12-16T14:30:00+00:00"
+    monkeypatch.setattr(runtime_state, "_now_iso", lambda: first)
+    runtime_state.update_quote_status(
+        allowed=True, symbol="aapl", source="alpaca", quote_age_ms=4000.0, quote_timestamp=quote_ts
+    )
+    monkeypatch.setattr(runtime_state, "_now_iso", lambda: second)
+    runtime_state.update_quote_status(allowed=False, symbol="AAPL", source="backup", synthetic=True)
+
+    latest = runtime_state.observe_quote_status()
+    assert latest["quote_age_ms"] == 4000.0
+    assert latest["quote_age_ms_observation"] == {
+        "symbol": "AAPL", "source": "alpaca", "observed_at": first, "quote_timestamp": quote_ts,
+    }
+    assert latest["quote_synthetic_observation"] == latest["quote_observation"] == {
+        "symbol": "AAPL", "source": "backup", "observed_at": second, "quote_timestamp": None,
+    }
+    runtime_state.update_quote_status(allowed=True, symbol="MSFT", age_sec=1.0)
+    latest = runtime_state.observe_quote_status()
+    assert latest.get("quote_age_ms_observation") is None
+    assert latest["quote_age_sec_observation"]["symbol"] == "MSFT"
+    runtime_state.reset_quote_status()
