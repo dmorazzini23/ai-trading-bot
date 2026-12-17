@@ -106,6 +106,28 @@ def _base_kwargs() -> dict[str, Any]:
     }
 
 
+def test_distinct_feed_recoveries_are_not_coalesced() -> None:
+    kwargs = _base_kwargs()
+    ended_episode = {
+        "triggered": False,
+        "trigger_after_s": 30.0,
+        "episode_started_at_ts": 100.0,
+        "ended_episode_duration_s": 35.0,
+    }
+    second = {**ended_episode, "episode_started_at_ts": 150.0}
+    states = iter([ended_episode, {"triggered": False}, second])
+    kwargs["resolve_primary_feed_derisk_state_func"] = lambda runtime: next(states)
+    kwargs["should_emit_runtime_info_log_func"] = lambda *args, **kwargs: False
+    for _ in range(3):
+        build_netting_execution_context(**cast(Any, kwargs))
+
+    key = "PRIMARY_FEED_DERISK_EPISODE_ENDED"
+    assert [entry for entry in kwargs["logger"].entries if entry[1] == key] == [
+        ("info", key, ended_episode),
+        ("info", key, second),
+    ]
+
+
 def test_build_netting_execution_context_collects_global_controls(monkeypatch) -> None:
     monkeypatch.setenv("AI_TRADING_DERISK_ON_SLO_BREACH_ENABLED", "0")
     monkeypatch.setenv("AI_TRADING_GATE_AUTO_DISABLE_SUPPRESS_ON_RUNTIME_GONOGO_FAIL", "0")

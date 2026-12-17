@@ -1,5 +1,21 @@
 # Current handoff
 
+## December 17, 2026 · Paper close report and quote diagnostics candidate
+
+Local branch `codex/close-report` from `9789499e0`. Dedicated dated cash
+report and optional offline systemd units, shared history-only discrepancy
+reason, quote observation attribution and episode-end logging. See
+`docs/OPERATIONS.md`. No risk settings, policy, live jobs or scheduling
+changed. Independent static review found no remaining blockers.
+
+Isolated `bash scripts/agent_validate_changed.sh --skip-runtime-smoke`
+passed 290 selected tests including health and non-sending incident checks.
+After additional partial-write tests, the focused accounting run passed 45
+tests (overlapping). Synthetic CLI and systemd verification passed.
+No full suite or live smoke. Pending owner decision on publication.
+Before any activation, verify installed ledger paths and unit restrictions.
+Keep the legacy full-refresh timer unchanged.
+
 ## December 15, 2026 · Paper accounting candidate
 
 Isolated worktree only. No deployment, historical rewrite or policy change.

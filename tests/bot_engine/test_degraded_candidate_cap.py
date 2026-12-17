@@ -149,7 +149,48 @@ def test_primary_feed_derisk_state_resets_when_fallback_clears(monkeypatch):
 
     assert healthy["triggered"] is False
     assert healthy["duration_s"] == pytest.approx(0.0)
+    assert healthy["episode_started_at_ts"] == 200.0
+    assert healthy["ended_episode_duration_s"] == 20.0
     assert runtime.state.get(bot_engine._PRIMARY_FEED_DERISK_SINCE_TS_KEY) is None
+    assert bot_engine._resolve_primary_feed_derisk_state(runtime)["ended_episode_duration_s"] is None
+
+
+def test_primary_feed_derisk_attributes_the_retained_quote_age(monkeypatch):
+    runtime = SimpleNamespace(state={})
+    age_observation = {
+        "symbol": "AAPL",
+        "source": "alpaca",
+        "observed_at": "2026-12-16T14:30:04+00:00",
+        "quote_timestamp": "2026-12-16T14:30:00+00:00",
+    }
+    latest_observation = {
+        "symbol": "AAPL",
+        "source": "backup",
+        "observed_at": "2026-12-16T14:30:05+00:00",
+        "quote_timestamp": None,
+    }
+    monkeypatch.setenv("QUOTE_MAX_AGE_MS", "2000")
+    monkeypatch.setenv("AI_TRADING_PRIMARY_FEED_DERISK_ENABLED", "1")
+    monkeypatch.setattr(bot_engine.runtime_state, "observe_data_provider_state", dict)
+    monkeypatch.setattr(
+        bot_engine.runtime_state,
+        "observe_quote_status",
+        lambda: {
+            "synthetic": False,
+            "quote_age_ms": 4000.0,
+            "quote_observation": latest_observation,
+            "quote_age_ms_observation": age_observation,
+            "quote_synthetic_observation": latest_observation,
+        },
+    )
+
+    result = bot_engine._resolve_primary_feed_derisk_state(runtime)
+
+    assert result["fallback_active"] is False
+    assert result["quote_stale"] is True
+    assert result["quote_observation"] == latest_observation
+    assert result["quote_age_observation"] == age_observation
+    assert result["episode_started_at_ts"] is not None
 
 
 def test_primary_feed_derisk_suppresses_when_backup_is_healthy(monkeypatch):

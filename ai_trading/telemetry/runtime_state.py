@@ -484,8 +484,24 @@ def update_quote_status(
             pass
     if quote_timestamp is not None:
         updates["quote_timestamp"] = str(quote_timestamp)
-        if bid is not None and ask is not None:
-            updates["quote_observed_at"] = _now_iso()
+    observed_at = _now_iso()
+    if quote_timestamp is not None and bid is not None and ask is not None:
+        updates["quote_observed_at"] = observed_at
+    observation = {
+        "symbol": updates.get("symbol"),
+        "source": updates.get("source"),
+        "observed_at": observed_at,
+        "quote_timestamp": updates.get("quote_timestamp"),
+    }
+    # The merged policy snapshot can retain values from earlier updates.
+    # Preserve the observation that supplied each quote quality input.
+    updates["quote_observation"] = observation
+    if "age_sec" in updates:
+        updates["quote_age_sec_observation"] = observation
+    if "quote_age_ms" in updates:
+        updates["quote_age_ms_observation"] = observation
+    if "synthetic" in updates:
+        updates["quote_synthetic_observation"] = observation
     if spread_bps is not None:
         try:
             updates["spread_bps"] = max(0.0, float(spread_bps))
