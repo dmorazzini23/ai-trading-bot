@@ -1,5 +1,20 @@
 # Current handoff
 
+## December 18, 2026 · Paper close service isolation candidate
+
+Local branch `codex/paper-close-isolation` from `455989e81`. Home access
+limited to two read-only mounts. Socket calls denied. Independent review
+flagged same-account process access, addressed by masking `/proc`.
+Follow-up review found no remaining blocker within scope.
+
+Isolated `bash scripts/agent_validate_changed.sh --skip-runtime-smoke`
+passed 52 selected tests including the new service checks, health and
+non-sending incident checks. Offline systemd verification passed for both
+units. A separate synthetic namespace and syscall filter probe denied
+socket operations and matched two fills with private output. No full
+suite, real systemd launch or live smoke. See `docs/OPERATIONS.md` for
+the pending launch check. Timer, runtime and policy unchanged.
+
 ## December 17, 2026 · Paper close report and quote diagnostics candidate
 
 Local branch `codex/close-report` from `9789499e0`. Dedicated dated cash

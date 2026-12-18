@@ -38,6 +38,20 @@ position boundary JSONL and trade history Parquet under
 `/var/lib/ai-trading-bot/runtime`. Confirm those paths match the deployment
 before enabling the timer. Packaging the units does not enable them.
 
+The packaged service hides home directories except for read-only mounts
+of the application package and virtual environment. It masks `/proc` and
+the bot's runtime environment directory, ignores Python user settings and
+denies socket creation and network calls, including Unix socket pairs.
+Keep the package and virtual environment free of credentials. The service
+still shares the bot's Unix account and can read other accessible files
+outside the masked paths. Run only trusted code.
+
+Before enabling the timer, verify the actual systemd launch separately
+with synthetic ledgers, private output and no access to production data.
+Confirm that the installed interpreter resolves inside the restricted
+filesystem and that the report matches the fixture. Keep the timer
+disabled if systemd cannot apply the restrictions.
+
 Check `/var/lib/ai-trading-paper-close/paper-close-YYYY-MM-DD.json` for the
 exact exchange date. A matched report contains local gross cash and leaves
 net cash null when fee evidence is incomplete. `no_fill_records` makes no

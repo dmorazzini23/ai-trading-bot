@@ -11,12 +11,20 @@ StateDirectoryMode=0700
 UMask=0077
 Environment=AI_TRADING_DATA_DIR=/tmp/paper-close
 Environment=AI_TRADING_LOG_DIR=/tmp/paper-close/logs
-ExecStart=/home/aiuser/ai-trading-bot/venv/bin/python -B -m ai_trading.tools.paper_close_report --runtime /var/lib/ai-trading-bot/runtime --output /var/lib/ai-trading-paper-close
+ExecStart=/home/aiuser/ai-trading-bot/venv/bin/python -E -s -B -m ai_trading.tools.paper_close_report --runtime /var/lib/ai-trading-bot/runtime --output /var/lib/ai-trading-paper-close
 NoNewPrivileges=true
 ProtectSystem=strict
-InaccessiblePaths=-/home/aiuser/ai-trading-bot/.env -/run/ai-trading-bot
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/aiuser/ai-trading-bot/ai_trading /home/aiuser/ai-trading-bot/venv
+# Same-account process roots and environments could expose hidden files.
+InaccessiblePaths=/proc -/run/ai-trading-bot
 PrivateTmp=true
 PrivateNetwork=true
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=none
+# Deny local sockets too. Return EPERM to optional library probes.
+SystemCallArchitectures=native
+SystemCallFilter=~@network-io io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
+RestrictNamespaces=yes
 Nice=10
 TimeoutStartSec=5min
