@@ -51,6 +51,7 @@ from ai_trading.execution.guards import (
     can_execute,
     quote_fresh_enough,
 )
+from ai_trading.execution.quote_freshness import PassiveQuoteCheck, latest_quote, quote_time, single_attempt_submit
 from ai_trading.execution.passive_reprice import (
     deterministic_passive_reprice_id,
     passive_reprice_root_client_order_id,
@@ -926,6 +927,15 @@ def _max_quote_staleness_seconds() -> int:
         return 60
 
 
+def _passive_paper_request(kwargs: Mapping[str, Any]) -> bool:
+    if isinstance(kwargs.get("_passive_check"), PassiveQuoteCheck):
+        return True
+    for source in (kwargs, kwargs.get("annotations"), kwargs.get("metadata")):
+        if isinstance(source, Mapping) and str(source.get("paper_sampling_policy")).strip().lower() == "passive_only":
+            return True
+    return False
+
+
 def _quote_gate_max_age_ms() -> float:
     """Return maximum tolerated quote age for execution gates."""
 
@@ -942,31 +952,9 @@ def _quote_gate_max_age_ms() -> float:
 
 
 def _recorded_quote_age_ms(ts_value: Any, *, now: datetime) -> float | None:
-    """Return a quote's age in ms at ``now``, for logs and records only.
-
-    ``ts_value`` is an aware ``datetime`` or an ISO-8601 string with a UTC
-    offset; a naive, unparsable or missing timestamp gives ``None``. The age
-    is not clamped: a quote stamped after ``now`` gives a negative age. No
-    execution gate reads this value; they read ``quote_age_ms``, which
-    ``execute_order`` derives only from a ``datetime`` timestamp.
-    """
-
-    if isinstance(ts_value, str):
-        try:
-            parsed = datetime.fromisoformat(ts_value.strip())
-        except ValueError:
-            return None
-    elif isinstance(ts_value, datetime):
-        parsed = ts_value
-    else:
-        return None
-    try:
-        if parsed.utcoffset() is None:
-            return None
-        age_ms = (now - parsed).total_seconds() * 1000.0
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return age_ms if math.isfinite(age_ms) else None
+    """Signed age using the same aware timestamp parser as entry gates."""
+    parsed = quote_time(ts_value)
+    return None if parsed is None else (now - parsed).total_seconds() * 1000.0
 
 
 def _safe_decimal(value: Any) -> Decimal:
@@ -3685,8 +3673,9 @@ class ExecutionEngine:
         symbol: str,
         side: str | None,
         quantity: int,
+        replacement: bool = True,
     ) -> tuple[str, str | None] | None:
-        """Return ``(gate, detail)`` of the first entry gate that blocks a replacement.
+        """Check current entry gates for a replacement or refreshed initial bid.
 
         A replacement is a new opening bid, so it passes the checks a first
         sampling entry passes, through the same functions: the halt and safe
@@ -3725,7 +3714,7 @@ class ExecutionEngine:
             self._get_account_snapshot(),
             now=datetime.now(UTC),
         )
-        if any(value is None for value in account_risk.values()):
+        if replacement and any(value is None for value in account_risk.values()):
             return "account_reading_unavailable", None
         decision = account_loss_limit_block(
             cfg=cfg,
@@ -3991,6 +3980,7 @@ class ExecutionEngine:
                     symbol=symbol,
                     side=side or "buy",
                     fallback_price=None,
+                    strict_timestamp=True,
                 )
             except LIVE_TRADING_FALLBACK_EXC as exc:
                 logger.warning(
@@ -4099,6 +4089,11 @@ class ExecutionEngine:
                     "action": "cancel",
                     "reason": "reprice_plan_not_durable",
                 }
+            # The replacement already consumed its single quote lookup. Only
+            # check expiry at the broker boundary, never reprice the durable plan.
+            replacement_payload["_reprice_deadline"] = (
+                quote_ts, float(config.get("quote_max_age_ms") or 0.0)
+            )
             submit_attempted = True
         finally:
             if not submit_attempted:
@@ -19324,6 +19319,9 @@ class ExecutionEngine:
                     },
                 )
                 continue
+            problem = self._paper_send_block(order_data)
+            if problem:
+                return {"status": "skipped", "reason": problem}
             # This send, not the failed primary call, is the order's broker
             # send time; execute_order reads it back by client order id.
             self._last_broker_send = (
@@ -19758,6 +19756,11 @@ class ExecutionEngine:
                 quantity=quantity,
                 closing_position=closing_position,
             )
+        if (
+            not closing_position and _passive_paper_request(kwargs)
+            and normalize_execution_mode(getattr(self, "execution_mode", "paper")) == "paper"
+        ):
+            return {"status": "skipped", "reason": "passive_limit_required"}
         kwargs.pop("closing_position", None)
         kwargs.pop("close_position", None)
         kwargs.pop("reduce_only", None)
@@ -21039,7 +21042,9 @@ class ExecutionEngine:
                 or quote_payload.get("timestamp")
                 or quote_payload.get("t")
             )
-            if hasattr(ts_candidate, "isoformat"):
+            if not closing_position and normalize_execution_mode(getattr(self, "execution_mode", "paper")) == "paper":
+                quote_ts = quote_time(ts_candidate)
+            elif hasattr(ts_candidate, "isoformat"):
                 quote_ts = ts_candidate  # type: ignore[assignment]
             if isinstance(quote_payload, Mapping):
                 synthetic_quote = bool(quote_payload.get("synthetic"))
@@ -21108,6 +21113,29 @@ class ExecutionEngine:
         failure_status: int | None = None
         error_meta: dict[str, Any] = {}
         order_type_initial = str(order_data.get("type", "limit")).lower()
+        check = kwargs.get("_passive_check")
+        tags = kwargs.get("annotations")
+        if not isinstance(tags, Mapping):
+            tags = {}
+        if (
+            not closing_position and _passive_paper_request(kwargs)
+            and normalize_execution_mode(getattr(self, "execution_mode", "paper")) == "paper"
+            and not isinstance(check, PassiveQuoteCheck)
+        ):
+            # Direct limit submissions have no prior engine proof.
+            evidence = kwargs.get("quote") or tags.get("quote")
+            limit_ms = _quote_gate_max_age_ms()
+            try:
+                settings = get_trading_config()
+                if str(getattr(settings, "degraded_feed_mode", "widen")).lower() != "widen":
+                    limit_ms = min(limit_ms, max(0, int(getattr(settings, "min_quote_freshness_ms", 1500))))
+            except LIVE_TRADING_FALLBACK_EXC:
+                return {"status": "skipped", "reason": "invalid_quote_settings"}
+            check = PassiveQuoteCheck.from_quote(symbol, evidence or {}, limit_ms)
+            if check is None:
+                return {"status": "skipped", "reason": "invalid_quote"}
+        if isinstance(check, PassiveQuoteCheck) and not closing_position:
+            order_data["_passive_check"] = check
         result: dict[str, Any] | None = None
         try:
             result = self._execute_with_retry(self._submit_order_to_alpaca, order_data)
@@ -21139,6 +21167,7 @@ class ExecutionEngine:
             )
             should_retry_market = (
                 using_fallback_price
+                and check is None
                 and order_type_initial in {"limit", "stop_limit"}
                 and any(token in detail_search for token in error_tokens)
             )
@@ -21211,6 +21240,8 @@ class ExecutionEngine:
         execution_time = time.time() - start_time
         self.stats["total_execution_time"] += execution_time
         self.stats["total_orders"] += 1
+        if isinstance(result, Mapping) and result.get("status") == "skipped":
+            return result
         if result:
             self.stats["successful_orders"] += 1
         else:
@@ -22080,6 +22111,77 @@ class ExecutionEngine:
         elif isinstance(annotations.get("quote"), Mapping):
             quote_payload_for_provider = annotations.get("quote")
 
+        paper_sampling_policy_token = str(
+            kwargs.get("paper_sampling_policy")
+            or annotations.get("paper_sampling_policy")
+            or (
+                metadata_raw.get("paper_sampling_policy")
+                if isinstance(metadata_raw, Mapping)
+                else None
+            )
+            or ""
+        ).strip().lower()
+        passive_sampling_entry = bool(
+            not closing_position and paper_sampling_policy_token == "passive_only"
+        )
+        try:
+            cfg = get_trading_config()
+        except LIVE_TRADING_FALLBACK_EXC:
+            cfg = None
+        min_quote_fresh_ms = 1500
+        degraded_mode = "widen"
+        degraded_widen_bps = 8
+        if cfg is not None:
+            try:
+                min_quote_fresh_ms = max(0, int(getattr(cfg, "min_quote_freshness_ms", min_quote_fresh_ms)))
+            except (TypeError, ValueError):
+                min_quote_fresh_ms = 1500
+            mode_candidate = getattr(cfg, "degraded_feed_mode", degraded_mode)
+            if isinstance(mode_candidate, str) and mode_candidate.strip():
+                degraded_mode = mode_candidate.strip().lower()
+            if degraded_mode not in {"block", "widen", "hard_block"}:
+                degraded_mode = "block"
+            try:
+                degraded_widen_bps = max(0, int(getattr(cfg, "degraded_feed_limit_widen_bps", degraded_widen_bps)))
+            except (TypeError, ValueError):
+                degraded_widen_bps = 0
+            try:
+                require_realtime_nbbo = bool(getattr(cfg, "execution_require_realtime_nbbo", require_realtime_nbbo))
+            except LIVE_TRADING_FALLBACK_EXC:
+                require_realtime_nbbo = True
+            try:
+                market_on_degraded = bool(getattr(cfg, "execution_market_on_degraded", market_on_degraded))
+            except LIVE_TRADING_FALLBACK_EXC:
+                market_on_degraded = False
+
+        paper_entry = not closing_position and normalize_execution_mode(getattr(self, "execution_mode", "paper")) == "paper"
+        passive_check: PassiveQuoteCheck | None = None
+        if passive_sampling_entry and paper_entry:
+            if order_type_normalized != "limit":
+                self._skip_submit(
+                    symbol=symbol, side=mapped_side, reason="passive_limit_required",
+                    order_type=order_type_normalized, submit_started_at=submit_started_at,
+                )
+                return None
+            age_limit = _quote_gate_max_age_ms()
+            if degraded_mode in {"block", "hard_block"}:
+                age_limit = min(age_limit, float(min_quote_fresh_ms))
+            passive_check = PassiveQuoteCheck.from_quote(symbol, quote_payload_for_provider or {}, age_limit)
+            problem = "invalid_quote" if passive_check is None else passive_check.validate(
+                lambda: self._refresh_passive_quote(symbol)
+            )
+            if problem or passive_check is None:
+                if passive_check is not None:
+                    logger.info("PAPER_ENTRY_QUOTE_TIMING", extra=passive_check.timing(problem))
+                self._skip_submit(
+                    symbol=symbol, side=mapped_side, reason="passive_quote_invalid",
+                    detail=problem, order_type=order_type_normalized, submit_started_at=submit_started_at,
+                )
+                return None
+            if passive_check.refreshed:
+                quote_payload_for_provider = {**(quote_payload_for_provider or {}), "ts": passive_check.timestamp}
+                annotations["quote"] = quote_payload_for_provider
+
         quote_provider_source = None
         if isinstance(quote_payload_for_provider, Mapping):
             if bid is None:
@@ -22091,19 +22193,17 @@ class ExecutionEngine:
                 or quote_payload_for_provider.get("timestamp")
                 or quote_payload_for_provider.get("t")
             )
-            if quote_ts is None and hasattr(ts_candidate, "isoformat"):
+            recorded_quote_age_ms = _recorded_quote_age_ms(ts_candidate, now=datetime.now(UTC))
+            # Preserve the existing exit path, including protective fallback pricing.
+            if paper_entry:
+                quote_ts = quote_time(ts_candidate)
+                quote_age_ms = recorded_quote_age_ms
+            elif hasattr(ts_candidate, "isoformat"):
                 quote_ts = ts_candidate  # type: ignore[assignment]
                 try:
-                    quote_age_ms = max(
-                        0.0,
-                        (datetime.now(UTC) - quote_ts.astimezone(UTC)).total_seconds() * 1000.0,
-                    )
+                    quote_age_ms = max(0.0, (datetime.now(UTC) - quote_ts.astimezone(UTC)).total_seconds() * 1000.0)
                 except LIVE_TRADING_FALLBACK_EXC:
-                    quote_age_ms = quote_age_ms
-            # Also parses the ISO-string ts the gate path above skips.
-            recorded_quote_age_ms = _recorded_quote_age_ms(
-                ts_candidate, now=datetime.now(UTC)
-            )
+                    logger.debug("QUOTE_TIMESTAMP_UNAVAILABLE", exc_info=True)
             if not synthetic_quote:
                 synthetic_quote = bool(quote_payload_for_provider.get("synthetic"))
                 quote_details = quote_payload_for_provider.get("details")
@@ -22233,36 +22333,6 @@ class ExecutionEngine:
         quote_type = "synthetic" if synthetic_quote else ("nbbo" if provider_for_log == "alpaca" else "fallback")
         age_ms_int = int(round(quote_age_ms)) if quote_age_ms is not None else -1
         age_ms_log: int | None = age_ms_int if age_ms_int >= 0 else None
-
-        try:
-            cfg = get_trading_config()
-        except LIVE_TRADING_FALLBACK_EXC:
-            cfg = None
-        min_quote_fresh_ms = 1500
-        degraded_mode = "widen"
-        degraded_widen_bps = 8
-        if cfg is not None:
-            try:
-                min_quote_fresh_ms = max(0, int(getattr(cfg, "min_quote_freshness_ms", min_quote_fresh_ms)))
-            except (TypeError, ValueError):
-                min_quote_fresh_ms = 1500
-            mode_candidate = getattr(cfg, "degraded_feed_mode", degraded_mode)
-            if isinstance(mode_candidate, str) and mode_candidate.strip():
-                degraded_mode = mode_candidate.strip().lower()
-            if degraded_mode not in {"block", "widen", "hard_block"}:
-                degraded_mode = "block"
-            try:
-                degraded_widen_bps = max(0, int(getattr(cfg, "degraded_feed_limit_widen_bps", degraded_widen_bps)))
-            except (TypeError, ValueError):
-                degraded_widen_bps = 0
-            try:
-                require_realtime_nbbo = bool(getattr(cfg, "execution_require_realtime_nbbo", require_realtime_nbbo))
-            except LIVE_TRADING_FALLBACK_EXC:
-                require_realtime_nbbo = True
-            try:
-                market_on_degraded = bool(getattr(cfg, "execution_market_on_degraded", market_on_degraded))
-            except LIVE_TRADING_FALLBACK_EXC:
-                market_on_degraded = False
 
         degrade_due_age = quote_age_ms is not None and quote_age_ms > float(min_quote_fresh_ms)
         try:
@@ -22862,19 +22932,6 @@ class ExecutionEngine:
         # submit path as a DAY limit at the bid) goes out as built: neither the
         # smart router nor the low fill-probability action may change its order
         # type, time in force or limit.
-        paper_sampling_policy_token = str(
-            kwargs.get("paper_sampling_policy")
-            or annotations.get("paper_sampling_policy")
-            or (
-                metadata_raw.get("paper_sampling_policy")
-                if isinstance(metadata_raw, Mapping)
-                else None
-            )
-            or ""
-        ).strip().lower()
-        passive_sampling_entry = bool(
-            not closing_position and paper_sampling_policy_token == "passive_only"
-        )
         passive_sampling_suppressed_action: str | None = None
         if passive_sampling_entry and order_type_normalized in {"limit", "stop_limit"}:
             smart_route_context = {
@@ -23675,6 +23732,8 @@ class ExecutionEngine:
         order_kwargs["using_fallback_price"] = using_fallback_price
         order_kwargs["price_hint"] = price_hint
         order_kwargs["capacity_prechecked"] = True
+        if passive_check is not None:
+            order_kwargs["_passive_check"] = passive_check
         if annotations:
             order_kwargs["annotations"] = annotations
 
@@ -24037,6 +24096,7 @@ class ExecutionEngine:
                 fallback_market_retry_enabled = bool(env_flag) if env_flag is not None else False
             retry_allowed = (
                 fallback_market_retry_enabled
+                and passive_check is None
                 and using_fallback_price
                 and order_type_submitted in {"limit", "stop_limit"}
             )
@@ -25509,7 +25569,8 @@ class ExecutionEngine:
             "side": lifecycle_side,
             "order_id": str(order_id_display) if order_id_display is not None else None,
             # Read back by submit_runtime for a passive sample's TCA row.
-            "recorded_quote_age_ms": recorded_quote_age_ms,
+            "recorded_quote_age_ms": passive_check.send_age_ms if passive_check else recorded_quote_age_ms,
+            "initial_quote_age_ms": recorded_quote_age_ms,
         }
 
         logger.info(
@@ -34738,6 +34799,51 @@ class ExecutionEngine:
                 return False
         return True
 
+    def _paper_send_block(self, order_data: Mapping[str, Any]) -> str | None:
+        """Check the approved book on every actual broker route."""
+        deadline = order_data.get("_reprice_deadline")
+        if deadline is not None:
+            age = _recorded_quote_age_ms(deadline[0], now=datetime.now(UTC))
+            if age is None or not 0 <= age <= deadline[1]:
+                return "reprice_quote_expired"
+        check = order_data.get("_passive_check")
+        if not isinstance(check, PassiveQuoteCheck):
+            return None
+        price = _safe_float(order_data.get("limit_price"))
+        if (
+            order_data.get("symbol") != check.symbol
+            or _semantic_order_side(order_data.get("side")) != "buy"
+            or order_data.get("type") != "limit"
+            or self._resolve_time_in_force(order_data.get("time_in_force")) != "day"
+            or price is None or not 0 < price <= check.bid
+        ):
+            return "passive_order_changed"
+        problem = check.validate(lambda: self._refresh_passive_quote(check.symbol))
+        if not problem and check.refreshed:
+            # Recheck current entry safety without allocating a second slot.
+            try:
+                blocked = self._paper_sampling_reprice_entry_block(
+                    symbol=check.symbol, side="buy", quantity=int(order_data["quantity"]), replacement=False,
+                )
+                if blocked:
+                    problem = blocked[0]
+            except LIVE_TRADING_FALLBACK_EXC:
+                problem = "entry_recheck_failed"
+        logger.info("PAPER_ENTRY_QUOTE_TIMING", extra=check.timing(problem))
+        check.send_age_ms = check.age_ms()
+        if problem or not 0 <= check.send_age_ms <= check.max_age_ms:
+            return problem or "passive_quote_expired"
+        return None
+
+    def _refresh_passive_quote(self, symbol: str) -> Mapping[str, Any]:
+        """One SDK call, requiring an exact symbol match on the original broker."""
+        quote = latest_quote(self.ctx.data_client, symbol)
+        return {
+            "symbol": quote.symbol, "bid": quote.bid_price, "ask": quote.ask_price,
+            "ts": quote.timestamp, "source": "broker_nbbo",
+            "synthetic": getattr(quote, "synthetic", False),
+        }
+
     def _submit_order_to_alpaca(self, order_data: dict[str, Any]) -> dict[str, Any]:
         """Submit an order using Alpaca TradingClient."""
 
@@ -34963,21 +35069,6 @@ class ExecutionEngine:
         market_cls, limit_cls, side_enum, tif_enum = _ensure_request_models()
         if side_enum is None or tif_enum is None or market_cls is None or limit_cls is None:
             raise RuntimeError("Alpaca request models unavailable")
-        logger.info(
-            "ALPACA_ORDER_SUBMIT_ATTEMPT",
-            extra={
-                "symbol": order_data.get("symbol"),
-                "side": order_data.get("side"),
-                "qty": qty_payload,
-                "notional": str(notional_decimal) if notional_decimal is not None else None,
-                "order_type": order_type,
-                "time_in_force": tif_token,
-                "client_order_id": order_data.get("client_order_id"),
-                "closing_position": closing_position,
-                "limit_price": order_data.get("limit_price"),
-                "extended_hours": order_data.get("extended_hours"),
-            },
-        )
         try:
             if resp is None:
                 semantic_side = _semantic_order_side(order_data.get("side")) or "buy"
@@ -35030,8 +35121,39 @@ class ExecutionEngine:
                             req = limit_cls(limit_price=order_data["limit_price"], **common_kwargs)
                     else:
                         raise
-                self._last_broker_send = (client_order_id_text, datetime.now(UTC))
-                resp = self.trading_client.submit_order(order_data=req)
+                problem = self._paper_send_block(order_data)
+                if problem:
+                    return {"status": "skipped", "reason": problem}
+                logger.info(
+                    "ALPACA_ORDER_SUBMIT_ATTEMPT",
+                    extra={
+                        "symbol": order_data.get("symbol"),
+                        "side": order_data.get("side"),
+                        "qty": qty_payload,
+                        "notional": str(notional_decimal) if notional_decimal is not None else None,
+                        "order_type": order_type,
+                        "time_in_force": tif_token,
+                        "client_order_id": order_data.get("client_order_id"),
+                        "closing_position": closing_position,
+                        "limit_price": order_data.get("limit_price"),
+                        "extended_hours": order_data.get("extended_hours"),
+                    },
+                )
+                check = order_data.get("_passive_check")
+                submit_order = (
+                    single_attempt_submit(self.trading_client)
+                    if isinstance(check, PassiveQuoteCheck) or "_reprice_deadline" in order_data
+                    else self.trading_client.submit_order
+                )
+                sent_at = datetime.now(UTC)
+                if isinstance(check, PassiveQuoteCheck):
+                    check.send_age_ms = (sent_at - check.timestamp).total_seconds() * 1000
+                    if not 0 <= check.send_age_ms <= check.max_age_ms:
+                        return {"status": "skipped", "reason": "passive_quote_expired"}
+                elif order_data.get("_reprice_deadline") and self._paper_send_block(order_data):
+                    return {"status": "skipped", "reason": "reprice_quote_expired"}
+                self._last_broker_send = (client_order_id_text, sent_at)
+                resp = submit_order(order_data=req)
             if resp is None:
                 recovered = self._lookup_order_by_client_order_id(
                     client_order_id_text,

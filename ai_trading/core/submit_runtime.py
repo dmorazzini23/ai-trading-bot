@@ -221,9 +221,8 @@ def _attach_passive_quote_at_submit(be: Any, quote: Mapping[str, Any]) -> None:
     """Name the quote an admitted passive sample was priced from.
 
     The netting submit path copies it to the order's TCA row beside the
-    arrival quote when its ``client_order_id`` is that order's. When the
-    engine measured that quote's age as it built the order, the age is
-    named too, as ``quote_age_ms``.
+    arrival quote when its ``client_order_id`` is that order's. The engine
+    reports the age at broker submission as ``quote_age_ms``.
     """
     outcome = getattr(be._exec_engine, "_last_submit_outcome", None)
     if isinstance(outcome, dict):
@@ -359,6 +358,11 @@ def _resolve_execution_intent_context(
     now = datetime.now(UTC)
     current_qty = int(be._current_qty(ctx, symbol))
     opening_trade = _is_opening_trade(side=side_norm, current_qty=current_qty)
+    paper_entry = (
+        opening_trade and not urgent_exit and not protective_exit
+        and str(getattr(cfg, "execution_mode", "")).lower() == "paper"
+        and bool(getattr(cfg, "paper_sampling_enabled", False))
+    )
     auth_forbidden_retry_after = be._auth_forbidden_cooldown_remaining_seconds(
         be.state,
         symbol=symbol,
@@ -387,6 +391,7 @@ def _resolve_execution_intent_context(
         submit_quote_ts,
     ) = be._resolve_order_quote_basis(
         ctx,
+        **({"strict_timestamp": True} if paper_entry else {}),
         symbol=symbol,
         side=side_norm,
         fallback_price=price,
@@ -455,7 +460,8 @@ def _resolve_execution_intent_context(
     else:
         quote_quality_ok = all(value is not None for value in quote_fields)
     intent_context = build_execution_intent_context(
-        now=now,
+        # The lookup can finish after the original snapshot of the clock.
+        now=datetime.now(UTC) if paper_entry else now,
         salt=str(getattr(cfg, "seed", "seed")),
         symbol=symbol,
         side=intent_side,
@@ -1033,6 +1039,8 @@ def submit_order_runtime(
         # the quote the limit is priced from, not the caller's arrival quote.
         pricing_quote = _mapping_dict(intent_context.order_annotations.get("quote"))
         pricing_quote.update({"bid": float(passive_bid), "ask": float(passive_ask)})
+        if "approved_max_age_ms" in pretrade_details:
+            pricing_quote["approved_max_age_ms"] = pretrade_details["approved_max_age_ms"]
         annotations["quote"] = pricing_quote
         passive_sampling_quote = {
             "client_order_id": intent_context.client_order_id,
@@ -1140,6 +1148,9 @@ def submit_order_runtime(
         float(submit_snapshot.get("submit_arrival_price") or price),
     )
     if passive_sampling_limit is not None:
+        # Only the submit quote priced this limit.
+        if "quote" in engine_kwargs:
+            engine_kwargs["quote"] = merged_annotations["quote"]
         engine_kwargs["order_type"] = "limit"
         engine_kwargs["limit_price"] = float(passive_sampling_limit)
         engine_kwargs["time_in_force"] = "day"

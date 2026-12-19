@@ -562,6 +562,14 @@ def test_pretrade_blocks_symbol_session_quote_age(
     assert details["quote_age_ms"] == 600.0
     assert details["max_quote_age_ms"] == 450.0
 
+    from dataclasses import replace
+
+    allowed, _, details = validate_pretrade(
+        replace(intent, opening_trade=True, quote_age_ms=100.0),
+        cfg=cfg, ledger=ledger, rate_limiter=limiter,
+    )
+    assert allowed and details["approved_max_age_ms"] == 450.0
+
 
 def test_pretrade_live_cost_model_blocks_above_adaptive_spread(
     monkeypatch: pytest.MonkeyPatch,

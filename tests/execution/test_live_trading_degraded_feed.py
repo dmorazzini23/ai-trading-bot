@@ -801,72 +801,14 @@ def _run_sampling_order_recording_gate_inputs(
     return engine, result, seen
 
 
-def _sent_order_fields(engine: DummyLiveEngine) -> dict[str, object]:
-    assert engine.last_submitted is not None
-    return {
-        key: value
-        for key, value in engine.last_submitted.items()
-        if key != "client_order_id"
-    }
-
-
-def test_fifteen_second_old_iso_quote_is_sent_as_before_with_gate_inputs_unchanged(
-    monkeypatch, caplog
-) -> None:
-    stale_ts = (datetime.now(UTC) - timedelta(seconds=15)).isoformat()
-
-    # The same order whose quote has no timestamp: what the gates and the
-    # broker saw for an ISO-string ts before the age was recorded.
-    baseline_engine, baseline_result, baseline_seen = _run_sampling_order_recording_gate_inputs(
-        monkeypatch, caplog, None
-    )
-    runtime_state.reset_quote_status()
-    runtime_state.reset_data_provider_state()
-    caplog.clear()
+@pytest.mark.parametrize("encoding", ["datetime", "offset", "utc"])
+def test_stale_quote_reaches_the_same_age_gate(monkeypatch, caplog, encoding) -> None:
+    stamp = datetime.now(UTC) - timedelta(seconds=15)
+    value = stamp if encoding == "datetime" else stamp.isoformat()
+    if encoding == "utc":
+        value = stamp.isoformat().replace("+00:00", "Z")
     engine, result, seen = _run_sampling_order_recording_gate_inputs(
-        monkeypatch, caplog, stale_ts
-    )
-
-    assert baseline_result is not None
-    assert result is not None
-    # Same order sent: price, size, type, side, time in force.
-    assert _sent_order_fields(engine) == _sent_order_fields(baseline_engine)
-    assert engine.last_submitted["limit_price"] == pytest.approx(347.28)
-    assert engine.last_submitted["type"] == "limit"
-    # Every age consumer was called as for the baseline, with no age.
-    assert dict(seen) == dict(baseline_seen)
-    assert seen["_execution_profile_context"] == [None]
-    assert seen["_queue_pressure_context"] == [None]
-    assert seen["_estimate_passive_fill_probability"] == [None]
-    assert all(value is None for values in seen.values() for value in values)
-    # The quote state the runtime publishes carries no age either.
-    quote_state = runtime_state.observe_quote_status()
-    assert quote_state.get("quote_age_ms") is None
-    assert quote_state.get("quote_timestamp") is None
-    assert quote_state["allowed"] is True
-    assert not any(
-        rec.msg in {"QUOTE_QUALITY_BLOCKED", "DEGRADED_FEED_BLOCK_ENTRY", "ORDER_SKIPPED_PRICE_GATED"}
-        for rec in caplog.records
-    )
-    assert engine._session_quote_age_ms_history == baseline_engine._session_quote_age_ms_history
-
-    # The age is recorded: in LIMIT_BASIS and in the submit outcome.
-    limit_record = next(rec for rec in caplog.records if rec.msg == "LIMIT_BASIS")
-    assert limit_record.degraded is False
-    assert 15000 <= limit_record.age_ms < 20000
-    recorded = engine._last_submit_outcome["recorded_quote_age_ms"]
-    assert 15000.0 <= recorded < 20000.0
-    assert limit_record.age_ms == int(round(recorded))
-    assert baseline_engine._last_submit_outcome["recorded_quote_age_ms"] is None
-
-
-def test_fifteen_second_old_datetime_quote_is_still_blocked_by_the_age_gate(
-    monkeypatch, caplog
-) -> None:
-    # The same config blocks the order when the age does reach the gates, so
-    # the test above would fail if the recorded age leaked into them.
-    engine, result, seen = _run_sampling_order_recording_gate_inputs(
-        monkeypatch, caplog, datetime.now(UTC) - timedelta(seconds=15)
+        monkeypatch, caplog, value
     )
 
     assert result is None
