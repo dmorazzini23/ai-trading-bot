@@ -223,8 +223,11 @@ def test_prelude_decision_time_follows_arrival_quote_not_cycle_start() -> None:
     assert evidence["raw_quote_ask"] == 100.5
     assert evidence["quote_source"] == "broker_nbbo"
     assert 200.0 <= evidence["quote_age_ms"] < 1000.0
-    # The pretrade gate input is intentionally unchanged (still cycle-relative).
-    assert result.execution_intent_context.pretrade_intent.quote_age_ms == 0.0
+    # Passive paper entries must use the observation clock even when the
+    # quote arrived after the cycle began.
+    expected_age_ms = (decision_ts - arrival_quote_ts).total_seconds() * 1000.0
+    assert result.execution_intent_context.pretrade_intent.quote_age_ms == expected_age_ms
+    assert evidence["quote_age_ms"] == expected_age_ms
 
 
 def test_prelude_pretrade_block_carries_arrival_quote_evidence() -> None:
