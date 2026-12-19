@@ -1,5 +1,20 @@
 # Current handoff
 
+## December 19, 2026 · Paper quote freshness candidate
+
+Isolated branch `codex/quote-freshness` from `6dbfb0401`. Check passive
+paper entries at broker handoff, allow one bounded unchanged-book refresh
+and log receipt and processing times separately. Independent review covered
+SDK retries, fallback routes, direct orders and account checks. See
+`docs/OPERATIONS.md` for timing semantics. No deployment, policy change
+or live validation. Keep protective exits and shared feed controls intact.
+
+Offline `bash scripts/agent_validate_changed.sh --skip-runtime-smoke`
+passed 458 tests. A separate 486-test run covered exits, failover, halts,
+pretrade, health and non-sending incident checks. The final two focused
+test files passed lint, typing and 36 tests. Counts overlap. The full
+suite remains unrun. Next step is owner approval for publication.
+
 ## December 18, 2026 · Paper close service isolation candidate
 
 Local branch `codex/paper-close-isolation` from `455989e81`. Home access

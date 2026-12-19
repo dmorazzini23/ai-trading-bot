@@ -10,6 +10,7 @@ different ``limit_price``); orders that close a position without the
 from __future__ import annotations
 
 import types
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -136,6 +137,7 @@ def test_passive_sampling_buy_goes_out_at_the_bid_not_the_ask(monkeypatch):
         time_in_force="day",
         capacity_prechecked=True,
         client_order_id="sample-buy-1",
+        quote={"bid": 246.26, "ask": 246.40, "source": "broker_nbbo", "ts": datetime.now(UTC)},
         annotations={"paper_sampling_policy": "passive_only"},
     )
 

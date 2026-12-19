@@ -604,6 +604,7 @@ def _resolve_order_quote_basis(
     symbol: str,
     side: str,
     fallback_price: float | None = None,
+    strict_timestamp: bool = False,
 ) -> tuple[str, float | None, float | None, float | None, float | None, datetime | None]:
     """Return quote-source and NBBO basis for order submit/TCA attribution."""
 
@@ -613,8 +614,11 @@ def _resolve_order_quote_basis(
     ask_at_arrival: float | None = None
     mid_at_arrival: float | None = None
 
+    quote_fetch_started = monotonic_time()
     quote_obj = _fetch_quote(ctx, symbol)
-    quote_ts = _quote_timestamp(quote_obj)
+    quote_fetch_completed = monotonic_time()
+    quote_received_utc = datetime.now(UTC)
+    quote_ts = _quote_timestamp(quote_obj, strict=strict_timestamp)
     mid_candidate, bid_candidate, ask_candidate = _quote_to_mid(quote_obj)
     if bid_candidate > 0:
         bid_at_arrival = float(bid_candidate)
@@ -637,13 +641,34 @@ def _resolve_order_quote_basis(
         if math.isfinite(fallback_value) and fallback_value > 0.0:
             arrival_price = fallback_value
 
+    quote_basis_completed = monotonic_time()
+    quote_age_at_receipt_ms = (
+        (quote_received_utc - quote_ts).total_seconds() * 1_000.0
+        if quote_ts is not None
+        else None
+    )
+    logger.info(
+        "ORDER_ARRIVAL_QUOTE_TIMING",
+        extra={
+            "symbol": symbol,
+            "side": side_token,
+            "quote_source": quote_source,
+            "quote_available": quote_obj is not None,
+            "quote_received_utc": quote_received_utc.isoformat() if quote_obj is not None else None,
+            "quote_timestamp_utc": quote_ts.isoformat() if quote_ts is not None else None,
+            "quote_age_at_receipt_ms": quote_age_at_receipt_ms,
+            "quote_retrieval_ms": (quote_fetch_completed - quote_fetch_started) * 1_000.0,
+            "quote_basis_processing_ms": (quote_basis_completed - quote_fetch_completed) * 1_000.0,
+        },
+    )
+
     return (
         quote_source,
         bid_at_arrival,
         ask_at_arrival,
         mid_at_arrival,
         arrival_price,
-        quote_ts,
+        None if strict_timestamp and quote_ts and quote_ts > quote_received_utc else quote_ts,
     )
 
 
@@ -16323,8 +16348,9 @@ def _quote_to_mid(quote: Any | None) -> tuple[float | None, float, float]:
     return None, bid, ask
 
 
-def _quote_timestamp(quote: Any | None) -> datetime | None:
-    """Return best-effort UTC timestamp for a quote payload."""
+def _quote_timestamp(quote: Any | None, *, strict: bool = False) -> datetime | None:
+    """Only accept aware timestamps for paper entry pricing."""
+    from ai_trading.execution.quote_freshness import quote_time
 
     if quote is None:
         return None
@@ -16341,6 +16367,8 @@ def _quote_timestamp(quote: Any | None) -> datetime | None:
             raw_value = getattr(quote, field_name, None)
         if raw_value in (None, ""):
             continue
+        if strict:
+            return quote_time(raw_value)
         if isinstance(raw_value, datetime):
             parsed = raw_value
             if parsed.tzinfo is None:

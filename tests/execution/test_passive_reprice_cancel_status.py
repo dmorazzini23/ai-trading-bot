@@ -85,7 +85,9 @@ def _engine(
     engine._record_runtime_order_event = lambda _payload: None
 
     def _submit(payload: dict[str, Any]) -> dict[str, Any]:
-        submitted.append(dict(payload))
+        request = dict(payload)
+        assert request.pop("_reprice_deadline") == (_NOW - timedelta(milliseconds=100), 500.0)
+        submitted.append(request)
         return {
             "id": "sampling-order-pr1",
             "client_order_id": payload["client_order_id"],

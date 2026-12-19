@@ -1234,6 +1234,7 @@ def test_passive_sampling_reprice_submits_current_bid_with_lineage(monkeypatch):
             "time_in_force": "day",
             "extended_hours": False,
             "client_order_id": "sampling-client-1-pr1",
+            "_reprice_deadline": (now_dt - timedelta(milliseconds=100), 500.0),
         }
     ]
     pending = engine._pending_orders["sampling-order-pr1"]

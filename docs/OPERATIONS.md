@@ -606,6 +606,23 @@ low fill-probability IOC or market conversion skip it and log
 `PAPER_SAMPLING_PASSIVE_ROUTER_SKIPPED`. A low fill-probability skip still
 skips it.
 
+Passive paper entries require a timezone-aware quote timestamp. The engine
+checks the approved price and age again at submission, including retries and
+failover. A stale quote can receive one fresh lookup per initial order.
+The caller waits at most one second. A late read can occupy the single
+lookup slot until it returns. An unavailable slot or a changed bid or ask
+blocks the entry. The order keeps its original limit, quantity and ID.
+Replacement orders use their own existing quote lookup and expire without
+another refresh. Protective exits bypass these entry checks.
+
+Use `ORDER_ARRIVAL_QUOTE_TIMING` to compare signed age at receipt with
+elapsed lookup time and local quote processing. `PAPER_ENTRY_QUOTE_TIMING`
+reports elapsed engine time excluding the refresh, refresh duration and
+the reason for rejection when known. Lookup time includes local client
+work. These measurements alone cannot attribute a delay to the provider.
+For successful passive samples, `recorded_quote_age_ms` now reflects age
+at broker handoff. Earlier releases recorded age during order construction.
+
 Any opening limit is sent no worse than the known far touch: a buy above a
 positive ask goes out at the ask and a short sale below a positive bid at the
 bid (`OPENING_LIMIT_CLAMPED_TO_FAR_TOUCH`, for example after the degraded-feed

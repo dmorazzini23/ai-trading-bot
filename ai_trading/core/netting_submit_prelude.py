@@ -321,7 +321,7 @@ def prepare_netting_submit_prelude(
         "paper_sampling_passive" if paper_sampling_passive else "standard"
     )
     final_intent_context = build_execution_intent_context(
-        now=now,
+        now=quote_observed_at if paper_sampling_passive and opening_trade else now,
         salt=str(getattr(cfg, "seed", "seed")),
         symbol=symbol,
         side=side,

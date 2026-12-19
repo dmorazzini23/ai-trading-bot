@@ -1432,6 +1432,7 @@ def _execution_quality_gate(
     ledger: Any,
     effective_quote_age_ms: float | None,
     quote_max_age_ms: int,
+    approved_limits: list[float] | None = None,
 ) -> tuple[bool, str, dict[str, Any]] | None:
     enabled = get_env(
         "AI_TRADING_PRETRADE_EXECUTION_QUALITY_GATE_ENABLED",
@@ -1575,6 +1576,8 @@ def _execution_quality_gate(
             quote_age_threshold_source = str(
                 live_cost_thresholds.get("source") or "LIVE_COST_MODEL"
             )
+    if approved_limits is not None and max_quote_age_ms is not None and max_quote_age_ms > 0:
+        approved_limits.append(max_quote_age_ms)
     if (
         effective_quote_age_ms is not None
         and max_quote_age_ms is not None
@@ -2014,12 +2017,14 @@ def validate_pretrade(
     if live_cost_artifact_decision is not None:
         return live_cost_artifact_decision
 
+    approved_limits = [float(quote_max_age_ms)] if quote_max_age_ms > 0 else []
     execution_quality_decision = _execution_quality_gate(
         intent,
         cfg=cfg,
         ledger=ledger,
         effective_quote_age_ms=effective_quote_age_ms,
         quote_max_age_ms=quote_max_age_ms,
+        approved_limits=approved_limits,
     )
     if execution_quality_decision is not None:
         return execution_quality_decision
@@ -2430,6 +2435,8 @@ def validate_pretrade(
         return False, reason or "RATE_THROTTLE_BLOCK", details
     if ledger is not None:
         fingerprints.add(fingerprint)
+    if intent.opening_trade and approved_limits:
+        return True, "OK", {"approved_max_age_ms": min(approved_limits)}
     return True, "OK", {}
 
 
