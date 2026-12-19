@@ -16350,8 +16350,6 @@ def _quote_to_mid(quote: Any | None) -> tuple[float | None, float, float]:
 
 def _quote_timestamp(quote: Any | None, *, strict: bool = False) -> datetime | None:
     """Only accept aware timestamps for paper entry pricing."""
-    from ai_trading.execution.quote_freshness import quote_time
-
     if quote is None:
         return None
     for field_name in (
@@ -16368,6 +16366,8 @@ def _quote_timestamp(quote: Any | None, *, strict: bool = False) -> datetime | N
         if raw_value in (None, ""):
             continue
         if strict:
+            from ai_trading.execution.quote_freshness import quote_time
+
             return quote_time(raw_value)
         if isinstance(raw_value, datetime):
             parsed = raw_value
