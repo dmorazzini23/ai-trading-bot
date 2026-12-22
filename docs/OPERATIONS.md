@@ -609,6 +609,27 @@ work. These measurements alone cannot attribute a delay to the provider.
 For successful passive samples, `recorded_quote_age_ms` now reflects age
 at broker handoff. Earlier releases recorded age during order construction.
 
+For passive paper entries, `stages_ms.initial_age` measures the original
+quote at the first engine check. `refresh_age_ms` measures a newer valid
+replacement at lookup, even when its book differs. On a changed book,
+`age_ms` still describes the original quote. `before_quote_check` starts
+at engine submission. The `through_*` and `before_broker_quote_check`
+milestones start at the first quote check and include lookup time only
+when the refresh has already occurred. Other
+stage durations can overlap, including reconciliation inside the limit
+precheck. Do not add them together. `PAPER_ENTRY_FINAL_EXPIRY` reports a
+late expiry after the timing event. Only the execution ledger and broker
+evidence establish whether a send or fill occurred.
+
+The daily NYSE schedule is cached by calendar provider and local date.
+Each market check still compares the current clock with those bounds.
+The post-fill comparison can use account and position evidence collected
+in the same limit precheck when flat, with no open orders or reduction
+actions, and still fresh at the broker quote gate. Otherwise the engine
+reads a separate baseline. The original baseline stays fixed on retries.
+A definitive local block can close an unacknowledged first submission
+with no fills. Earlier sends and uncertain outcomes require reconciliation.
+
 Any opening limit is sent no worse than the known far touch: a buy above a
 positive ask goes out at the ask and a short sale below a positive bid at the
 bid (`OPENING_LIMIT_CLAMPED_TO_FAR_TOUCH`, for example after the degraded-feed
