@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import math
 from threading import BoundedSemaphore, Thread
@@ -114,6 +114,14 @@ class PassiveQuoteCheck:
     refreshed: bool = False
     retrieval_ms: float = 0.0
     send_age_ms: float | None = None
+    stages_ms: dict[str, float] = field(default_factory=dict)
+    refresh_age_ms: float | None = None
+    baseline: tuple[dict[str, float], float | None] | None = None
+    baseline_started: float | None = None
+    needs_baseline: bool = False
+
+    def mark(self, stage: str, started: float) -> None:
+        self.stages_ms[stage] = (time.monotonic() - started) * 1000
 
     @classmethod
     def from_quote(
@@ -141,6 +149,9 @@ class PassiveQuoteCheck:
             "refresh_ms": self.retrieval_ms, "age_ms": self.age_ms(),
             "processing_ms": (time.monotonic() - self.started) * 1000 - self.retrieval_ms,
             "reason": reason,
+            "max_age_ms": self.max_age_ms,
+            "refresh_age_ms": self.refresh_age_ms,
+            "stages_ms": dict(self.stages_ms),
         }
 
     def validate(self, fetch: Callable[[], Mapping[str, Any]]) -> str | None:
@@ -163,6 +174,7 @@ class PassiveQuoteCheck:
         fresh = self.from_quote(self.symbol, replacement, self.max_age_ms)
         if fresh is None or fresh.timestamp <= self.timestamp:
             return "invalid_refresh"
+        self.refresh_age_ms = fresh.age_ms()
         if (fresh.bid, fresh.ask) != (self.bid, self.ask):
             return "book_changed"
         if not 0 <= fresh.age_ms() <= self.max_age_ms:

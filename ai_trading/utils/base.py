@@ -11,6 +11,7 @@ import time
 import warnings
 from datetime import date, datetime
 from datetime import time as dt_time
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
@@ -200,6 +201,19 @@ def health_rows_passed(rows):
     return rows
 
 
+@lru_cache(maxsize=1)
+def _session_bounds(factory: Any, day: date) -> tuple[dt_time, dt_time] | None:
+    """Cache only exchange schedule data. Recompute open/closed on every call."""
+    sched = factory("NYSE").schedule(start_date=day, end_date=day)
+    if sched.empty:
+        return None
+    row = sched.iloc[0]
+    return (
+        row["market_open"].tz_convert(EASTERN_TZ).time(),
+        row["market_close"].tz_convert(EASTERN_TZ).time(),
+    )
+
+
 def is_market_open(now: dt.datetime | None = None) -> bool:
     """Return True if current time is within NYSE trading hours."""
     global _LAST_MARKET_CLOSED_DATE
@@ -222,9 +236,8 @@ def is_market_open(now: dt.datetime | None = None) -> bool:
         cal = getattr(mcal, "get_calendar", None)
         if cal is None:
             return False
-        cal = cal("NYSE")
-        sched = cal.schedule(start_date=current_date, end_date=current_date)
-        if sched.empty:
+        bounds = _session_bounds(cal, current_date)
+        if bounds is None:
             is_weekend = check_time.weekday() >= 5
             is_future = current_date > dt.date.today()
             if is_weekend:
@@ -238,8 +251,7 @@ def is_market_open(now: dt.datetime | None = None) -> bool:
             _LAST_MARKET_CLOSED_DATE = current_date
             _log_market_hours("Detected Market Hours today: CLOSED", log_date=current_date)
             return False
-        market_open = sched.iloc[0]["market_open"].tz_convert(EASTERN_TZ).time()
-        market_close = sched.iloc[0]["market_close"].tz_convert(EASTERN_TZ).time()
+        market_open, market_close = bounds
         _log_market_hours(
             "Detected Market Hours today: OPEN from {} to {}".format(
                 market_open.strftime("%H:%M"), market_close.strftime("%H:%M")

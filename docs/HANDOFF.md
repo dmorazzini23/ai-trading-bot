@@ -1,5 +1,25 @@
 # Current handoff
 
+## December 22, 2026 · Passive paper entry latency candidate
+
+Isolated branch `codex/entry-latency` from `d7f2b91d0`. See
+`docs/OPERATIONS.md` for the timing fields and the same-order broker
+baseline. The exchange schedule cache holds daily bounds only. Execution
+and OMS now close a proven local first-attempt rejection without passing
+through a retryable state. Prior sends, broker acknowledgements, fills
+and ambiguous outcomes stay available for reconciliation. No policy or
+service changes. Publication and deployment remain separate decisions.
+
+Independent review found a failover ambiguity, potential baseline drift
+and missing final-expiry telemetry. All three were addressed and rechecked.
+`bash scripts/agent_validate_changed.sh --skip-runtime-smoke` passed lint,
+typing, compilation and 93 tests. A separate overlapping run passed 1,105
+tests across execution, health, market hours and Slack tooling. The full
+repository suite and live checks were not run. The new suites exercise synthetic
+broker and SQLite order state. The 500 ms goal remains unverified until
+paper observations are available. Watch precheck time, changed books,
+refresh expiry, reconciliation mismatches and unresolved submissions.
+
 ## December 19, 2026 · Paper quote freshness candidate
 
 Isolated branch `codex/quote-freshness` from `6dbfb0401`. Check passive

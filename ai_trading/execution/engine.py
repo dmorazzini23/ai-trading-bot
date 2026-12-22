@@ -948,6 +948,18 @@ class OrderManager:
         store.record_submit_error(resolved_intent_id, str(error or "submit_error"))
         return resolved_intent_id
 
+    def reject_external_unsubmitted_intent(self, *, intent_id: str, error: str) -> bool:
+        """Close a proven local block without making the intent retryable."""
+
+        store = self._intent_store
+        if store is None or not store.reject_unsubmitted_intent(intent_id, error=error):
+            return False
+        for token, mapped_intent_id in list(self._intent_by_order_id.items()):
+            if mapped_intent_id == intent_id:
+                self._intent_by_order_id.pop(token, None)
+        self._intent_reported_fill_qty.pop(intent_id, None)
+        return True
+
     def sync_external_order_state(
         self,
         *,
