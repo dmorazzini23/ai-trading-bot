@@ -19,6 +19,7 @@ import statistics
 import sys
 import time
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -718,6 +719,13 @@ def _resolve_bool_env(name: str) -> bool | None:
     except LIVE_TRADING_FALLBACK_EXC:
         logger.debug("BOOL_ENV_PARSE_FAILED", extra={"name": name, "raw": raw}, exc_info=True)
     return None
+
+
+# Only the current limit precheck may contribute a reconciliation baseline.
+# Used for post-fill mismatch detection. Never bypass a pretrade read or gate.
+_entry_probe: ContextVar[tuple[object, PassiveQuoteCheck] | None] = ContextVar(
+    "paper_entry_probe", default=None,
+)
 
 
 def _market_is_open_now(now_utc: datetime | None = None) -> bool:
@@ -17099,6 +17107,81 @@ class ExecutionEngine:
         except LIVE_TRADING_FALLBACK_EXC:
             logger.debug("OMS_EXTERNAL_STATE_SYNC_FAILED", exc_info=True)
 
+    def _finalize_local_passive_skip(
+        self,
+        *,
+        intent_id: str | None,
+        client_order_id: str,
+        reason: str,
+    ) -> None:
+        """Settle a definite local rejection and discard its unsubmitted cache row."""
+
+        if intent_id is None:
+            return
+        token = str(client_order_id)
+        pending = getattr(self, "_pending_orders", {})
+        entry = pending.get(token) if isinstance(pending, dict) else None
+        manager = getattr(self, "order_manager", None)
+        store = getattr(manager, "_intent_store", None)
+        get_intent = getattr(store, "get_intent", None)
+        reject_intent = getattr(manager, "reject_external_unsubmitted_intent", None)
+
+        def unresolved() -> None:
+            logger.warning(
+                "DURABLE_ORDER_SUBMIT_UNRESOLVED",
+                extra={"intent_id": intent_id, "client_order_id": token, "reason": reason},
+            )
+
+        # A block on a later request does not establish what happened on an
+        # earlier broker request. Retain any such intent for reconciliation.
+        if (
+            getattr(self, "_last_broker_send", None) is not None
+            or intent_id != token
+            or not callable(get_intent)
+            or not callable(reject_intent)
+        ):
+            unresolved()
+            return
+        if isinstance(pending, dict):
+            for key, candidate in pending.items():
+                if not isinstance(candidate, Mapping):
+                    if key == token:
+                        unresolved()
+                        return
+                    continue
+                if key != token and candidate.get("client_order_id") != token:
+                    continue
+                if (
+                    key != token
+                    or candidate.get("order_id") != token
+                    or candidate.get("client_order_id") != token
+                    or _normalize_status(candidate.get("status")) != "submitting"
+                    or candidate.get("filled_qty") not in (None, 0, 0.0)
+                ):
+                    unresolved()
+                    return
+        try:
+            # This is a guarded database update. It cannot turn an intent
+            # with a prior claim or broker acknowledgement into a rejection.
+            if not reject_intent(intent_id=intent_id, error=reason):
+                unresolved()
+                return
+            # The nested submit can have bootstrapped this very intent into
+            # pending orders while it was SUBMITTING. Drop that local row only
+            # after the canonical store confirms its terminal outcome.
+            terminal = get_intent(intent_id)
+            if (
+                terminal is None
+                or terminal.status != "REJECTED"
+                or terminal.last_error != reason
+                or terminal.broker_order_id
+            ):
+                unresolved()
+            elif entry is not None and pending.get(token) is entry:
+                pending.pop(token)
+        except LIVE_TRADING_FALLBACK_EXC:
+            logger.warning("LOCAL_PASSIVE_SKIP_FINALIZATION_FAILED", exc_info=True)
+
     def _record_execution_quality_event(self, payload: Mapping[str, Any]) -> None:
         """Persist execution-quality diagnostics for skipped/failed submits."""
 
@@ -19321,7 +19404,7 @@ class ExecutionEngine:
                 continue
             problem = self._paper_send_block(order_data)
             if problem:
-                return {"status": "skipped", "reason": problem}
+                return {"status": "skipped", "reason": problem, "_local_pre_send_block": True}
             # This send, not the failed primary call, is the order's broker
             # send time; execute_order reads it back by client order id.
             self._last_broker_send = (
@@ -20718,7 +20801,20 @@ class ExecutionEngine:
             if not self.is_initialized and not self._ensure_initialized():
                 return None
             precheck_order["account_snapshot"] = getattr(self, "_cycle_account", None)
-        if not self._pre_execution_order_checks(precheck_order):
+        entry_check = kwargs.get("_passive_check")
+        if isinstance(entry_check, PassiveQuoteCheck) and not closing_position:
+            entry_check.baseline = None
+            entry_check.baseline_started = None
+            token = _entry_probe.set((self, entry_check))
+            try:
+                checks_passed = self._pre_execution_order_checks(precheck_order)
+            finally:
+                _entry_probe.reset(token)
+            entry_check.mark("limit_precheck", submit_started_at)
+            entry_check.needs_baseline = checks_passed
+        else:
+            checks_passed = self._pre_execution_order_checks(precheck_order)
+        if not checks_passed:
             precheck_failure_raw = getattr(
                 self,
                 "_last_pre_execution_order_check_failure",
@@ -21851,6 +21947,7 @@ class ExecutionEngine:
                         return None
             precheck_order["account_snapshot"] = getattr(self, "_cycle_account", None)
 
+        initial_checks_start = time.monotonic()
         if not self._pre_execution_order_checks(precheck_order):
             precheck_failure_raw = getattr(
                 self,
@@ -21876,6 +21973,7 @@ class ExecutionEngine:
                 submit_started_at=submit_started_at,
             )
             return None
+        initial_checks_end = time.monotonic()
         precheck_quantity_raw = precheck_order.get("quantity")
         if precheck_quantity_raw in (None, ""):
             precheck_quantity_raw = precheck_order.get("qty")
@@ -22167,6 +22265,17 @@ class ExecutionEngine:
             if degraded_mode in {"block", "hard_block"}:
                 age_limit = min(age_limit, float(min_quote_fresh_ms))
             passive_check = PassiveQuoteCheck.from_quote(symbol, quote_payload_for_provider or {}, age_limit)
+            if passive_check is not None:
+                passive_check.stages_ms.update(
+                    initial_checks=(initial_checks_end - initial_checks_start) * 1000,
+                    before_quote_check=(passive_check.started - submit_started_at) * 1000,
+                    initial_age=passive_check.age_ms(),
+                )
+                if passive_check.stages_ms["initial_age"] > passive_check.max_age_ms:
+                    # Prepare calendar data before spending the one refresh.
+                    # Later gates still evaluate the actual clock independently.
+                    _market_is_open_now()
+                    passive_check.mark("calendar", passive_check.started)
             problem = "invalid_quote" if passive_check is None else passive_check.validate(
                 lambda: self._refresh_passive_quote(symbol)
             )
@@ -23357,6 +23466,8 @@ class ExecutionEngine:
                 annotations["execution_profile_context"] = execution_profile_context
                 annotations["queue_pressure_context"] = queue_pressure_context
         if passive_sampling_entry and order_type_normalized in {"limit", "stop_limit"}:
+            if passive_check is not None:
+                passive_check.mark("through_fill_estimate", passive_check.started)
             logger.info(
                 "PAPER_SAMPLING_PASSIVE_ROUTER_SKIPPED",
                 extra={
@@ -23677,19 +23788,10 @@ class ExecutionEngine:
 
         pre_positions_map: dict[str, float] = {}
         pre_cash_balance: float | None = None
-        if client is not None:
-            try:
-                _, positions_before = self._fetch_broker_state()
-            except LIVE_TRADING_FALLBACK_EXC:
-                logger.debug("BROKER_PREFETCH_FAILED", extra={"symbol": symbol}, exc_info=True)
-            else:
-                pre_positions_map = _positions_to_quantity_map(positions_before)
-            try:
-                _, cash_before = self._fetch_account_state()
-            except LIVE_TRADING_FALLBACK_EXC:
-                logger.debug("ACCOUNT_PREFETCH_FAILED", extra={"symbol": symbol}, exc_info=True)
-            else:
-                pre_cash_balance = cash_before
+        if passive_check is not None:
+            passive_check.mark("through_capacity", passive_check.started)
+        elif client is not None:
+            pre_positions_map, pre_cash_balance = self._submission_baseline(symbol)
 
         order_kwargs: dict[str, Any] = {}
         time_in_force = kwargs.get("time_in_force")
@@ -24057,6 +24159,8 @@ class ExecutionEngine:
                     order_kwargs.setdefault("price", price_for_limit)
                 setattr(self, "_pending_order_kwargs", dict(order_kwargs))
                 submit_kwargs = _broker_kwargs_for_route(order_type_submitted, order_kwargs)
+                if passive_check is not None:
+                    passive_check.mark("through_intent", passive_check.started)
                 order = self.submit_limit_order(
                     symbol,
                     mapped_side,
@@ -24064,6 +24168,8 @@ class ExecutionEngine:
                     limit_price=resolved_limit_price,
                     **submit_kwargs,
                 )
+                if passive_check is not None and passive_check.baseline is not None:
+                    pre_positions_map, pre_cash_balance = passive_check.baseline
         except NonRetryableBrokerError as exc:
             metadata = _extract_api_error_metadata(exc) or {}
             code = metadata.get("code")
@@ -24275,21 +24381,28 @@ class ExecutionEngine:
                     context=skip_context,
                     submit_started_at=submit_started_at,
                 )
-                self._record_durable_submit_error(
-                    intent_id=durable_intent_id,
-                    order_id=None,
-                    client_order_id=client_order_id,
-                    error=reason_token,
-                )
-                self._sync_durable_order_state(
-                    intent_id=durable_intent_id,
-                    order_id=None,
-                    client_order_id=client_order_id,
-                    status="rejected",
-                    filled_qty=0.0,
-                    fill_price=None,
-                    error=reason_token,
-                )
+                if order.get("_local_pre_send_block") is True:
+                    self._finalize_local_passive_skip(
+                        intent_id=durable_intent_id,
+                        client_order_id=client_order_id,
+                        reason=reason_token,
+                    )
+                else:
+                    self._record_durable_submit_error(
+                        intent_id=durable_intent_id,
+                        order_id=None,
+                        client_order_id=client_order_id,
+                        error=reason_token,
+                    )
+                    self._sync_durable_order_state(
+                        intent_id=durable_intent_id,
+                        order_id=None,
+                        client_order_id=client_order_id,
+                        status="rejected",
+                        filled_qty=0.0,
+                        fill_price=None,
+                        error=reason_token,
+                    )
                 _release_capacity_reservation("submit_skipped")
                 return None
         if order is None:
@@ -34799,6 +34912,21 @@ class ExecutionEngine:
                 return False
         return True
 
+    def _submission_baseline(self, symbol: str) -> tuple[dict[str, float], float | None]:
+        positions: dict[str, float] = {}
+        cash = None
+        try:
+            _, positions_before = self._fetch_broker_state()
+        except LIVE_TRADING_FALLBACK_EXC:
+            logger.debug("BROKER_PREFETCH_FAILED", extra={"symbol": symbol}, exc_info=True)
+        else:
+            positions = _positions_to_quantity_map(positions_before)
+        try:
+            _, cash = self._fetch_account_state()
+        except LIVE_TRADING_FALLBACK_EXC:
+            logger.debug("ACCOUNT_PREFETCH_FAILED", extra={"symbol": symbol}, exc_info=True)
+        return positions, cash
+
     def _paper_send_block(self, order_data: Mapping[str, Any]) -> str | None:
         """Check the approved book on every actual broker route."""
         deadline = order_data.get("_reprice_deadline")
@@ -34818,6 +34946,17 @@ class ExecutionEngine:
             or price is None or not 0 < price <= check.bid
         ):
             return "passive_order_changed"
+        if check.needs_baseline:
+            # Freeze the first pre-send evidence across SDK retries/failover.
+            if (
+                check.baseline is None or check.baseline_started is None
+                or not 0 <= (time.monotonic() - check.baseline_started) * 1000 <= check.max_age_ms
+            ):
+                fallback_start = time.monotonic()
+                check.baseline = self._submission_baseline(check.symbol)
+                check.mark("baseline_fallback", fallback_start)
+            check.needs_baseline = False
+        check.mark("before_broker_quote_check", check.started)
         problem = check.validate(lambda: self._refresh_passive_quote(check.symbol))
         if not problem and check.refreshed:
             # Recheck current entry safety without allocating a second slot.
@@ -34829,10 +34968,14 @@ class ExecutionEngine:
                     problem = blocked[0]
             except LIVE_TRADING_FALLBACK_EXC:
                 problem = "entry_recheck_failed"
+        check.mark("through_safety_recheck", check.started)
         logger.info("PAPER_ENTRY_QUOTE_TIMING", extra=check.timing(problem))
         check.send_age_ms = check.age_ms()
-        if problem or not 0 <= check.send_age_ms <= check.max_age_ms:
-            return problem or "passive_quote_expired"
+        if problem:
+            return problem
+        if not 0 <= check.send_age_ms <= check.max_age_ms:
+            logger.info("PAPER_ENTRY_FINAL_EXPIRY", extra=check.timing("passive_quote_expired"))
+            return "passive_quote_expired"
         return None
 
     def _refresh_passive_quote(self, symbol: str) -> Mapping[str, Any]:
@@ -35123,7 +35266,7 @@ class ExecutionEngine:
                         raise
                 problem = self._paper_send_block(order_data)
                 if problem:
-                    return {"status": "skipped", "reason": problem}
+                    return {"status": "skipped", "reason": problem, "_local_pre_send_block": True}
                 logger.info(
                     "ALPACA_ORDER_SUBMIT_ATTEMPT",
                     extra={
@@ -35149,9 +35292,10 @@ class ExecutionEngine:
                 if isinstance(check, PassiveQuoteCheck):
                     check.send_age_ms = (sent_at - check.timestamp).total_seconds() * 1000
                     if not 0 <= check.send_age_ms <= check.max_age_ms:
-                        return {"status": "skipped", "reason": "passive_quote_expired"}
+                        logger.info("PAPER_ENTRY_FINAL_EXPIRY", extra=check.timing("passive_quote_expired"))
+                        return {"status": "skipped", "reason": "passive_quote_expired", "_local_pre_send_block": True}
                 elif order_data.get("_reprice_deadline") and self._paper_send_block(order_data):
-                    return {"status": "skipped", "reason": "reprice_quote_expired"}
+                    return {"status": "skipped", "reason": "reprice_quote_expired", "_local_pre_send_block": True}
                 self._last_broker_send = (client_order_id_text, sent_at)
                 resp = submit_order(order_data=req)
             if resp is None:
@@ -36901,8 +37045,17 @@ class LiveTradingExecutionEngine(ExecutionEngine):
                 self._ensure_initialized()
             except LIVE_TRADING_FALLBACK_EXC:
                 logger.debug("BROKER_SYNC_INITIALIZE_FAILED", exc_info=True)
+        active = _entry_probe.get()
+        probe = active[1] if active is not None and active[0] is self else None
+        if probe is not None:
+            probe.baseline = None
+            probe.baseline_started = None
+        read_start = time.monotonic()
         open_orders, positions = self._fetch_broker_state()
-        account_snapshot, _ = self._fetch_account_state()
+        account_snapshot, cash_before = self._fetch_account_state()
+        if probe is not None:
+            probe.mark("broker_reads", read_start)
+        reconcile_start = time.monotonic()
         # Never reuse a prior cycle's account after a failed broker read.
         self._cycle_account = account_snapshot
         self._cycle_account_fetched = True
@@ -36974,6 +37127,8 @@ class LiveTradingExecutionEngine(ExecutionEngine):
             )
             return stale_snapshot
         self._reconcile_durable_intents(open_orders=open_orders)
+        if probe is not None:
+            probe.mark("durable_reconciliation", reconcile_start)
         try:
             snapshot = self._update_broker_snapshot(open_orders, positions)
         except LIVE_TRADING_FALLBACK_EXC:
@@ -37013,6 +37168,7 @@ class LiveTradingExecutionEngine(ExecutionEngine):
             snapshot.stale_age_s = 0.0
             self._broker_sync_last_success_mono = float(snapshot.timestamp)
             self._broker_sync_consecutive_failures = 0
+        pending_start = time.monotonic()
         try:
             self._reconcile_pending_order_runtime_artifacts(
                 open_orders=getattr(snapshot, "open_orders", ()) or (),
@@ -37026,6 +37182,8 @@ class LiveTradingExecutionEngine(ExecutionEngine):
                 },
                 exc_info=True,
             )
+        if probe is not None:
+            probe.mark("pending_reconciliation", pending_start)
         try:
             self._backfill_pending_tca_from_fill_events()
         except LIVE_TRADING_FALLBACK_EXC:
@@ -37053,9 +37211,10 @@ class LiveTradingExecutionEngine(ExecutionEngine):
             self._maybe_recover_order_ack_timeout(open_orders_count=open_orders_count)
         except LIVE_TRADING_FALLBACK_EXC:
             logger.debug("ORDER_ACK_TIMEOUT_RECOVERY_CHECK_FAILED", exc_info=True)
+        reduction_actions = None
         try:
             reduction_positions = getattr(snapshot, "positions", ()) or positions
-            self._prioritize_losing_short_reduction(
+            reduction_actions = self._prioritize_losing_short_reduction(
                 positions=tuple(reduction_positions),
                 account_snapshot=account_snapshot,
             )
@@ -37068,6 +37227,17 @@ class LiveTradingExecutionEngine(ExecutionEngine):
                 },
                 exc_info=True,
             )
+        if probe is not None:
+            probe.mark("broker_reconciliation", reconcile_start)
+            if (
+                snapshot.fresh and snapshot.positions_fresh and snapshot.open_orders_fresh
+                and not positions and not open_orders and reduction_actions == 0
+                and positions is getattr(self, "_last_successful_position_rows", None)
+                and cash_before is not None and math.isfinite(cash_before)
+                and 0 <= (time.monotonic() - read_start) * 1000 <= probe.max_age_ms
+            ):
+                probe.baseline = (_positions_to_quantity_map(positions), cash_before)
+                probe.baseline_started = read_start
         return snapshot
 
     def _fetch_account_state(self) -> tuple[Any | None, float | None]:

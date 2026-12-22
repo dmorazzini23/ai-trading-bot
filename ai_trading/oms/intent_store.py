@@ -958,26 +958,52 @@ class IntentStore:
         with self._lock, self._session_factory.begin() as session:
             result = session.execute(stmt)
         if self._result_rowcount(result) > 0:
-            mapped_terminal = terminal_event_type(normalized)
-            self._append_oms_event(
-                event_type=mapped_terminal,
-                intent_id=intent_id,
-                event_idempotency_key=self._event_idempotency_key(
-                    mapped_terminal,
-                    intent_id,
-                    normalized,
-                ),
-                payload={
-                    "final_status": normalized,
-                    "last_error": (str(last_error)[:500] if last_error else None),
-                },
-                error_code=(str(last_error)[:64] if last_error else None),
+            self._append_terminal_events(intent_id, normalized, last_error)
+
+    def reject_unsubmitted_intent(self, intent_id: str, *, error: str) -> bool:
+        """Atomically reject a first claim when the caller proved no broker send."""
+
+        if self._submit_owner_required:
+            self.assert_submit_owner()
+        assert _INTENTS_TABLE is not None
+        assert _INTENT_FILLS_TABLE is not None
+        stmt = (
+            update(_INTENTS_TABLE)
+            .where(_INTENTS_TABLE.c.intent_id == intent_id)
+            .where(_INTENTS_TABLE.c.status == SUBMITTING_STATUS)
+            .where(_INTENTS_TABLE.c.submit_attempts == 1)
+            .where(_INTENTS_TABLE.c.broker_order_id.is_(None))
+            .where(
+                ~select(_INTENT_FILLS_TABLE.c.fill_id)
+                .where(_INTENT_FILLS_TABLE.c.intent_id == intent_id)
+                .exists()
             )
+            .values(
+                status="REJECTED",
+                last_error=str(error)[:500],
+                updated_at=self._utcnow_iso(),
+            )
+        )
+        with self._lock, self._session_factory.begin() as session:
+            result = session.execute(stmt)
+        if self._result_rowcount(result) <= 0:
+            return False
+        self._append_terminal_events(intent_id, "REJECTED", error)
+        return True
+
+    def _append_terminal_events(
+        self,
+        intent_id: str,
+        normalized: str,
+        last_error: str | None,
+    ) -> None:
+        mapped_terminal = terminal_event_type(normalized)
+        for event_type in (mapped_terminal, "INTENT_CLOSED"):
             self._append_oms_event(
-                event_type="INTENT_CLOSED",
+                event_type=event_type,
                 intent_id=intent_id,
                 event_idempotency_key=self._event_idempotency_key(
-                    "INTENT_CLOSED",
+                    event_type,
                     intent_id,
                     normalized,
                 ),
