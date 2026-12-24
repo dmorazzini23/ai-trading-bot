@@ -1,5 +1,21 @@
 # Current handoff
 
+## December 23, 2026 · Initial pretrade latency candidate
+
+Branch `codex/pretrade-speed` from `086dedd74`. Passive paper entry
+preparation parses local order and boundary history before pricing. The
+gate verifies historical bytes on reuse and retains its broker reads,
+decision point and expiry rules. Capture skips an unused position lookup.
+See `docs/OPERATIONS.md` for the initial check timings.
+
+Independent review found no remaining blockers after limiting preparation
+to local history and handling path failures. Added the requested cooldown
+regression. Changed-file validation with `--skip-runtime-smoke` passed
+lint, typing, compilation and 370 tests. A separate overlapping run passed
+103 tests covering quotes, exits, reconciliation and reporting. No full
+suite, broker, service, policy or deployment changes. Publication is next
+if approved. End-to-end latency and the 500 ms target remain unverified.
+
 ## December 22, 2026 · Passive paper entry latency candidate
 
 Isolated branch `codex/entry-latency` from `d7f2b91d0`. See

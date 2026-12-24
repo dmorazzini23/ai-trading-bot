@@ -80,6 +80,67 @@ def test_reuse_only_current_verified_precheck(monkeypatch, case):
         assert 0 <= check.refresh_age_ms <= check.max_age_ms
 
 
+def test_prepare_does_not_extend_cache_or_authorize_order(monkeypatch, tmp_path):
+    from ai_trading.tools import broker_accounting_evidence as broker
+    from ai_trading.tools import runtime_performance_report as report
+
+    engine = _make_engine(monkeypatch)
+    orders = tmp_path / "order_events.jsonl"
+    orders.write_text('{"order_id":"old","source":"live"}\n')
+    boundaries = tmp_path / "boundaries.jsonl"
+    boundaries.write_text('{"timestamp":"2026-12-23T10:00:00Z"}\n')
+    monkeypatch.setattr(engine, "_runtime_trade_history_path", lambda: tmp_path / "trade.parquet")
+    monkeypatch.setattr(engine, "_runtime_boundaries_path", lambda: boundaries)
+    history = Mock(wraps=broker.prepare_position_history)
+    monkeypatch.setattr(broker, "prepare_position_history", history)
+    monkeypatch.setattr(live, "_resolve_bool_env", lambda key: True)
+    monkeypatch.setattr(live, "monotonic_time", lambda: 20.0)
+    gate = Mock(return_value=(False, {"reason": "blocked"}))
+    monkeypatch.setattr(engine, "_runtime_gonogo_openings_allowed", gate)
+    engine.execution_mode = "live"
+    engine.prepare_paper_entry_report("AAPL")
+    engine.execution_mode = "paper"
+    engine._runtime_gonogo_cache_until_mono = 21.0
+    engine.prepare_paper_entry_report("AAPL")
+    assert engine._runtime_gonogo_cache_until_mono == 21.0
+    gate.assert_not_called()
+    history.assert_not_called()
+    engine._runtime_gonogo_cache_until_mono = 20.0
+    assert engine.prepare_paper_entry_report("AAPL") is None
+    history.assert_called_once_with(boundaries)
+    orders.write_text('{"order_id":"new","source":"live"}\n')
+    assert report._build_order_source_lookup(orders) == {"new": "live"}
+    boundaries.write_text("malformed\n")
+    engine.prepare_paper_entry_report("AAPL")
+    with pytest.raises(ValueError, match="malformed"):
+        broker.prepare_position_history(boundaries)
+    resolve = Mock(side_effect=RuntimeError("symlink loop"))
+    monkeypatch.setattr(engine, "_runtime_boundaries_path", resolve)
+    engine.prepare_paper_entry_report("AAPL")
+    resolve.assert_called_once_with()
+    monkeypatch.setattr(engine, "_runtime_requires_position_reconciliation", lambda: False)
+    engine.prepare_paper_entry_report("AAPL")
+    resolve.assert_called_once_with()
+    assert engine._runtime_gonogo_cache_until_mono == 20.0
+    gate.assert_not_called()
+    assert not engine.trading_client.submitted
+
+
+@pytest.mark.parametrize("block,qty,allowed", [(False, 0, True), (True, 0, False), (True, 1, True)])
+def test_capture_position_read_only_when_required(monkeypatch, block, qty, allowed):
+    engine = _make_engine(monkeypatch)
+    read = Mock(return_value=qty)
+    monkeypatch.setattr(engine, "_position_quantity", read)
+    guard = {"enabled": True, "active": True, "block_new_symbols": block, "order_qty_scale": 0.5}
+    order = {"symbol": "AAPL", "quantity": 4}
+    result, _ = engine._apply_runtime_execution_capture_derisk(
+        order=order, gonogo_context={"execution_capture_guard": guard},
+    )
+    assert result is allowed
+    assert order["quantity"] == (2 if allowed else 4)
+    assert read.call_count == int(block)
+
+
 def test_expiry_during_sdk_preparation_is_reported(monkeypatch):
     engine = _make_engine(monkeypatch)
     info = Mock(wraps=live.logger.info)

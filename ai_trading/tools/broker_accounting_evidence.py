@@ -7,6 +7,7 @@ import re
 from collections import Counter, defaultdict
 from decimal import Decimal
 from datetime import UTC, datetime, time, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -18,6 +19,7 @@ from ai_trading.config.management import get_env
 from ai_trading.contracts import position_snapshot_from_position
 from ai_trading.logging import get_logger
 from ai_trading.runtime.atomic_io import atomic_write_text
+from ai_trading.tools._incremental_jsonl import IncrementalJsonlFold
 from ai_trading.tools.execution_evidence_reconciliation import _number, _read
 
 
@@ -222,6 +224,42 @@ def _aware_instant(value: Any) -> datetime | None:
     return result.astimezone(UTC) if result.tzinfo is not None else None
 
 
+@lru_cache(maxsize=1)
+def _preopen_boundary_fold(
+    midnight: datetime, market_open: datetime
+) -> IncrementalJsonlFold[str, tuple[datetime, dict[str, Any]]]:
+    def fold(selected: dict[str, tuple[datetime, dict[str, Any]]], line: str) -> None:
+        if not line.strip():
+            return
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError("broker position boundary log is malformed") from exc
+        if not isinstance(row, dict):
+            raise ValueError("broker position boundary row is invalid")
+        timestamp = _aware_instant(row.get("timestamp"))
+        if timestamp is None:
+            raise ValueError("broker position boundary timestamp is invalid")
+        previous = selected.get("opening")
+        if midnight <= timestamp < market_open and (previous is None or timestamp > previous[0]):
+            selected["opening"] = timestamp, row
+
+    return IncrementalJsonlFold(fold)
+
+
+def _preopen_window(observed_at: datetime) -> tuple[datetime, datetime]:
+    eastern = ZoneInfo("America/New_York")
+    session_date = observed_at.astimezone(eastern).date()
+    midnight = datetime.combine(session_date, time.min, tzinfo=eastern).astimezone(UTC)
+    market_open = datetime.combine(session_date, time(9, 30), tzinfo=eastern).astimezone(UTC)
+    return midnight, market_open
+
+
+def prepare_position_history(path: Path) -> None:
+    """Parse history only. Capture still verifies the file and broker identity."""
+    _preopen_boundary_fold(*_preopen_window(datetime.now(UTC))).read(path)
+
+
 def capture_paper_position_gate_evidence(
     client: Any,
     *,
@@ -232,36 +270,15 @@ def capture_paper_position_gate_evidence(
     """Capture a broker activity interval anchored before today's market open."""
 
     observed_at = (now or datetime.now(UTC)).astimezone(UTC)
-    eastern = ZoneInfo("America/New_York")
-    session_date = observed_at.astimezone(eastern).date()
-    midnight = datetime.combine(session_date, time.min, tzinfo=eastern).astimezone(UTC)
-    market_open = datetime.combine(session_date, time(9, 30), tzinfo=eastern).astimezone(UTC)
+    midnight, market_open = _preopen_window(observed_at)
     if observed_at <= market_open:
         raise ValueError("paper position gate requires a prior same-day pre-open boundary")
 
     account_id = str(client.get_account().id)
-    opening: dict[str, Any] | None = None
-    opening_time: datetime | None = None
-    with boundaries_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError("broker position boundary log is malformed") from exc
-            if not isinstance(row, dict):
-                raise ValueError("broker position boundary row is invalid")
-            timestamp = _aware_instant(row.get("timestamp"))
-            if timestamp is None:
-                raise ValueError("broker position boundary timestamp is invalid")
-            if midnight <= timestamp < market_open and (
-                opening_time is None or timestamp > opening_time
-            ):
-                opening, opening_time = row, timestamp
-
-    if opening is None or opening_time is None:
+    selected = _preopen_boundary_fold(midnight, market_open).read(boundaries_path).get("opening")
+    if selected is None:
         raise ValueError("same-day pre-open broker position boundary missing")
+    opening_time, opening = selected
     if (
         opening.get("account_id") != account_id
         or opening.get("trading_mode") != "paper"

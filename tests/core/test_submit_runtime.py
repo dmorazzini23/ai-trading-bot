@@ -1116,6 +1116,50 @@ def _run_sampling_buy_with_two_quotes(
     return engine, order, reservations
 
 
+@pytest.mark.parametrize("sampling", [True, False])
+def test_prepare_report_before_pricing_only_for_passive_paper(monkeypatch, tmp_path, sampling):
+    events = []
+    engine = _DummyExecEngine()
+    monkeypatch.setattr(
+        engine, "prepare_paper_entry_report", lambda symbol: events.append(symbol), raising=False,
+    )
+    original = submit_runtime._resolve_execution_intent_context
+
+    def observe(*args, **kwargs):
+        quote = bot_engine._resolve_order_quote_basis
+
+        def pricing(*a, **k):
+            events.append("quote")
+            return quote(*a, **k)
+
+        monkeypatch.setattr(bot_engine, "_resolve_order_quote_basis", pricing)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(submit_runtime, "_resolve_execution_intent_context", observe)
+    _run_sampling_buy_with_two_quotes(
+        monkeypatch, tmp_path, arrival=_arrival_quote(99.99, 100.01),
+        pricing_bid=99.99, pricing_ask=100.01, sampling=sampling, engine=engine,
+    )
+    assert events == (["AAPL", "quote"] if sampling else ["quote"])
+
+
+def test_cooldown_during_history_preparation_blocks_entry(monkeypatch, tmp_path):
+    engine = _DummyExecEngine()
+
+    def prepare(symbol):
+        monkeypatch.setattr(
+            bot_engine, "_auth_forbidden_cooldown_remaining_seconds", lambda *a, **k: 60.0,
+        )
+
+    monkeypatch.setattr(engine, "prepare_paper_entry_report", prepare, raising=False)
+    _, order, reservations = _run_sampling_buy_with_two_quotes(
+        monkeypatch, tmp_path, arrival=_arrival_quote(99.99, 100.01),
+        pricing_bid=99.99, pricing_ask=100.01, engine=engine,
+    )
+    assert order is None and not reservations and not engine.calls
+    assert engine.skips[-1]["reason"] == "AUTH_BROKER_HALT_FORBIDDEN_COOLDOWN"
+
+
 def _assert_sent_and_recorded_at(
     engine: _DummyExecEngine, *, bid: float, ask: float
 ) -> None:

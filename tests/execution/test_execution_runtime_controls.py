@@ -489,6 +489,23 @@ def test_pending_order_reconcile_terminal_partial_cancel_records_fill_feedback(m
     assert engine._pending_orders == {}
 
 
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"])
+def test_reconcile_keeps_exact_scan_window(monkeypatch, tmp_path, ending):
+    engine = _engine_stub()
+    monkeypatch.setenv("AI_TRADING_RUNTIME_EXEC_EVENT_PERSIST_ENABLED", "1")
+    monkeypatch.setenv("AI_TRADING_PENDING_RECONCILE_ARTIFACT_SCAN_LINES", "100")
+    monkeypatch.setenv("AI_TRADING_DATA_DIR", str(tmp_path))
+    path = tmp_path / "runtime" / "order_events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AI_TRADING_ORDER_EVENTS_PATH", "runtime/order_events.jsonl")
+    rows = [json.dumps({"order_id": key, "status": "new"}) for key in ("outside", "inside")]
+    path.write_text("\n".join(["{}"] * 500 + rows + ["{}"] * 99) + ending, encoding="utf-8")
+    assert set(engine._load_pending_candidates_from_runtime_order_events()) == {"inside"}
+    path.write_bytes(b"\xff\n" + path.read_bytes())
+    with pytest.raises(UnicodeDecodeError):
+        engine._load_pending_candidates_from_runtime_order_events()
+
+
 def test_pending_candidate_bootstrap_enriches_durable_intent_from_artifact(monkeypatch, tmp_path):
     engine = _engine_stub()
     order_events_path = tmp_path / "runtime" / "order_events.jsonl"
@@ -2286,6 +2303,31 @@ def test_pre_execution_order_checks_blocks_openings_when_exposure_overloaded(mon
     assert allowed is False
     assert engine.stats["capacity_skips"] == 1
     assert engine.stats["skipped_orders"] == 1
+
+
+def test_prepared_report_still_checked_at_initial_gate(monkeypatch, tmp_path):
+    engine = _engine_stub()
+    monkeypatch.setattr(engine, "_runtime_trade_history_path", lambda: tmp_path / "trade.parquet")
+    monkeypatch.setattr(engine, "_runtime_boundaries_path", lambda: tmp_path / "positions.jsonl")
+    engine.execution_mode = "paper"
+    engine.trading_client = object()
+    monkeypatch.setattr(lt, "_resolve_bool_env", lambda key: True)
+    monkeypatch.setattr(engine, "_enforce_opposite_side_policy", lambda *a, **k: (True, None))
+    monkeypatch.setattr(engine, "_resolve_exposure_normalization_settings", lambda: {"block_openings": False})
+    monkeypatch.setattr(engine, "_exposure_normalization_context", lambda account: None)
+    decisions = iter([(False, {"reason": "blocked"})])
+    monkeypatch.setattr(engine, "_runtime_gonogo_openings_allowed", lambda: next(decisions))
+    engine.prepare_paper_entry_report("AAPL")
+    order = {"symbol": "AAPL", "side": "buy", "quantity": 1, "account_snapshot": {}}
+    stages = {}
+    token = lt._initial_probe.set((order, stages))
+    try:
+        assert not engine._pre_execution_order_checks(order)
+    finally:
+        lt._initial_probe.reset(token)
+    assert engine._last_pre_execution_order_check_failure["reason"] == "runtime_gonogo_gate"
+    assert stages.keys() == {"initial_opposite_side", "initial_account_exposure", "initial_gonogo"}
+    assert min(stages.values()) >= 0
 
 
 def test_pre_execution_order_checks_blocks_openings_on_launch_profile_gate(monkeypatch):
