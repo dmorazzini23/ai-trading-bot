@@ -728,6 +728,11 @@ _entry_probe: ContextVar[tuple[object, PassiveQuoteCheck] | None] = ContextVar(
 )
 
 
+_initial_probe: ContextVar[tuple[object, dict[str, float]] | None] = ContextVar(
+    "initial_precheck_probe", default=None,
+)
+
+
 def _market_is_open_now(now_utc: datetime | None = None) -> bool:
     """Return market-open status with defensive fallback."""
 
@@ -21948,7 +21953,13 @@ class ExecutionEngine:
             precheck_order["account_snapshot"] = getattr(self, "_cycle_account", None)
 
         initial_checks_start = time.monotonic()
-        if not self._pre_execution_order_checks(precheck_order):
+        initial_stages: dict[str, float] = {}
+        initial_token = _initial_probe.set((precheck_order, initial_stages))
+        try:
+            initial_passed = self._pre_execution_order_checks(precheck_order)
+        finally:
+            _initial_probe.reset(initial_token)
+        if not initial_passed:
             precheck_failure_raw = getattr(
                 self,
                 "_last_pre_execution_order_check_failure",
@@ -22266,6 +22277,7 @@ class ExecutionEngine:
                 age_limit = min(age_limit, float(min_quote_fresh_ms))
             passive_check = PassiveQuoteCheck.from_quote(symbol, quote_payload_for_provider or {}, age_limit)
             if passive_check is not None:
+                passive_check.stages_ms.update(initial_stages)
                 passive_check.stages_ms.update(
                     initial_checks=(initial_checks_end - initial_checks_start) * 1000,
                     before_quote_check=(passive_check.started - submit_started_at) * 1000,
@@ -29444,8 +29456,7 @@ class ExecutionEngine:
                 "symbol": symbol,
             }
 
-        position_qty = int(self._position_quantity(symbol))
-        if bool(capture_guard.get("block_new_symbols")) and int(position_qty) == 0:
+        if bool(capture_guard.get("block_new_symbols")) and int(self._position_quantity(symbol)) == 0:
             return False, {
                 "enabled": True,
                 "reason": "capture_guard_block_new_symbol",
@@ -32156,6 +32167,69 @@ class ExecutionEngine:
             },
         )
 
+    @staticmethod
+    def _runtime_trade_history_path() -> Path:
+        default_trade_history = str(
+            (_config_get_env("AI_TRADING_TRADE_HISTORY_PATH", "runtime/trade_history.parquet") if _config_get_env else "runtime/trade_history.parquet")
+            or ""
+        ).strip() or "runtime/trade_history.parquet"
+        trade_history_configured = str(
+            (_config_get_env("AI_TRADING_RUNTIME_PERF_TRADE_HISTORY_PATH", default_trade_history) if _config_get_env else default_trade_history)
+            or ""
+        ).strip()
+        return resolve_runtime_artifact_path(
+            trade_history_configured or default_trade_history,
+            default_relative=default_trade_history,
+        )
+
+    @staticmethod
+    def _runtime_boundaries_path() -> Path:
+        default = "runtime/broker_position_boundaries.jsonl"
+        return resolve_runtime_artifact_path(
+            str(_runtime_env("AI_TRADING_BROKER_POSITION_BOUNDARIES_PATH", default) or default),
+            default_relative=default,
+        )
+
+    @staticmethod
+    def _runtime_requires_position_reconciliation() -> bool:
+        required = _resolve_bool_env(
+            "AI_TRADING_EXECUTION_RUNTIME_GONOGO_REQUIRE_OPEN_POSITION_RECONCILIATION"
+        )
+        if required is None:
+            required = _resolve_bool_env("AI_TRADING_RUNTIME_GONOGO_REQUIRE_OPEN_POSITION_RECONCILIATION")
+        return True if required is None else required
+
+    def prepare_paper_entry_report(self, symbol: str) -> None:
+        """Warm local parsers only. Never cache a new decision before pricing."""
+        if (
+            getattr(self, "execution_mode", None) != "paper"
+            or getattr(self, "trading_client", None) is None
+            or not _resolve_bool_env("AI_TRADING_EXECUTION_RUNTIME_GONOGO_BLOCK_OPENINGS_ENABLED")
+            or not _resolve_bool_env("AI_TRADING_EXECUTION_RUNTIME_GONOGO_ENFORCE_IN_PAPER")
+            or monotonic_time() < float(getattr(self, "_runtime_gonogo_cache_until_mono", 0.0) or 0.0)
+        ):
+            return
+        started = time.perf_counter()
+        try:
+            from ai_trading.tools.broker_accounting_evidence import prepare_position_history
+            from ai_trading.tools.runtime_performance_report import prepare_order_history
+
+            orders = self._runtime_trade_history_path().parent / "order_events.jsonl"
+            if orders.is_file():
+                prepare_order_history(orders)
+            if self._runtime_requires_position_reconciliation():
+                boundaries = self._runtime_boundaries_path()
+                if boundaries.is_file():
+                    prepare_position_history(boundaries)
+        except (ImportError, OSError, ValueError, OverflowError, RuntimeError) as exc:
+            # Gate-time readers still validate the files and own failure policy.
+            logger.warning("PAPER_ENTRY_HISTORY_PREP_FAILED", extra={"error_type": type(exc).__name__})
+            return
+        logger.info(
+            "PAPER_ENTRY_HISTORY_PREPARED",
+            extra={"symbol": symbol, "history_ms": (time.perf_counter() - started) * 1000},
+        )
+
     def _runtime_gonogo_openings_allowed(
         self, *, pending_orders: Sequence[Any] | None = None,
         pending_orders_observed_at: float | None = None,
@@ -32212,14 +32286,6 @@ class ExecutionEngine:
             self._runtime_gonogo_cache_until_mono = now_mono + ttl
             return True, dict(context)
 
-        default_trade_history = str(
-            (_config_get_env("AI_TRADING_TRADE_HISTORY_PATH", "runtime/trade_history.parquet") if _config_get_env else "runtime/trade_history.parquet")
-            or ""
-        ).strip() or "runtime/trade_history.parquet"
-        trade_history_configured = str(
-            (_config_get_env("AI_TRADING_RUNTIME_PERF_TRADE_HISTORY_PATH", default_trade_history) if _config_get_env else default_trade_history)
-            or ""
-        ).strip()
         gate_summary_configured = str(
             (_config_get_env("AI_TRADING_RUNTIME_PERF_GATE_SUMMARY_PATH", "runtime/gate_effectiveness_summary.json") if _config_get_env else "runtime/gate_effectiveness_summary.json")
             or ""
@@ -32228,10 +32294,7 @@ class ExecutionEngine:
             (_config_get_env("AI_TRADING_RUNTIME_PERF_GATE_LOG_PATH", "") if _config_get_env else "")
             or ""
         ).strip()
-        trade_history_path = resolve_runtime_artifact_path(
-            trade_history_configured or default_trade_history,
-            default_relative=default_trade_history,
-        )
+        trade_history_path = self._runtime_trade_history_path()
         gate_summary_path = resolve_runtime_artifact_path(
             gate_summary_configured or "runtime/gate_effectiveness_summary.json",
             default_relative="runtime/gate_effectiveness_summary.json",
@@ -32384,15 +32447,7 @@ class ExecutionEngine:
             )
         if exclude_reconcile_backfill_from_metrics is None:
             exclude_reconcile_backfill_from_metrics = True
-        require_open_position_reconciliation = _resolve_bool_env(
-            "AI_TRADING_EXECUTION_RUNTIME_GONOGO_REQUIRE_OPEN_POSITION_RECONCILIATION"
-        )
-        if require_open_position_reconciliation is None:
-            require_open_position_reconciliation = _resolve_bool_env(
-                "AI_TRADING_RUNTIME_GONOGO_REQUIRE_OPEN_POSITION_RECONCILIATION"
-            )
-        if require_open_position_reconciliation is None:
-            require_open_position_reconciliation = True
+        require_open_position_reconciliation = self._runtime_requires_position_reconciliation()
         max_open_position_delta_ratio = _config_float(
             "AI_TRADING_EXECUTION_RUNTIME_GONOGO_MAX_OPEN_POSITION_DELTA_RATIO",
             None,
@@ -32612,17 +32667,7 @@ class ExecutionEngine:
             from ai_trading.tools import runtime_performance_report as performance_report
 
             if bool(require_open_position_reconciliation) and execution_mode_raw == "paper":
-                boundaries_configured = str(
-                    _runtime_env(
-                        "AI_TRADING_BROKER_POSITION_BOUNDARIES_PATH",
-                        "runtime/broker_position_boundaries.jsonl",
-                    )
-                    or "runtime/broker_position_boundaries.jsonl"
-                )
-                boundaries_path = resolve_runtime_artifact_path(
-                    boundaries_configured,
-                    default_relative="runtime/broker_position_boundaries.jsonl",
-                )
+                boundaries_path = self._runtime_boundaries_path()
                 if boundaries_path.is_file():
                     position_capture_context = {"attempted": True}
                     try:
@@ -33062,6 +33107,16 @@ class ExecutionEngine:
     def _pre_execution_order_checks(self, order: Mapping[str, Any] | None = None) -> bool:
         """Run order-specific pre-execution checks."""
 
+        probe = _initial_probe.get()
+        previous = time.perf_counter()
+
+        def checkpoint(name: str) -> None:
+            nonlocal previous
+            if probe is not None and probe[0] is order:
+                current = time.perf_counter()
+                probe[1]["initial_" + name] = (current - previous) * 1000
+                previous = current
+
         def _mark_precheck_failure(
             reason: str,
             context: Mapping[str, Any] | None = None,
@@ -33132,6 +33187,7 @@ class ExecutionEngine:
                 )
                 quantity = adjusted_qty
 
+        checkpoint("opposite_side")
         account_snapshot = order.get("account_snapshot")
         live_opening = (
             not closing_position
@@ -33212,7 +33268,9 @@ class ExecutionEngine:
                 )
                 _mark_precheck_failure("exposure_normalization_gate", exposure_context)
                 return False
+            checkpoint("account_exposure")
             gonogo_allowed, gonogo_context = self._runtime_gonogo_openings_allowed()
+            checkpoint("gonogo")
             if not gonogo_allowed:
                 self.stats.setdefault("capacity_skips", 0)
                 self.stats.setdefault("skipped_orders", 0)
@@ -33383,10 +33441,12 @@ class ExecutionEngine:
                 )
                 _mark_precheck_failure("reconciliation_openings_freeze", reconciliation_context)
                 return False
+            checkpoint("launch_and_reconciliation")
             derisk_allowed, derisk_context = self._apply_runtime_execution_capture_derisk(
                 order=order,
                 gonogo_context=gonogo_context,
             )
+            checkpoint("capture")
             if not derisk_allowed:
                 self.stats.setdefault("capacity_skips", 0)
                 self.stats.setdefault("skipped_orders", 0)
@@ -33431,6 +33491,7 @@ class ExecutionEngine:
             metrics_allowed, metrics_context = self._metrics_improvement_control_allows_opening(
                 order=order,
             )
+            checkpoint("metrics")
             if not metrics_allowed:
                 self.stats.setdefault("capacity_skips", 0)
                 self.stats.setdefault("skipped_orders", 0)
@@ -33565,6 +33626,7 @@ class ExecutionEngine:
                         "spread_bps": recovery_context.get("spread_bps"),
                     },
                 )
+            checkpoint("stop_bleed_and_recovery")
             quality_allowed, quality_context = self._execution_quality_allows_openings()
             if not quality_allowed:
                 self.stats.setdefault("capacity_skips", 0)
@@ -33881,9 +33943,11 @@ class ExecutionEngine:
                 )
                 _mark_precheck_failure("regime_stability_gate", regime_stability_context)
                 return False
+            checkpoint("quality_and_risk")
             overlap_risk_allowed, overlap_risk_context = (
                 self._execution_portfolio_overlap_risk_allows_opening(order=order)
             )
+            checkpoint("portfolio_overlap")
             if not overlap_risk_allowed:
                 self.stats.setdefault("capacity_skips", 0)
                 self.stats.setdefault("skipped_orders", 0)
@@ -34218,6 +34282,8 @@ class ExecutionEngine:
                 )
                 _mark_precheck_failure("opening_min_notional", opening_notional_context)
                 return False
+
+            checkpoint("symbol_controls")
 
         exploration_recorded, exploration_record_context = (
             self._record_metrics_improvement_exploration_order(order=order)
@@ -35931,7 +35997,17 @@ class ExecutionEngine:
             default_relative="runtime/order_events.jsonl",
         )
         try:
-            raw_lines = order_events_path.read_text(encoding="utf-8").splitlines()
+            # Validate all UTF-8 as before, but avoid splitting the historical
+            # prefix into thousands of strings. Include a trailing newline
+            # and retain splitlines semantics for other separators.
+            content = order_events_path.read_text(encoding="utf-8")
+            start = len(content)
+            for _ in range(max_scan_lines + 1):
+                start = content.rfind("\n", 0, start)
+                if start < 0:
+                    break
+            raw_lines = content[start + 1:].splitlines()
+            del content
         except OSError:
             return durable_candidates
         if not raw_lines:

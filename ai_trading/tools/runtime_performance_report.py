@@ -27,6 +27,7 @@ from ai_trading.governance.replay_live_parity import summarize_replay_live_parit
 from ai_trading.runtime.artifacts import resolve_runtime_artifact_path
 from ai_trading.analytics.fee_schedule import FEE_PROVENANCE_DECLARED, is_declared_schedule_fee
 from ai_trading.analytics.paper_session_accounting import paper_session_accounting
+from ai_trading.tools._incremental_jsonl import IncrementalJsonlFold
 
 try:
     from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
@@ -1849,23 +1850,46 @@ def _aggregate_trade_metric_rows(
     }
 
 
+def _fold_order_source(
+    selected: dict[str, tuple[int, str, str]], line: str
+) -> None:
+    payload = line.strip()
+    if not payload:
+        return
+    try:
+        row = json.loads(payload)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(row, dict):
+        return
+    order_id = str(row.get("order_id") or "").strip()
+    if not order_id:
+        return
+    ts = str(row.get("ts") or "")
+    source = _normalise_fill_source(row.get("source"))
+    priority = _fill_source_priority(source)
+    previous = selected.get(order_id)
+    if (
+        previous is None
+        or priority > previous[0]
+        or (priority == previous[0] and ts >= previous[1])
+    ):
+        selected[order_id] = (priority, ts, source)
+
+
+_ORDER_SOURCE_FOLD = IncrementalJsonlFold(_fold_order_source)
+
+
+def prepare_order_history(path: Path) -> None:
+    """Parse the historical ledger without creating a report or decision."""
+    _ORDER_SOURCE_FOLD.read(path)
+
+
 def _build_order_source_lookup(path: Path) -> dict[str, str]:
-    selected: dict[str, tuple[int, str, str]] = {}
-    for row in _load_json_lines(path):
-        order_id = str(row.get("order_id") or "").strip()
-        if not order_id:
-            continue
-        ts = str(row.get("ts") or "")
-        source = _normalise_fill_source(row.get("source"))
-        priority = _fill_source_priority(source)
-        previous = selected.get(order_id)
-        if (
-            previous is None
-            or priority > previous[0]
-            or (priority == previous[0] and ts >= previous[1])
-        ):
-            selected[order_id] = (priority, ts, source)
-    return {order_id: source for order_id, (_priority, _ts, source) in selected.items()}
+    return {
+        order_id: source
+        for order_id, (_priority, _ts, source) in _ORDER_SOURCE_FOLD.read(path).items()
+    }
 
 
 def _assert_trusted_pickle_allowed(path: Path, *, allow_trusted_pickle: bool) -> None:

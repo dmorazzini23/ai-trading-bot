@@ -621,6 +621,19 @@ precheck. Do not add them together. `PAPER_ENTRY_FINAL_EXPIRY` reports a
 late expiry after the timing event. Only the execution ledger and broker
 evidence establish whether a send or fill occurred.
 
+For an admitted flat passive paper buy with an expired report, the engine
+can parse local order and position history before the pricing quote. It
+checks the cached prefix by digest at each read and parses appended rows.
+Broker evidence and the gate decision stay at their usual checks. The earlier strategy
+decision and its recorded quote retain their own timestamps. The usual
+opening checks still evaluate the gate and its cache expiry. The
+`PAPER_ENTRY_HISTORY_PREPARED` event measures this work in `history_ms`
+outside the engine submission interval. It does not establish approval.
+Within `initial_checks`, the `initial_*` durations from `initial_opposite_side`
+through `initial_symbol_controls` measure consecutive groups of checks.
+`initial_age` is a quote age, not one of these durations. Portfolio overlap
+includes broker synchronization when requested by the gate.
+
 The daily NYSE schedule is cached by calendar provider and local date.
 Each market check still compares the current clock with those bounds.
 The post-fill comparison can use account and position evidence collected

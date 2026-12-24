@@ -354,6 +354,7 @@ def _resolve_execution_intent_context(
     urgent_exit: bool = False,
     protective_exit: bool = False,
     exit_reference_price: float | None = None,
+    prepare_passive_entry: bool = False,
 ) -> tuple[ExecutionIntentContext, dict[str, Any], dict[str, Any]]:
     now = datetime.now(UTC)
     current_qty = int(be._current_qty(ctx, symbol))
@@ -371,6 +372,19 @@ def _resolve_execution_intent_context(
     )
     breakers = be._dependency_breakers(be.state)
     broker_submit_allowed = bool(breakers.allow("broker_submit"))
+    if (
+        prepare_passive_entry and paper_entry and current_qty == 0
+        and broker_submit_allowed and auth_forbidden_retry_after <= 0.0
+    ):
+        # The engine still checks the gate and its expiry after pricing.
+        prepare = getattr(be._exec_engine, "prepare_paper_entry_report", None)
+        if callable(prepare):
+            prepare(symbol)
+            # Historical parsing can take seconds. Recheck broker readiness.
+            auth_forbidden_retry_after = be._auth_forbidden_cooldown_remaining_seconds(
+                be.state, symbol=symbol, side=side_norm, now=datetime.now(UTC),
+            )
+            broker_submit_allowed = bool(breakers.allow("broker_submit"))
     broker_ready = broker_submit_allowed and auth_forbidden_retry_after <= 0.0
     broker_ready_reason: str | None = None
     broker_cooldown_remaining_sec: float | None = None
@@ -900,6 +914,11 @@ def submit_order_runtime(
         urgent_exit=urgent_exit_requested and reducing_trade,
         protective_exit=protective_exit_requested and reducing_trade,
         exit_reference_price=exit_reference_price,
+        prepare_passive_entry=bool(
+            sampling_decision.enabled and consumes_sampling_slot
+            and intent_side == "buy" and getattr(cfg, "paper_sampling_passive_only", True)
+            and not urgent_exit_requested and not protective_exit_requested
+        ),
     )
     ledger = _resolve_order_ledger(be, cfg)
     rate_limiter = be._pretrade_rate_limiter(be.state)
