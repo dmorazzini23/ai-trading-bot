@@ -1,5 +1,24 @@
 # Current handoff
 
+## December 28, 2026 · Paper submission maintenance candidate
+
+Branch `codex/pretrade-maintenance` from `b51cc21cc`. Routine TCA work
+runs at managed paper cycle end. Session evidence parsing is incremental.
+See `docs/OPERATIONS.md` for cache limits, broker read scope and timing
+events. Independent re-review found no open blockers after restoring
+decision-dependent position reads, limiting single-day retention, pairing
+cycle cleanup and measuring rejected checks and retries.
+
+`bash scripts/agent_validate_changed.sh --skip-runtime-smoke` passed
+lint, typing, compilation and 117 tests. A separate overlapping run
+passed 599 tests covering execution controls, quote freshness, protective
+exits, cycle lifecycle, accounting and reporting. Five synthetic pairs
+with 7,000 fills and 8,000 boundaries produced identical reports with
+cold and warm indexes. Median accounting times were 638 and 441 ms
+under concurrent test load. End-to-end latency remains unverified.
+No full suite, runtime smoke, broker calls, deployment or policy changes.
+Draft publication requires approval.
+
 ## December 23, 2026 · Initial pretrade latency candidate
 
 Branch `codex/pretrade-speed` from `086dedd74`. Passive paper entry

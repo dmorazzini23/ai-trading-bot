@@ -359,10 +359,11 @@ def execute_run_all_trades_cycle(
                         extra={"cause": exc.__class__.__name__, "detail": str(exc)},
                         exc_info=True,
                     )
-            # start_cycle runs the pending-new timeout policy; keep the symbols
-            # of the orders it cancelled out of this netting cycle.
-            hold_engine_timeout_cancels(runtime)
         try:
+            if cycle_engine is not None:
+                # Pair a successful start with end_cycle even if recording the
+                # pending-new cancellations fails before netting.
+                hold_engine_timeout_cancels(runtime)
             be._run_netting_cycle(state, runtime, loop_id, loop_start)
             _propagate_replay_entry_control(
                 state=state,

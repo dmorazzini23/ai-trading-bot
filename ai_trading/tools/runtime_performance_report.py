@@ -26,7 +26,8 @@ from ai_trading.env import ensure_dotenv_loaded
 from ai_trading.governance.replay_live_parity import summarize_replay_live_parity_gate
 from ai_trading.runtime.artifacts import resolve_runtime_artifact_path
 from ai_trading.analytics.fee_schedule import FEE_PROVENANCE_DECLARED, is_declared_schedule_fee
-from ai_trading.analytics.paper_session_accounting import paper_session_accounting
+from ai_trading.analytics.paper_session_accounting import paper_session_accounting, prepare_paper_session_accounting
+from ai_trading.telemetry import paper_pretrade
 from ai_trading.tools._incremental_jsonl import IncrementalJsonlFold
 
 try:
@@ -3589,6 +3590,36 @@ def _verified_broker_position_scope(
     }
 
 
+def _report_fills(path: Path) -> Path:
+    sibling_fill_events = path.parent / "fill_events.jsonl"
+    configured_fill_events = _env_text(
+        "AI_TRADING_RUNTIME_PERF_FILL_EVENTS_PATH",
+        _env_text("AI_TRADING_FILL_EVENTS_PATH", _DEFAULT_FILL_EVENTS_PATH),
+    )
+    configured_fill_events_path = resolve_runtime_artifact_path(
+        configured_fill_events,
+        default_relative=_DEFAULT_FILL_EVENTS_PATH,
+    )
+    return (
+        sibling_fill_events
+        if sibling_fill_events.exists()
+        else configured_fill_events_path
+    )
+
+
+def prepare_session_history(path: Path) -> None:
+    """Pre-parse local evidence without obtaining a broker snapshot or decision."""
+    if not path.is_file():
+        return
+    fills = _report_fills(path)
+    boundaries = resolve_runtime_artifact_path(
+        _env_text("AI_TRADING_BROKER_POSITION_BOUNDARIES_PATH", ""),
+        default_relative="runtime/broker_position_boundaries.jsonl",
+    )
+    if fills.is_file() and fills.resolve() != path.resolve() and boundaries.is_file():
+        prepare_paper_session_accounting(fills=fills, boundaries=boundaries)
+
+
 def summarize_trade_history(
     path: Path,
     *,
@@ -3602,7 +3633,8 @@ def summarize_trade_history(
         "exists": path.exists(),
         "records": 0,
     }
-    summary.update(_summarize_broker_open_positions())
+    with paper_pretrade.measure("report_broker_snapshot"):
+        summary.update(_summarize_broker_open_positions())
     verified_position_scope = _verified_broker_position_scope(
         verified_position_evidence_path,
         broker_snapshot=summary,
@@ -3610,40 +3642,27 @@ def summarize_trade_history(
     if tca_path is not None:
         summary["tca_path"] = str(tca_path)
         summary["tca_exists"] = bool(tca_path.exists())
-    resolved_fill_events_path = fill_events_path
-    if resolved_fill_events_path is None:
-        sibling_fill_events = path.parent / "fill_events.jsonl"
-        configured_fill_events = _env_text(
-            "AI_TRADING_RUNTIME_PERF_FILL_EVENTS_PATH",
-            _env_text("AI_TRADING_FILL_EVENTS_PATH", _DEFAULT_FILL_EVENTS_PATH),
-        )
-        configured_fill_events_path = resolve_runtime_artifact_path(
-            configured_fill_events,
-            default_relative=_DEFAULT_FILL_EVENTS_PATH,
-        )
-        resolved_fill_events_path = (
-            sibling_fill_events
-            if sibling_fill_events.exists()
-            else configured_fill_events_path
-        )
+    resolved_fill_events_path = fill_events_path if fill_events_path is not None else _report_fills(path)
     summary["fill_events_path"] = str(resolved_fill_events_path)
     summary["fill_events_exists"] = bool(resolved_fill_events_path.exists())
     if not path.exists():
         return summary
 
-    records = _load_trade_rows(path, allow_trusted_pickle=allow_trusted_pickle)
+    with paper_pretrade.measure("report_trade_rows"):
+        records = _load_trade_rows(path, allow_trusted_pickle=allow_trusted_pickle)
     if resolved_fill_events_path.exists() and path.resolve() != resolved_fill_events_path.resolve():
         boundary_path = resolve_runtime_artifact_path(
             _env_text("AI_TRADING_BROKER_POSITION_BOUNDARIES_PATH", ""),
             default_relative="runtime/broker_position_boundaries.jsonl",
         )
         # Report cash from the entire account before any risk-model symbol filtering.
-        summary["session_accounting"], summary["session_accounting_skipped"] = (
-            paper_session_accounting(
-                fills=resolved_fill_events_path, boundaries=boundary_path,
-                broker_account=summary.get("broker_account_id"), history=records,
+        with paper_pretrade.measure("report_session_accounting"):
+            summary["session_accounting"], summary["session_accounting_skipped"] = (
+                paper_session_accounting(
+                    fills=resolved_fill_events_path, boundaries=boundary_path,
+                    broker_account=summary.get("broker_account_id"), history=records,
+                )
             )
-        )
     symbol_scope = _runtime_gonogo_symbol_scope()
     if symbol_scope:
         records_unfiltered = len(records)
@@ -3669,7 +3688,8 @@ def summarize_trade_history(
     order_events_path = path.parent / "order_events.jsonl"
     order_source_lookup: dict[str, str] = {}
     if order_events_path.exists():
-        order_source_lookup = _build_order_source_lookup(order_events_path)
+        with paper_pretrade.measure("report_order_sources"):
+            order_source_lookup = _build_order_source_lookup(order_events_path)
     summary["order_events_path"] = str(order_events_path)
     summary["order_events_exists"] = bool(order_events_path.exists())
     summary["order_source_records"] = int(len(order_source_lookup))
@@ -3681,10 +3701,11 @@ def summarize_trade_history(
     fill_open_positions: dict[str, float] = {}
     fill_open_lot_count = 0
     if resolved_fill_events_path.exists():
-        fill_records = _load_trade_rows(
-            resolved_fill_events_path,
-            allow_trusted_pickle=allow_trusted_pickle,
-        )
+        with paper_pretrade.measure("report_fill_rows"):
+            fill_records = _load_trade_rows(
+                resolved_fill_events_path,
+                allow_trusted_pickle=allow_trusted_pickle,
+            )
         if symbol_scope:
             fill_records_unfiltered = len(fill_records)
             fill_records = _filter_rows_by_symbol(fill_records, symbol_scope)
