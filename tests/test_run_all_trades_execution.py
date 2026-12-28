@@ -271,6 +271,30 @@ def test_replay_live_parity_gate_cache_still_marks_required_failure_degraded(
     ]
 
 
+def test_timeout_hold_failure_still_ends_started_cycle(monkeypatch) -> None:
+    _clear_parity_cache()
+    monkeypatch.setenv("AI_TRADING_RUNTIME_GONOGO_REQUIRE_REPLAY_LIVE_PARITY_GATE", "0")
+    events = []
+    engine = SimpleNamespace(
+        start_cycle=lambda: events.append("start"), end_cycle=lambda: events.append("end"),
+    )
+    monkeypatch.setattr(bot_engine, "list_open_orders", lambda api: [])
+    monkeypatch.setattr(bot_engine, "_handle_pending_orders", lambda orders, runtime: False)
+    monkeypatch.setattr(bot_engine, "_run_netting_cycle", lambda *args: pytest.fail("unexpected netting"))
+
+    def fail_hold(runtime):
+        raise RuntimeError("hold failed")
+
+    monkeypatch.setattr(execution_module, "hold_engine_timeout_cancels", fail_hold)
+    with pytest.raises(RuntimeError, match="hold failed"):
+        execute_run_all_trades_cycle(
+            state=SimpleNamespace(), runtime=SimpleNamespace(execution_engine=engine),
+            cfg_runtime=SimpleNamespace(post_submit_broker_sync=False),
+            loop_id="hold-failure", loop_start=0.0, api=SimpleNamespace(get_orders=lambda: []),
+        )
+    assert events == ["start", "end"]
+
+
 def test_execute_run_all_trades_cycle_accepts_native_get_orders(monkeypatch) -> None:
     _clear_parity_cache()
     monkeypatch.setenv("AI_TRADING_RUNTIME_GONOGO_REQUIRE_REPLAY_LIVE_PARITY_GATE", "0")

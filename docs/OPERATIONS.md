@@ -648,6 +648,42 @@ through `initial_symbol_controls` measure consecutive groups of checks.
 `initial_age` is a quote age, not one of these durations. Portfolio overlap
 includes broker synchronization when requested by the gate.
 
+Paper preparation also indexes session fills and position boundaries by
+New York date. Each index retains one file up to 8 MiB of input. Larger
+files bypass preparation and are parsed in full at report time. Readers
+verify the prefix again, including on unchanged metadata, and rebuild on
+correction or replacement. The report still matches current trade history,
+account identity and flat boundaries and recalculates session economics.
+
+An unconditional explicit paper symbol block skips the diagnostic
+position lookup and records a null quantity. If two guards depend on
+position size, both still read it. A position may close between checks.
+Single-day close reports validate every row but retain only the requested
+day's fills and matching boundaries.
+
+Nested timing fields in `PAPER_ENTRY_QUOTE_TIMING.stages_ms` have an
+`initial_` or `limit_` prefix. The report includes broker snapshot, trade
+rows, session accounting, order sources and fill rows. Position capture
+and evaluation are separate. Broker synchronization measures open orders,
+positions and account requests (sum of attempts excluding retry sleeps),
+durable intents, snapshot update and pending reconciliation. Missing fields
+indicate unobserved stages. Durations accumulate across retries within
+the phase. Do not add nested times to their parents. Rejected checks
+emit `PAPER_PRECHECK_REJECTED_TIMING` with the phase and available timings.
+
+In a managed paper cycle a successful broker sync schedules routine TCA
+backfill and stale finalization once at cycle end. Explicit repairs, ACK
+recovery, protective actions and reconciliation remain inline. Standalone
+syncs and live cycles keep inline maintenance. `PAPER_TCA_MAINTENANCE`
+reports `backfill_ms` and `finalize_ms`, including quick throttle checks.
+Maintenance can still delay the next cycle.
+
+`PAPER_CYCLE_RESOURCES` reports available memory in KiB and, across
+successive cycle ends, elapsed seconds, process CPU seconds and Linux
+CPU, memory and I/O pressure in microseconds of host-wide stall time
+(`some`). Missing or reset counters are omitted. These measurements can
+flag coincident contention but cannot attribute a delay to one order.
+
 The daily NYSE schedule is cached by calendar provider and local date.
 Each market check still compares the current clock with those bounds.
 The post-fill comparison can use account and position evidence collected

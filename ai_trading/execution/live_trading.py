@@ -269,6 +269,7 @@ def get_cached_credential_truth() -> tuple[bool, bool, float]:
     )
 
 
+from ai_trading.telemetry import paper_pretrade
 from ai_trading.analytics.tca import finalize_stale_pending_tca, reconcile_pending_tca_with_fill, write_tca_record
 from ai_trading.analytics.fee_schedule import (
     FEE_SOURCE_DECLARED_SCHEDULE,
@@ -3063,6 +3064,45 @@ class ExecutionEngine:
         
         _ = account
         self._apply_pending_new_timeout_policy()
+        self._paper_cycle_active = getattr(self, "execution_mode", None) == "paper"
+
+    def _periodic_tca(self, snapshot: BrokerSyncResult) -> None:
+        """Retain both independent recovery paths and existing throttles."""
+        stages: dict[str, float] = {}
+        for name, action, warning in (
+            ("backfill", self._backfill_pending_tca_from_fill_events, "TCA_BACKFILL_RECONCILE_FAILED"),
+            ("finalize", self._finalize_stale_pending_tca_events, "TCA_STALE_PENDING_FINALIZE_FAILED"),
+        ):
+            start = time.perf_counter()
+            try:
+                action()
+            except LIVE_TRADING_FALLBACK_EXC:
+                logger.warning(
+                    warning,
+                    extra={
+                        "open_orders": len(getattr(snapshot, "open_orders", ()) or ()),
+                        "positions": len(getattr(snapshot, "positions", ()) or ()),
+                    },
+                    exc_info=True,
+                )
+            stages[f"{name}_ms"] = (time.perf_counter() - start) * 1000
+        if getattr(self, "execution_mode", None) == "paper":
+            logger.info("PAPER_TCA_MAINTENANCE", extra=stages)
+
+    def _finish_paper_cycle(self) -> None:
+        self._paper_cycle_active = False
+        pending = getattr(self, "_deferred_tca_snapshot", None)
+        self._deferred_tca_snapshot: BrokerSyncResult | None = None
+        if pending is not None:
+            self._periodic_tca(pending)
+        try:
+            sample = paper_pretrade.host_sample()
+            metrics = paper_pretrade.host_delta(getattr(self, "_last_host_sample", {}), sample)
+            self._last_host_sample = sample
+            if metrics:
+                logger.info("PAPER_CYCLE_RESOURCES", extra=metrics)
+        except LIVE_TRADING_FALLBACK_EXC:
+            logger.debug("PAPER_CYCLE_RESOURCES_UNAVAILABLE", exc_info=True)
 
     def _reset_pending_new_policy_state_for_tests(self) -> None:
         """Reset pending-new policy guard/counters for direct test invocation."""
@@ -3077,6 +3117,8 @@ class ExecutionEngine:
     def end_cycle(self) -> None:
         """Best-effort end-of-cycle hook aligned with core engine expectations."""
 
+        if getattr(self, "_paper_cycle_active", False):
+            self._finish_paper_cycle()
         self._emit_cycle_execution_kpis()
         try:
             with self._cycle_reserved_intents_lock:
@@ -20812,11 +20854,17 @@ class ExecutionEngine:
             entry_check.baseline_started = None
             token = _entry_probe.set((self, entry_check))
             try:
-                checks_passed = self._pre_execution_order_checks(precheck_order)
+                with paper_pretrade.recording("limit", entry_check.stages_ms):
+                    checks_passed = self._pre_execution_order_checks(precheck_order)
             finally:
                 _entry_probe.reset(token)
             entry_check.mark("limit_precheck", submit_started_at)
             entry_check.needs_baseline = checks_passed
+            if not checks_passed and getattr(self, "execution_mode", None) == "paper":
+                logger.info(
+                    "PAPER_PRECHECK_REJECTED_TIMING",
+                    extra={"phase": "limit", "symbol": symbol, "stages_ms": dict(entry_check.stages_ms)},
+                )
         else:
             checks_passed = self._pre_execution_order_checks(precheck_order)
         if not checks_passed:
@@ -21956,10 +22004,18 @@ class ExecutionEngine:
         initial_stages: dict[str, float] = {}
         initial_token = _initial_probe.set((precheck_order, initial_stages))
         try:
-            initial_passed = self._pre_execution_order_checks(precheck_order)
+            with paper_pretrade.recording(
+                "initial", initial_stages if not closing_position and getattr(self, "execution_mode", None) == "paper" else None,
+            ):
+                initial_passed = self._pre_execution_order_checks(precheck_order)
         finally:
             _initial_probe.reset(initial_token)
         if not initial_passed:
+            if not closing_position and getattr(self, "execution_mode", None) == "paper":
+                logger.info(
+                    "PAPER_PRECHECK_REJECTED_TIMING",
+                    extra={"phase": "initial", "symbol": symbol, "stages_ms": initial_stages},
+                )
             precheck_failure_raw = getattr(
                 self,
                 "_last_pre_execution_order_check_failure",
@@ -25949,7 +26005,8 @@ class ExecutionEngine:
         position_obj: Any | None = None
         if callable(get_open_position):
             try:
-                position_obj = get_open_position(symbol)
+                with paper_pretrade.measure("broker_position_lookup"):
+                    position_obj = get_open_position(symbol)
             except LIVE_TRADING_ORDER_LOOKUP_EXC as exc:
                 if _is_missing_order_lookup_error(exc):
                     logger.debug(
@@ -27663,7 +27720,8 @@ class ExecutionEngine:
             backfill_fn = getattr(self, "_backfill_pending_tca_from_fill_events", None)
             if callable(backfill_fn):
                 try:
-                    backfill_result = backfill_fn()
+                    with paper_pretrade.measure("repair_backfill"):
+                        backfill_result = backfill_fn()
                 except LIVE_TRADING_FALLBACK_EXC as exc:
                     attempt_context["tca_backfill_error"] = str(exc)
                 else:
@@ -27673,7 +27731,8 @@ class ExecutionEngine:
             finalize_fn = getattr(self, "_finalize_stale_pending_tca_events", None)
             if callable(finalize_fn):
                 try:
-                    finalize_result = finalize_fn()
+                    with paper_pretrade.measure("repair_finalize"):
+                        finalize_result = finalize_fn()
                 except LIVE_TRADING_FALLBACK_EXC as exc:
                     attempt_context["tca_finalize_error"] = str(exc)
                 else:
@@ -27695,16 +27754,18 @@ class ExecutionEngine:
                 return None, retry_context
 
             try:
-                retry_report = performance_report_module.build_report(
-                    trade_history_path=trade_history_path,
-                    gate_summary_path=gate_summary_path,
-                    gate_log_path=gate_log_path,
-                    verified_position_evidence_path=verified_position_evidence_path,
-                )
-                retry_decision_raw = performance_report_module.evaluate_go_no_go(
-                    retry_report,
-                    thresholds=thresholds,
-                )
+                with paper_pretrade.measure("report"):
+                    retry_report = performance_report_module.build_report(
+                        trade_history_path=trade_history_path,
+                        gate_summary_path=gate_summary_path,
+                        gate_log_path=gate_log_path,
+                        verified_position_evidence_path=verified_position_evidence_path,
+                    )
+                with paper_pretrade.measure("evaluation"):
+                    retry_decision_raw = performance_report_module.evaluate_go_no_go(
+                        retry_report,
+                        thresholds=thresholds,
+                    )
             except LIVE_TRADING_FALLBACK_EXC as exc:
                 attempt_context["reason"] = "reevaluation_failed"
                 attempt_context["error"] = str(exc)
@@ -29436,6 +29497,16 @@ class ExecutionEngine:
             )
             if bool(allow_explicit_symbol_blocks) and symbol in blocked_symbols:
                 only_new = bool(symbol_guard.get("only_new_symbols"))
+                # An unconditional denial needs no broker quantity. Keep both
+                # independent reads when a change to flat can affect admission.
+                if not only_new and getattr(self, "execution_mode", None) == "paper":
+                    return False, {
+                        "enabled": True,
+                        "reason": "symbol_tca_guard_block",
+                        "symbol": symbol,
+                        "position_qty": None,
+                        "symbol_guard": symbol_guard,
+                    }
                 position_qty = int(self._position_quantity(symbol))
                 if (not only_new) or int(position_qty) == 0:
                     return False, {
@@ -32212,9 +32283,11 @@ class ExecutionEngine:
         started = time.perf_counter()
         try:
             from ai_trading.tools.broker_accounting_evidence import prepare_position_history
-            from ai_trading.tools.runtime_performance_report import prepare_order_history
+            from ai_trading.tools.runtime_performance_report import prepare_order_history, prepare_session_history
 
-            orders = self._runtime_trade_history_path().parent / "order_events.jsonl"
+            history = self._runtime_trade_history_path()
+            prepare_session_history(history)
+            orders = history.parent / "order_events.jsonl"
             if orders.is_file():
                 prepare_order_history(orders)
             if self._runtime_requires_position_reconciliation():
@@ -32682,13 +32755,14 @@ class ExecutionEngine:
                             secret_key=get_env("ALPACA_SECRET_KEY"),
                             paper=True,
                         )
-                        verified_position_evidence_path = (
-                            capture_paper_position_gate_evidence(
-                                paper_client,
-                                boundaries_path=boundaries_path,
-                                output_dir=boundaries_path.parent / "verified_position_evidence",
+                        with paper_pretrade.measure("position_capture"):
+                            verified_position_evidence_path = (
+                                capture_paper_position_gate_evidence(
+                                    paper_client,
+                                    boundaries_path=boundaries_path,
+                                    output_dir=boundaries_path.parent / "verified_position_evidence",
+                                )
                             )
-                        )
                         position_capture_context["available"] = True
                         position_capture_context["path"] = str(verified_position_evidence_path)
                     except BROKER_READ_EXC as exc:
@@ -32710,13 +32784,15 @@ class ExecutionEngine:
                 merged_thresholds = dict(canonical_thresholds)
                 merged_thresholds.update(thresholds)
                 thresholds = merged_thresholds
-            report = performance_report.build_report(
-                trade_history_path=trade_history_path,
-                gate_summary_path=gate_summary_path,
-                gate_log_path=gate_log_path,
-                verified_position_evidence_path=verified_position_evidence_path,
-            )
-            decision = performance_report.evaluate_go_no_go(report, thresholds=thresholds)
+            with paper_pretrade.measure("report"):
+                report = performance_report.build_report(
+                    trade_history_path=trade_history_path,
+                    gate_summary_path=gate_summary_path,
+                    gate_log_path=gate_log_path,
+                    verified_position_evidence_path=verified_position_evidence_path,
+                )
+            with paper_pretrade.measure("evaluation"):
+                decision = performance_report.evaluate_go_no_go(report, thresholds=thresholds)
             allowed = bool(decision.get("gate_passed"))
             execution_allowed = bool(allowed)
             effective_thresholds = (
@@ -36974,7 +37050,8 @@ class LiveTradingExecutionEngine(ExecutionEngine):
 
         for attempt in range(1, max_attempts + 1):
             try:
-                value = read()
+                with paper_pretrade.measure(f"broker_{component}"):
+                    value = read()
             except BROKER_READ_EXC as exc:
                 reason = self._broker_read_retry_reason(exc)
                 elapsed_s = max(0.0, monotonic_time() - started)
@@ -37202,11 +37279,13 @@ class LiveTradingExecutionEngine(ExecutionEngine):
                 },
             )
             return stale_snapshot
-        self._reconcile_durable_intents(open_orders=open_orders)
+        with paper_pretrade.measure("durable_intents"):
+            self._reconcile_durable_intents(open_orders=open_orders)
         if probe is not None:
             probe.mark("durable_reconciliation", reconcile_start)
         try:
-            snapshot = self._update_broker_snapshot(open_orders, positions)
+            with paper_pretrade.measure("snapshot_update"):
+                snapshot = self._update_broker_snapshot(open_orders, positions)
         except LIVE_TRADING_FALLBACK_EXC:
             logger.warning("BROKER_SYNC_UPDATE_FAILED", exc_info=True)
             cached = super().synchronize_broker_state()
@@ -37246,9 +37325,10 @@ class LiveTradingExecutionEngine(ExecutionEngine):
             self._broker_sync_consecutive_failures = 0
         pending_start = time.monotonic()
         try:
-            self._reconcile_pending_order_runtime_artifacts(
-                open_orders=getattr(snapshot, "open_orders", ()) or (),
-            )
+            with paper_pretrade.measure("pending_orders"):
+                self._reconcile_pending_order_runtime_artifacts(
+                    open_orders=getattr(snapshot, "open_orders", ()) or (),
+                )
         except LIVE_TRADING_FALLBACK_EXC:
             logger.warning(
                 "PENDING_ORDER_RECONCILE_FAILED",
@@ -37260,28 +37340,11 @@ class LiveTradingExecutionEngine(ExecutionEngine):
             )
         if probe is not None:
             probe.mark("pending_reconciliation", pending_start)
-        try:
-            self._backfill_pending_tca_from_fill_events()
-        except LIVE_TRADING_FALLBACK_EXC:
-            logger.warning(
-                "TCA_BACKFILL_RECONCILE_FAILED",
-                extra={
-                    "open_orders": len(getattr(snapshot, "open_orders", ()) or ()),
-                    "positions": len(getattr(snapshot, "positions", ()) or ()),
-                },
-                exc_info=True,
-            )
-        try:
-            self._finalize_stale_pending_tca_events()
-        except LIVE_TRADING_FALLBACK_EXC:
-            logger.warning(
-                "TCA_STALE_PENDING_FINALIZE_FAILED",
-                extra={
-                    "open_orders": len(getattr(snapshot, "open_orders", ()) or ()),
-                    "positions": len(getattr(snapshot, "positions", ()) or ()),
-                },
-                exc_info=True,
-            )
+        # Only routine maintenance is deferred. Repair paths and reductions stay inline.
+        if getattr(self, "_paper_cycle_active", False) and getattr(self, "execution_mode", None) == "paper":
+            self._deferred_tca_snapshot = snapshot
+        else:
+            self._periodic_tca(snapshot)
         try:
             open_orders_count = len(getattr(snapshot, "open_orders", ()) or ())
             self._maybe_recover_order_ack_timeout(open_orders_count=open_orders_count)

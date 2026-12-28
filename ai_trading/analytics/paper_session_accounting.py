@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import hashlib
@@ -15,11 +15,14 @@ from zoneinfo import ZoneInfo
 
 from ai_trading.analytics.fee_schedule import is_broker_verified_fee
 from ai_trading.analytics.portfolio_history import fill_event_from_row, same_day_round_trips
+from ai_trading.tools._incremental_jsonl import IncrementalJsonlFold
 from ai_trading.utils.market_calendar import session_info
 
 _ET = ZoneInfo("America/New_York")
 _WINDOW = timedelta(minutes=15)
+_MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
 Row = dict[str, Any]
+_DatedRows = dict[date, list[tuple[datetime, Row]]]
 
 
 def _timestamp(value: Any) -> datetime:
@@ -29,15 +32,46 @@ def _timestamp(value: Any) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _rows(path: Path) -> Iterable[Row]:
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("Invalid evidence row")
-            yield row
+def _evidence_fold(
+    timestamp_field: str, *, retain: Callable[[date], bool] | None = None,
+) -> IncrementalJsonlFold[date, list[tuple[datetime, Row]]]:
+    def fold_line(days: _DatedRows, line: str) -> None:
+        if not line.strip():
+            return
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("Invalid evidence row")
+        ts = _timestamp(row.get(timestamp_field))
+        day = ts.astimezone(_ET).date()
+        if retain is None or retain(day):
+            days.setdefault(day, []).append((ts, row))
+
+    return IncrementalJsonlFold(
+        fold_line,
+        copy_fold=lambda days: {day: rows.copy() for day, rows in days.items()},
+        max_checkpoint_bytes=_MAX_CHECKPOINT_BYTES,
+    )
+
+
+_FILL_EVIDENCE = _evidence_fold("ts")
+_BOUNDARY_EVIDENCE = _evidence_fold("timestamp")
+
+
+def prepare_paper_session_accounting(*, fills: Path, boundaries: Path) -> bool:
+    """Prewarm parsed evidence. The report verifies both files again before use."""
+    if fills.suffix != ".jsonl" or not boundaries.is_file():
+        return False
+    try:
+        # Do not pay for a speculative parse when no checkpoint can survive.
+        prepared = True
+        for path, fold in ((fills, _FILL_EVIDENCE), (boundaries, _BOUNDARY_EVIDENCE)):
+            if path.stat().st_size <= _MAX_CHECKPOINT_BYTES:
+                fold.read(path)
+            else:
+                prepared = False
+    except (OSError, ValueError, OverflowError):
+        return False
+    return prepared
 
 
 def _flat(row: Row, account: str) -> bool:
@@ -69,19 +103,20 @@ def paper_session_accounting(
     """
     if fills.suffix != ".jsonl" or not boundaries.is_file():
         return {}, {"source": "session_evidence_unavailable"}
-    grouped: dict[date, list[tuple[datetime, Row]]] = defaultdict(list)
-    snapshots: dict[date, list[tuple[datetime, Row]]] = defaultdict(list)
     try:
-        for row in _rows(fills):
-            ts = _timestamp(row.get("ts"))
-            day = ts.astimezone(_ET).date()
-            if only_day is None or day.isoformat() == only_day:
-                grouped[day].append((ts, row))
-        for row in _rows(boundaries):
-            ts = _timestamp(row.get("timestamp"))
-            day = ts.astimezone(_ET).date()
-            if day in grouped:
-                snapshots[day].append((ts, row))
+        # A single-day close validates the entire stream but never builds a
+        # historical index. Filter large boundary streams before retention too.
+        fill_reader = (
+            _FILL_EVIDENCE if only_day is None
+            else _evidence_fold("ts", retain=lambda day: day.isoformat() == only_day)
+        )
+        grouped = fill_reader.read(fills)
+        boundary_reader = (
+            _BOUNDARY_EVIDENCE
+            if only_day is None and boundaries.stat().st_size <= _MAX_CHECKPOINT_BYTES
+            else _evidence_fold("timestamp", retain=lambda day: day in grouped)
+        )
+        snapshots = boundary_reader.read(boundaries)
     except (OSError, ValueError, OverflowError):
         return {}, {"source": "unreadable_session_evidence"}
 
@@ -104,7 +139,8 @@ def paper_session_accounting(
     skipped: dict[str, str] = {}
     for day, rows in grouped.items():
         key = day.isoformat()
-        if not snapshots[day]:
+        session_snapshots = snapshots.get(day)
+        if not session_snapshots:
             skipped[key] = "missing_boundaries"
             continue
         try:
@@ -113,7 +149,7 @@ def paper_session_accounting(
             skipped[key] = "unknown_session"
             continue
         start, end = session.start_utc, session.end_utc
-        rows.sort(key=lambda pair: pair[0])
+        rows = sorted(rows, key=lambda pair: pair[0])
         account = rows[0][1].get("account_id")
         if (
             not isinstance(account, str)
@@ -130,8 +166,8 @@ def paper_session_accounting(
         ):
             skipped[key] = "ambiguous_account"
             continue
-        opening = [(t, r) for t, r in snapshots[day] if start - _WINDOW <= t <= start]
-        closing = [(t, r) for t, r in snapshots[day] if end <= t <= end + _WINDOW]
+        opening = [(t, r) for t, r in session_snapshots if start - _WINDOW <= t <= start]
+        closing = [(t, r) for t, r in session_snapshots if end <= t <= end + _WINDOW]
         if opening and not closing and all(_flat(r, account) for _, r in opening):
             skipped[key] = "awaiting_close_observation"
             continue

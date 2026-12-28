@@ -29,10 +29,22 @@ class _Checkpoint(Generic[_Key, _Value]):
 
 
 class IncrementalJsonlFold(Generic[_Key, _Value]):
-    """Cache the latest file's complete-line fold and its latest result."""
+    """Cache the latest file's complete-line fold and its latest result.
 
-    def __init__(self, fold_line: Callable[[dict[_Key, _Value], str], None]) -> None:
+    Supply a copy function when folding mutates values in the mapping. A byte
+    limit caps retained checkpoints while still allowing reads of larger files.
+    """
+
+    def __init__(
+        self,
+        fold_line: Callable[[dict[_Key, _Value], str], None],
+        *,
+        copy_fold: Callable[[dict[_Key, _Value]], dict[_Key, _Value]] = dict.copy,
+        max_checkpoint_bytes: int | None = None,
+    ) -> None:
         self._fold_line = fold_line
+        self._copy_fold = copy_fold
+        self._max_checkpoint_bytes = max_checkpoint_bytes
         self._checkpoint: _Checkpoint[_Key, _Value] | None = None
         self._lock = Lock()
 
@@ -49,7 +61,13 @@ class IncrementalJsonlFold(Generic[_Key, _Value]):
                         and signature == _signature(os.fstat(handle.fileno()))
                         and signature == _signature(path.stat())
                     ):
-                        self._checkpoint = candidate
+                        if (
+                            self._max_checkpoint_bytes is None
+                            or signature[2] <= self._max_checkpoint_bytes
+                        ):
+                            self._checkpoint = candidate
+                        else:
+                            self._checkpoint = None
                         return candidate.result
         raise OSError(f"Runtime evidence changed while reading {path}")
 
@@ -84,7 +102,7 @@ class IncrementalJsonlFold(Generic[_Key, _Value]):
                 offset = previous.offset
                 if offset == size and previous.fragment_checksum is None:
                     return previous
-                complete = previous.complete.copy()
+                complete = previous.complete
             else:
                 handle.seek(0)
                 digest = sha256()
@@ -101,6 +119,8 @@ class IncrementalJsonlFold(Generic[_Key, _Value]):
             lines = raw.splitlines(keepends=True) if b"\r" in raw else (raw,)
             for line in lines:
                 if line.endswith((b"\n", b"\r")):
+                    if previous is not None and complete is previous.complete:
+                        complete = self._copy_fold(complete)
                     self._fold_line(complete, line.decode("utf-8"))
                     digest.update(line)
                     offset += len(line)
@@ -121,6 +141,6 @@ class IncrementalJsonlFold(Generic[_Key, _Value]):
                 and previous.fragment_checksum == fragment_checksum
             ):
                 return previous
-            result = complete.copy()
+            result = self._copy_fold(complete)
             self._fold_line(result, fragment.decode("utf-8"))
         return _Checkpoint(path, identity, offset, digest.digest(), fragment_checksum, complete, result)
